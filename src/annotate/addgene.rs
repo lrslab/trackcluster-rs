@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::interval::{intersect_pairs, sort_by_coord, IntersectOpts, StrandMode};
-use crate::model::{Interval, Transcript};
+use crate::model::Transcript;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AddGeneOpts {
@@ -27,23 +27,39 @@ impl AddGeneOpts {
     }
 }
 
-fn exon_len(tx: &Transcript) -> u32 {
-    tx.exons.iter().map(|exon| exon.len()).sum()
+pub(crate) fn exon_len(tx: &Transcript) -> u64 {
+    tx.exons.iter().map(|exon| u64::from(exon.len())).sum()
 }
 
-fn span(tx: &Transcript) -> Interval {
-    Interval {
-        start: tx.tx_start,
-        end: tx.tx_end,
+/// Equal lengths deliberately keep the first alignment in source order.
+pub(crate) fn replaces_alignment(candidate: &Transcript, existing: &Transcript) -> bool {
+    exon_len(candidate) > exon_len(existing)
+}
+
+/// Shared preparation predicate. Selection uses spans, not exon/junction agreement.
+pub(crate) fn overlaps_reference(
+    read: &Transcript,
+    reference: &Transcript,
+    opts: AddGeneOpts,
+) -> bool {
+    if read.chrom != reference.chrom || read.strand != reference.strand {
+        return false;
     }
-}
-
-fn span_len(tx: &Transcript) -> u32 {
-    tx.tx_end.get().saturating_sub(tx.tx_start.get())
-}
-
-fn span_overlap_len(a: &Transcript, b: &Transcript) -> u32 {
-    span(a).overlap_len(span(b))
+    let overlap = read
+        .tx_end
+        .get()
+        .min(reference.tx_end.get())
+        .saturating_sub(read.tx_start.get().max(reference.tx_start.get()));
+    let read_len = read.tx_end.get().saturating_sub(read.tx_start.get());
+    let ref_len = reference
+        .tx_end
+        .get()
+        .saturating_sub(reference.tx_start.get());
+    overlap > 0
+        && read_len > 0
+        && ref_len > 0
+        && f64::from(overlap) / f64::from(read_len) >= opts.fraction_read
+        && f64::from(overlap) / f64::from(ref_len) >= opts.fraction_ref
 }
 
 fn gene_name(tx: &Transcript) -> &str {
@@ -61,9 +77,7 @@ pub fn dedup_longest_by_name(reads: &[Transcript]) -> Vec<Transcript> {
                 pos.insert(read.name.clone(), out.len() - 1);
             }
             Some(existing_idx) => {
-                let existing_len = exon_len(&out[existing_idx]);
-                let candidate_len = exon_len(read);
-                if candidate_len > existing_len {
+                if replaces_alignment(read, &out[existing_idx]) {
                     out[existing_idx] = read.clone();
                 }
             }
@@ -102,22 +116,7 @@ fn add_gene_no_dedup_impl(
         let read = &reads_sorted[read_idx];
         let reference = &refs_sorted[ref_idx];
 
-        let overlap = span_overlap_len(read, reference);
-        if overlap == 0 {
-            continue;
-        }
-
-        let read_len = span_len(read);
-        let ref_len = span_len(reference);
-        if read_len == 0 || ref_len == 0 {
-            continue;
-        }
-
-        let overlap_f = overlap as f64;
-        if overlap_f / (read_len as f64) < opts.fraction_read {
-            continue;
-        }
-        if overlap_f / (ref_len as f64) < opts.fraction_ref {
+        if !overlaps_reference(read, reference, opts) {
             continue;
         }
 

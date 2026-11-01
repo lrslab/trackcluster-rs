@@ -132,6 +132,14 @@ fn parse_observation(record: &StringRecord) -> anyhow::Result<ModObservation> {
 
 /// Read, validate, sort, and exactly deduplicate a normalized observation TSV.
 pub fn read_observations_tsv(path: &Path) -> anyhow::Result<ObservationReadResult> {
+    read_observations_tsv_filtered(path, |_| Ok(true))
+}
+
+/// Validate each physical row, retaining and deduplicating only the requested observations.
+pub(crate) fn read_observations_tsv_filtered(
+    path: &Path,
+    mut retain: impl FnMut(&ModObservation) -> anyhow::Result<bool>,
+) -> anyhow::Result<ObservationReadResult> {
     let file = File::open(path).with_context(|| format!("open observations {path:?}"))?;
     let mut reader = ReaderBuilder::new()
         .delimiter(b'\t')
@@ -157,9 +165,12 @@ pub fn read_observations_tsv(path: &Path) -> anyhow::Result<ObservationReadResul
     for (record_index, result) in reader.records().enumerate() {
         let line = record_index + 2;
         let record = result.with_context(|| format!("parse observations {path:?}:{line}"))?;
-        input_rows += 1;
         let observation = parse_observation(&record)
             .with_context(|| format!("validate observations {path:?}:{line}"))?;
+        if !retain(&observation).with_context(|| format!("filter observations {path:?}:{line}"))? {
+            continue;
+        }
+        input_rows += 1;
         match by_key.get(&observation.key) {
             Some((_, existing)) if existing == &observation => duplicate_exact += 1,
             Some((first_line, _)) => {
@@ -480,6 +491,7 @@ mod tests {
             source_site_filter: "min_reads=20".to_owned(),
             candidate_observations_complete: true,
             provenance_status: crate::modification::ProvenanceStatus::UserDeclared,
+            dorado_provenance: None,
             implicit_skip_policy: ImplicitSkipPolicy::NotApplicable,
             coordinate_source: "reference_transcript_projected_to_genome".to_owned(),
             read_id_mapping: "explicit_read_index_map".to_owned(),

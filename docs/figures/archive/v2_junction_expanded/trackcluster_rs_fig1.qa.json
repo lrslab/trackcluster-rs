@@ -1,0 +1,29 @@
+{
+  "revision": 2,
+  "panels": 6,
+  "pdf_pages": 1,
+  "page_mm": [
+    183,
+    246.9
+  ],
+  "text_collision_candidates": [],
+  "svg_xml_valid": true,
+  "raster_dimensions": [
+    4323,
+    5833
+  ],
+  "raster_dpi": [
+    599.9988,
+    599.9988
+  ],
+  "required_correction_labels": {
+    "Splice-junction correction": true,
+    "Weighted site support": true,
+    "reference = 5": true,
+    "Retain position": true,
+    "Read → unused": true,
+    "Invalid reconstruction": true,
+    "Correct junctions → cluster chains": true
+  },
+  "visual_review": "Final PDF preview inspected for layout, connectors and text. All support values are illustrative."
+}

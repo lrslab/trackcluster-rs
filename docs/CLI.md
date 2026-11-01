@@ -442,6 +442,67 @@ trackcluster flow \
 
 `--count-only` expects completed per-gene output folders under `--output-root`. It uses the prefix-scoped `<prefix>_gene.txt` and `<prefix>_gene_paths.tsv` metadata when present. For a standalone `clusterj_batch` tree that has no prefix-scoped metadata, it uses the versioned `clusterj_batch_gene_paths.tsv` (or `cluster_batch_gene_paths.tsv` for overlap mode); it never infers the active gene set from stale directories. Per-gene directories and filenames use encoded path keys, while reports retain the biological gene ID. Gene IDs are limited to 4096 UTF-8 bytes and reject path separators, absolute paths, `.`/`..`, and control characters. Before publishing any merged output, count-only verifies every selected gene's `run.json`, prepared-input hashes, cluster mode and tool identity, and all output hashes, sizes, and record counts. Missing, legacy, modified, or incomplete per-gene results fail the command; rerun the producing flow or batch command to rebuild them. In unique assignment mode, it selects reads directly from each verified gene folder using the key-based nano BED, per-gene isoform BED, and read-to-isoform TSV. Add `--manifest samples.tsv` to a count-only rerun when you need manifest-mode `*.isoform_usage.*` outputs regenerated.
 
+### `trackcluster flow-gene`
+
+Run the shared flow for one gene defined by `--reference gene.bigg`. The file
+must contain nonempty BED12/bigGenePred text, unique transcript IDs, and a
+single chromosome and known strand. Binary bigBed and BED3/BED6 are not inputs.
+Missing gene metadata is normalized to one stable local label; conflicting
+gene IDs require an explicit `--gene-label`. This flag sets a label and does
+not perform a name lookup. All downstream stages use the normalized copy.
+
+The command shares `flow` scientific options and defaults, with these changes:
+
+| Option | Single-gene behavior |
+| --- | --- |
+| `--gene-label <LABEL>` | Optional single analysis label; no `A\|\|B` values. |
+| `--selection-provenance <PATH>` | Validate reads/manifest snapshots against a completed selection JSON from an earlier run; incompatible with count-only. |
+| `--threads` | Accepted and recorded; effective clustering workers remain 1. |
+| `--strict-gene-errors` | Normal single-gene execution already fails on gene errors; explicitly combining this flag with count-only is rejected. |
+| `--downsample-gene`, `--emit-pooled-reads` | Rejected. Use the read cap and selected-read snapshots. |
+| `--max-reads-per-gene` | Same 5,000 default as flow; use `0` for comparisons without sampling. |
+
+Selection scans each complete read input twice. For candidate read IDs it
+retains the alignment with the longest summed exon length across the entire
+sample, including other chromosomes; ties keep the first source alignment.
+Only the winner is tested against individual reference spans using the shared
+`0.01` read and `0.05` reference overlap defaults. Unknown-strand reads do not
+match. Selected structures are never cropped, and multiple reference hits do
+not multiply counts. The two scans must have identical SHA-256 fingerprints.
+
+Outputs include `<prefix>_selection.tsv`, `<prefix>_selection.json`, and the
+usual normalized per-gene `_gff.bed` and pre-sampling `_nano.bed`. Manifest mode
+also writes `<prefix>_selected_reads/<ordinal>-<sample-key>.bed` with original read IDs
+and `<prefix>_selected_samples.tsv`; empty samples retain empty files. There
+are no whole-input `_dedup.bed`, `_novel.bed` or `_pooled_reads.bed` copies.
+
+Snapshots with `--selection-provenance` require the recorded sample/group
+identities, file hashes, individual reference spans and parsing policy.
+Each overlap threshold must stay the same or increase. Changing reference
+spans or loosening a threshold requires complete reads. Use an output root
+outside the previous output tree. Equivalence is to the recorded historical
+source, whose current contents are not rescanned. Without provenance, reads
+are simply the supplied dataset, with no historical equivalence claim.
+
+`--count-only` verifies completed selection and discovery artifacts and
+replays saved discovery settings. Omitted CLI defaults do not replace the
+saved preset. Explicit conflicting discovery options fail; assignment and
+modification options can change downstream. Keep the reference and, for
+manifest runs, a matching sample manifest. Source read contents are not read
+or hashed. All-zero selection writes diagnostics and fails before clustering.
+
+Modification inputs still require `--manifest`, unique assignment and one
+explicit threshold per assay. Observations are streamed and retained within
+the union of all pre-sampling selected-read spans. Every observation at a
+retained site remains in site QC, including reads without assignments.
+Coverage BAMs retain every final assigned molecule, including reads without
+calls; sources still undergo sequential scans. QC makes its local input scope
+explicit. Zero-assignment samples report `no_assigned_reads` and `NA` read join
+rate; nonempty assignment sets still face the existing join gate. Scope,
+selection hashes and `<prefix>.mod_region_filter.tsv` belong to the published
+modification generation. See [schemas](FORMATS.md#single-gene-selection-and-modification-scope)
+and the [tutorial](PIPELINE.md#single-gene-analysis-flow-gene).
+
 ### `trackcluster polya-aggregate`
 
 Summarize Dorado's per-read `pt:i` tail lengths or Nanopolish `polya` TSV
@@ -549,19 +610,36 @@ records), ambiguity in a read base does not create a candidate, and an explicit
 target call outside the declared motif is rejected. Motif observations carry
 the normalized motif in `context`.
 
-Before decoding records, the importer audits BAM `@PG` entries whose program
-ID, program name, or command executable identifies Dorado. Merely mentioning
-`dorado` in a later command argument, such as an input filename passed to
-`samtools`, does not qualify. The importer recovers `VN`, explicit
-`--modified-bases-models` (or singular model), and
-`--modified-bases-threshold` values from `CL`, uses recovered values when the
-corresponding declaration is unknown or omitted, and fails before writing any
-output when a declaration conflicts with the model-matching source record.
-Metadata and import QC record `provenance_status`: `verified_from_pg` requires
-version, the declared model, and one source threshold to agree within at least
-one coherent `@PG` record; fields from different records are never combined to
-claim verification. Otherwise provenance is `user_declared` or `unavailable`.
-Strict aggregation does not accept an unverified Dorado row as eligible.
+Before decoding observations, the importer scans the mapped primary records
+passing `--min-mapq` to identify their actual `RG`/`PG` sources. It follows read
+or read-group program links through `PP`, or uses the sole unambiguous Dorado
+caller when no program link exists. Dorado `basecaller`/`duplex` records provide
+caller versions; aligner, trim, and demux versions do not. The model is checked
+against explicit `--modified-bases-models` (or singular model) arguments and
+`modbase_models` in each used read group's `DS`. Unused read groups cannot supply
+or contradict evidence. Broken program chains, unknown read groups, source
+conflicts, and malformed source tags fail before outputs are written. Source
+identity errors remain fatal with `--invalid-record-policy skip`.
+
+Metadata and import QC retain the `verified_from_pg` status token for verified
+caller/model/emission semantics, including linked read-group evidence. Every
+used source must support verification; unrelated records cannot supply missing
+fields. Incomplete evidence remains `user_declared` or `unavailable`, and strict
+aggregation keeps those rows ineligible. Optional `dorado_provenance` metadata
+records the canonical header hash, checked record and read-group counts, caller
+program IDs, model evidence locations, and emission policy. The importer reads
+the BAM twice and rejects a size or modification-time change between passes.
+
+An explicit source threshold is normally recovered from the calling `CL`.
+One narrowly audited exception is Dorado `1.3.0` (including build suffixes),
+`rna004_130bps_sup@v5.2.0_m6A_DRACH@v1`, RNA004, `A+a`, and `DRACH`:
+[Dorado's motif encoder](https://github.com/nanoporetech/dorado/blob/6ea40018974f30d436122f17e422bdc55d8d7945/dorado/modbase/ModBaseContext.cpp#L115)
+emits motif candidates without probability filtering. Verified sources with
+this tuple receive `emission_policy=not_applicable_motif` and a null effective
+`source_emission_threshold`; any command threshold is retained only as evidence.
+Do not supply a numeric threshold or `below-emission-threshold` override for
+this case. Other versions/models do not inherit the exception merely from a
+`DRACH` declaration. Missing probabilities remain unknown.
 
 `.` or omitted skip flags become `implicit_below_emission_threshold`; `?`
 becomes `unknown`. An emission threshold is required before low-probability
@@ -662,8 +740,8 @@ Without a coverage BAM, `n_covering=NA` and `coverage_basis=unavailable`.
 The default `--eligibility-profile exploratory` preserves the V1
 count-oriented behavior and labels every row with that profile. For
 comparison-ready evidence, `strict` additionally requires exact coverage,
-FASTA validation, Dorado version/model/threshold provenance verified from one
-coherent source `@PG` record, `n_covering >= 20`,
+FASTA validation, verified Dorado caller/model/emission semantics from the
+actual read sources (including the audited motif exception), `n_covering >= 20`,
 `n_callable >= 10`, `candidate_rate >= 0.8`, and `callable_rate >= 0.8` by
 default. All four numeric guardrails are configurable and should be calibrated
 for the caller, model, chemistry, and benchmark data rather than treated as

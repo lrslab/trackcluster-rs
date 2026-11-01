@@ -7,6 +7,7 @@ Commands:
   clusterj           Cluster long reads against a reference catalog by splice-junction structure
   cluster            Cluster long reads against a reference catalog by transcript overlap
   flow               Run preparation, per-gene clustering, merging, counting, and annotation
+  flow-gene          Discover, count, annotate and optionally aggregate modifications for one reference gene
   count              Count one sample against a fixed catalog or clustered isoforms
   count-multi        Count multiple samples against a fixed catalog or clustered isoforms
   addgene            Assign gene annotations to reads by overlap with reference transcripts

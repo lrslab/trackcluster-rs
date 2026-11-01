@@ -60,7 +60,7 @@ impl FromStr for EligibilityProfile {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceStatus {
-    /// Version, model, and source threshold agree with a source program record.
+    /// Caller provenance is verified from PG and, when used, linked RG evidence.
     VerifiedFromPg,
     /// Provenance was supplied by the user but could not be fully cross-checked.
     #[default]
@@ -407,6 +407,72 @@ impl ModObservation {
     }
 }
 
+/// Applicability of a Dorado emission threshold, distinct from its numeric value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoradoEmissionPolicy {
+    /// A numeric source threshold was recovered or explicitly declared.
+    ExplicitThreshold,
+    /// Audited caller/model semantics emit all motif candidates without thresholding.
+    NotApplicableMotif,
+    /// No interpretable emission policy was established.
+    Unavailable,
+}
+
+impl DoradoEmissionPolicy {
+    /// Stable metadata and QC token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitThreshold => "explicit_threshold",
+            Self::NotApplicableMotif => "not_applicable_motif",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// BAM evidence used to resolve Dorado caller/model provenance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoradoProvenanceEvidence {
+    /// SHA256 of the header serialized by the SAM writer, including PG and RG.
+    pub canonical_header_sha256: String,
+    /// Mapped primary records meeting the importer's MAPQ threshold.
+    pub primary_records_checked: u64,
+    /// Actual read-group usage, not all groups merely present in the header.
+    pub used_read_groups: std::collections::BTreeMap<String, u64>,
+    /// Checked primary records without an RG tag.
+    pub ungrouped_primary_records: u64,
+    /// Calling programs selected through read/RG PG chains or an unambiguous header.
+    pub caller_program_ids: Vec<String>,
+    /// Exact model evidence locations, formatted as `PG:<id>` or `RG:<id>`.
+    pub model_sources: Vec<String>,
+    /// Target SAM modification code.
+    pub mod_code: String,
+    /// Whether the threshold is numeric, inapplicable, or unverified.
+    pub emission_policy: DoradoEmissionPolicy,
+    /// Versioned source reference supporting a nonapplicable threshold.
+    pub emission_policy_basis: Option<String>,
+    /// Numeric threshold arguments actually present in calling program records.
+    pub command_thresholds: Vec<f64>,
+}
+
+/// Audited model/version allowlist; a user-provided motif alone is not evidence.
+pub(crate) fn dorado_motif_unfiltered_basis(
+    caller_version: &str,
+    model_id: &str,
+    candidate_rule: &str,
+    mod_code: &str,
+    chemistry: &str,
+) -> Option<&'static str> {
+    let model = std::path::Path::new(model_id).file_name()?.to_str()?;
+    (caller_version.split('+').next() == Some("1.3.0")
+        && model == "rna004_130bps_sup@v5.2.0_m6A_DRACH@v1"
+        && candidate_rule.eq_ignore_ascii_case("DRACH")
+        && mod_code == "A+a"
+        && chemistry.eq_ignore_ascii_case("RNA004"))
+        .then_some("dorado-v1.3.0:6ea40018974f30d436122f17e422bdc55d8d7945:ModBaseContext::update_mask:motif_unfiltered")
+}
+
 /// Dataset-level provenance for normalized modification observations.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,6 +500,9 @@ pub struct AssayMetadata {
     /// Strength of caller/model provenance recovered from the source artifact.
     #[serde(default)]
     pub provenance_status: ProvenanceStatus,
+    /// Optional structured source evidence; older metadata remains readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dorado_provenance: Option<DoradoProvenanceEvidence>,
     /// Interpretation of candidates omitted by the source encoding.
     pub implicit_skip_policy: ImplicitSkipPolicy,
     /// How source coordinates became genomic coordinates.
@@ -484,6 +553,34 @@ impl AssayMetadata {
         }
         if self.provenance_status == ProvenanceStatus::Conflicting {
             return Err("provenance_status=conflicting is not valid analysis input".to_owned());
+        }
+        if let Some(evidence) = &self.dorado_provenance {
+            if !self.caller.eq_ignore_ascii_case("dorado") {
+                return Err("dorado_provenance requires caller=dorado".to_owned());
+            }
+            if evidence.emission_policy == DoradoEmissionPolicy::NotApplicableMotif {
+                let basis = dorado_motif_unfiltered_basis(
+                    &self.caller_version,
+                    &self.model_id,
+                    &self.candidate_rule,
+                    &evidence.mod_code,
+                    &self.chemistry,
+                );
+                if basis.is_none()
+                    || evidence.emission_policy_basis.as_deref() != basis
+                    || self.source_emission_threshold.is_some()
+                    || self.implicit_skip_policy == ImplicitSkipPolicy::LowProbability
+                {
+                    return Err("invalid not_applicable_motif Dorado emission evidence".to_owned());
+                }
+            }
+            if evidence.emission_policy == DoradoEmissionPolicy::ExplicitThreshold
+                && self.source_emission_threshold.is_none()
+            {
+                return Err(
+                    "explicit_threshold evidence requires source_emission_threshold".to_owned(),
+                );
+            }
         }
         for source in &self.source_files {
             validate_identifier("source_files entry", source)?;
@@ -676,6 +773,7 @@ mod tests {
             source_site_filter: "none".to_owned(),
             candidate_observations_complete: true,
             provenance_status: ProvenanceStatus::UserDeclared,
+            dorado_provenance: None,
             implicit_skip_policy: ImplicitSkipPolicy::LowProbability,
             coordinate_source: "genome_aligned_bam".to_owned(),
             read_id_mapping: "bam_qname_with_sample_prefix".to_owned(),

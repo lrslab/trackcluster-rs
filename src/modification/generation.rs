@@ -38,6 +38,8 @@ pub(crate) struct GenerationOptions {
     pub(crate) allow_low_global_join: bool,
     pub(crate) reference_validation: bool,
     pub(crate) contrast_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) input_scope: Option<crate::modification::scope::ScopeDefinition>,
 }
 
 impl GenerationOptions {
@@ -65,6 +67,7 @@ impl GenerationOptions {
             allow_low_global_join,
             reference_validation,
             contrast_requested,
+            input_scope: None,
         }
     }
 }
@@ -79,6 +82,7 @@ pub(crate) struct GenerationPaths {
     pub(crate) sites: PathBuf,
     pub(crate) design: PathBuf,
     pub(crate) contrasts: PathBuf,
+    pub(crate) region_filter: PathBuf,
     pub(crate) manifest: PathBuf,
 }
 
@@ -209,6 +213,7 @@ pub(crate) fn begin(prefix: &Path) -> anyhow::Result<GenerationPaths> {
                     sites: directory.join("isoform_mod_sites.tsv"),
                     design: directory.join("isoform_mod_design.tsv"),
                     contrasts: directory.join("isoform_mod_contrasts.tsv"),
+                    region_filter: directory.join("mod_region_filter.tsv"),
                     manifest: directory.join("manifest.json"),
                     directory,
                 });
@@ -292,9 +297,13 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     })
 }
 
-fn flat_outputs(prefix: &Path) -> [(PathBuf, &'static str); 5] {
+fn flat_outputs(prefix: &Path) -> [(PathBuf, &'static str); 6] {
     [
         (append_suffix(prefix, ".mod_join_qc.tsv"), "mod_join_qc"),
+        (
+            append_suffix(prefix, ".mod_region_filter.tsv"),
+            "mod_region_filter",
+        ),
         (
             append_suffix(prefix, ".mod_site_join_qc.tsv"),
             "mod_site_join_qc",
@@ -341,6 +350,13 @@ pub(crate) fn publish(
         GenerationOutput::from_file("isoform_mod_sites", &paths.sites)?,
         GenerationOutput::from_file("isoform_mod_design", &paths.design)?,
     ];
+    let scoped = options.input_scope.is_some();
+    if scoped {
+        outputs.push(GenerationOutput::from_file(
+            "mod_region_filter",
+            &paths.region_filter,
+        )?);
+    }
     if has_contrasts {
         outputs.push(GenerationOutput::from_file(
             "isoform_mod_contrasts",
@@ -361,13 +377,16 @@ pub(crate) fn publish(
 
     let generation_by_role = BTreeMap::from([
         ("mod_join_qc", paths.join_qc.as_path()),
+        ("mod_region_filter", paths.region_filter.as_path()),
         ("mod_site_join_qc", paths.site_join_qc.as_path()),
         ("isoform_mod_sites", paths.sites.as_path()),
         ("isoform_mod_design", paths.design.as_path()),
         ("isoform_mod_contrasts", paths.contrasts.as_path()),
     ]);
     for (flat, role) in flat_outputs(prefix) {
-        if role == "isoform_mod_contrasts" && !has_contrasts {
+        if (role == "isoform_mod_contrasts" && !has_contrasts)
+            || (role == "mod_region_filter" && !scoped)
+        {
             remove_optional_regular_file(&flat)?;
         } else {
             atomic_copy(generation_by_role[role], &flat)?;
@@ -454,6 +473,56 @@ pub(crate) fn validate_current_flat(path: &Path, suffix: &str, role: &str) -> an
         || manifest.run_id != pointer.run_id
     {
         anyhow::bail!("modification generation manifest is incomplete or inconsistent");
+    }
+    // Recorded paths may be relative to the producing process. Locate current managed
+    // artifacts using the flat output's prefix, independently of the reader's cwd.
+    for (input_role, input_suffix) in [
+        ("isoform_bed", "_isoform.bed"),
+        ("read_to_isoform", "_read_to_isoform.unique.tsv"),
+    ] {
+        let recorded = manifest
+            .inputs
+            .iter()
+            .find(|input| input.role == input_role)
+            .with_context(|| {
+                format!("current modification generation has no {input_role} input")
+            })?;
+        let current = InputArtifact::from_file(input_role, &append_suffix(&prefix, input_suffix))
+            .with_context(|| {
+            format!(
+                "current modification {input_role} input is missing or invalid; output is stale"
+            )
+        })?;
+        if current.sha256 != recorded.sha256 || current.bytes != recorded.bytes {
+            anyhow::bail!(
+                "current modification {input_role} input failed hash validation; output is stale"
+            );
+        }
+    }
+    if manifest.options.input_scope.is_some() {
+        let filter = manifest
+            .outputs
+            .iter()
+            .find(|out| out.role == "mod_region_filter")
+            .context("scoped generation has no region filter audit")?;
+        if sha256_file(&directory.join(&filter.path))? != filter.sha256
+            || sha256_file(&append_suffix(&prefix, ".mod_region_filter.tsv"))? != filter.sha256
+        {
+            anyhow::bail!("current modification region filter audit failed hash validation");
+        }
+        for input in manifest.inputs.iter().filter(|input| {
+            matches!(
+                input.role.as_str(),
+                "single_gene_selection" | "single_gene_selected_reads"
+            )
+        }) {
+            if sha256_file(Path::new(&input.path))? != input.sha256 {
+                anyhow::bail!(
+                    "current modification selection input failed hash validation: {}",
+                    input.role
+                );
+            }
+        }
     }
     let output = manifest
         .outputs

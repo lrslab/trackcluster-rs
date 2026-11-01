@@ -200,6 +200,19 @@ fn remove_optional_output(path: &Path, kind: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Optional tables depend on the merged catalog and final assignments. Every caller,
+/// including library recounts, must invalidate them before replacing those artifacts.
+fn invalidate_dependent_outputs(prefix: &Path) -> anyhow::Result<()> {
+    crate::modification::generation::invalidate_current(prefix)?;
+    for suffix in crate::polya::OUTPUT_SUFFIXES {
+        remove_optional_output(
+            &crate::flow::artifact_layout::append_suffix(prefix, suffix),
+            "poly(A)",
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum GeneOutcome {
     Processed,
@@ -1186,6 +1199,10 @@ pub fn run_clusterj_batch(args: BatchRunOptions) -> anyhow::Result<BatchRunResul
         .context("validate selected biological gene IDs")?;
     validate_pipeline_gene_namespace(&gene_ids, None)
         .context("validate selected gene paths against batch-level artifacts")?;
+    for gene in &gene_ids {
+        gene_dir_path(&args.input_root, gene)?;
+        gene_dir_path(&args.output_root, gene)?;
+    }
 
     let total = genes.len();
     if total == 0 {
@@ -1333,6 +1350,47 @@ each gene will run one full two-pass overlap merge"
 }
 
 pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
+    run_full_flow_with_single_gene(opts, None).map(|(result, _)| result)
+}
+
+fn single_gene_batch_options(
+    opts: &FullFlowOptions,
+    prepared: &crate::flow::single_gene::PreparedGene,
+    gene_list: &Path,
+) -> BatchRunOptions {
+    BatchRunOptions {
+        cluster_mode: opts.cluster_mode,
+        prepare_reads: None,
+        prepare_reference: None,
+        prepare_prefix: None,
+        prepare: opts.prepare,
+        prepare_rejected_read_tracks: prepared.rejected_read_tracks,
+        input_root: opts.output_root.clone(),
+        gene_list: Some(gene_list.to_path_buf()),
+        output_root: opts.output_root.clone(),
+        clustering: opts.clustering,
+        // Per-gene discovery only emits candidates; final assignment is recomputed below.
+        counting: CountingConfig::default(),
+        runtime: RuntimeConfig {
+            threads: 1,
+            gene_error_policy: if opts.count_only {
+                crate::flow::config::GeneErrorPolicy::Continue
+            } else {
+                crate::flow::config::GeneErrorPolicy::Strict
+            },
+            ..opts.runtime
+        },
+        downsample: opts.downsample.clone(),
+    }
+}
+
+pub(crate) fn run_full_flow_with_single_gene(
+    opts: FullFlowOptions,
+    single: Option<&crate::flow::single_gene::SingleGeneOptions>,
+) -> anyhow::Result<(
+    FullFlowResult,
+    Option<crate::flow::single_gene::PreparedGene>,
+)> {
     opts.validate().context("invalid flow options")?;
     if opts.reads.is_some() && opts.manifest.is_some() {
         anyhow::bail!("flow: use either reads or manifest, not both");
@@ -1373,6 +1431,9 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
                     .map(|row| ("sample reads input", row.reads.as_path())),
             );
         }
+        if let Some(path) = single.and_then(|mode| mode.selection_provenance.as_deref()) {
+            external_inputs.push(("selection provenance", path));
+        }
         reject_external_inputs_in_output_root(&opts.output_root, external_inputs)?;
     }
     fs::create_dir_all(&opts.output_root)
@@ -1381,6 +1442,15 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
     let layout = FlowArtifactLayout::new(&opts.output_root, &prefix)?;
     let gene_list = layout.gene_list.clone();
     let mut count_only_genes: Option<Vec<String>> = None;
+    let prepared_gene = single
+        .map(|single| {
+            if opts.count_only {
+                crate::flow::single_gene::validate_count_only(&opts, single, sample_rows.as_deref())
+            } else {
+                crate::flow::single_gene::prepare(&opts, single, sample_rows.as_deref())
+            }
+        })
+        .transpose()?;
 
     let batch = if opts.count_only {
         let batch_file_prefix = opts.cluster_mode.batch_file_prefix();
@@ -1500,6 +1570,8 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
         );
         count_only_genes = Some(genes);
         batch
+    } else if let Some(prepared) = &prepared_gene {
+        run_clusterj_batch(single_gene_batch_options(&opts, prepared, &gene_list))?
     } else {
         match (&opts.reads, &opts.manifest) {
             (Some(reads), None) => run_clusterj_batch(BatchRunOptions {
@@ -1586,6 +1658,11 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
     } else {
         read_gene_list(&gene_list).with_context(|| format!("read {:?}", gene_list))?
     };
+    if let Some(prepared) = &prepared_gene {
+        if selected_genes != [prepared.gene.clone()] {
+            anyhow::bail!("flow-gene: gene list differs from completed selection");
+        }
+    }
     if opts.count_only {
         preflight_gene_artifacts(
             &opts.output_root,
@@ -1597,11 +1674,30 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
             },
         )?;
         validate_count_only_gene_manifests(&opts.output_root, &selected_genes, opts.cluster_mode)?;
+        if let Some(prepared) = &prepared_gene {
+            let gene = GeneId::parse(&prepared.gene)?;
+            let expected = per_gene_run_request(
+                &gene,
+                &single_gene_batch_options(&opts, prepared, &gene_list),
+                &prepared.reads,
+                &prepared.reference,
+            )?;
+            let recorded = crate::flow::artifact_manifest::read_run_manifest(
+                &gene_dir_path(&opts.output_root, &gene)?.join(MANIFEST_FILE_NAME),
+            )?;
+            let mut recorded_options = recorded.request.options;
+            // Assignment parameters are a downstream concern in single-gene mode.
+            recorded_options.assignment_mode = expected.options.assignment_mode.clone();
+            recorded_options.unique_assignment_junction_offset =
+                expected.options.unique_assignment_junction_offset;
+            if recorded_options != expected.options || recorded.request.seed != expected.seed {
+                anyhow::bail!("flow-gene: discovery completion differs from selection provenance; rerun without --count-only");
+            }
+        }
     }
     let gene_ids = validate_gene_ids(selected_genes.iter().map(String::as_str))?;
     validate_pipeline_gene_namespace(&gene_ids, Some(&prefix))
         .context("validate selected gene paths against flow-level artifacts")?;
-    write_gene_path_map(&layout.gene_path_map, &gene_ids)?;
     let merge_genes = if opts.count_only {
         selected_genes.clone()
     } else {
@@ -1617,6 +1713,10 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
         &downsample_records,
         opts.runtime.invalid_read_policy,
     )?;
+    // All reusable-artifact checks precede invalidation, so a rejected recount leaves
+    // the previous generation intact. Any later failure must leave it invalid.
+    invalidate_dependent_outputs(&layout.desc_prefix)?;
+    write_gene_path_map(&layout.gene_path_map, &gene_ids)?;
     if opts.count_only {
         if downsample_records.is_empty() {
             remove_optional_output(&downsample_path, "aggregate downsample state")?;
@@ -1669,7 +1769,11 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
     )?;
 
     let isoforms = read_bed12_records(&isoform_bed, "isoform")?;
-    let refs = read_bed12_records(&opts.reference, "reference")?;
+    let effective_reference = prepared_gene
+        .as_ref()
+        .map(|p| p.reference.as_path())
+        .unwrap_or(&opts.reference);
+    let refs = read_bed12_records(effective_reference, "reference")?;
 
     let merged_read_to_isoform;
     let selected_read_to_isoform;
@@ -1760,17 +1864,20 @@ pub fn run_full_flow(opts: FullFlowOptions) -> anyhow::Result<FullFlowResult> {
         )?;
     }
 
-    Ok(FullFlowResult {
-        batch,
-        isoform_bed,
-        unused_bed,
-        count_csv,
-        desc_prefix,
-        multi_sample,
-        unique_read_to_isoform_tsv: (opts.counting.assignment_mode
-            == crate::count::AssignmentMode::Unique)
-            .then_some(unique_read_to_isoform_tsv),
-    })
+    Ok((
+        FullFlowResult {
+            batch,
+            isoform_bed,
+            unused_bed,
+            count_csv,
+            desc_prefix,
+            multi_sample,
+            unique_read_to_isoform_tsv: (opts.counting.assignment_mode
+                == crate::count::AssignmentMode::Unique)
+                .then_some(unique_read_to_isoform_tsv),
+        },
+        prepared_gene,
+    ))
 }
 
 #[cfg(test)]

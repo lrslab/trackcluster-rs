@@ -6,8 +6,9 @@ use anyhow::Context;
 use clap::Args as ClapArgs;
 
 use crate::modification::aggregate::{
-    aggregate_modifications, write_isoform_mod_design_tsv, write_isoform_mod_sites_tsv,
-    write_join_qc_tsv, write_site_join_qc_tsv, AggregateOptions, ModSampleInput,
+    aggregate_with_empty_assignment_policy, write_isoform_mod_design_tsv,
+    write_isoform_mod_sites_tsv, write_join_qc_with_scope, write_site_join_qc_tsv,
+    AggregateOptions, ModSampleInput,
 };
 use crate::modification::EligibilityProfile;
 
@@ -199,6 +200,8 @@ pub(crate) fn run_with_output_paths(
     min_read_join_rate: f64,
     allow_low_join: bool,
     outputs: &AggregateOutputPaths,
+    scope: Option<&crate::modification::scope::AnalysisScope>,
+    filter_output: Option<&Path>,
 ) -> anyhow::Result<crate::modification::aggregate::AggregateResult> {
     let mut inputs = vec![
         ("sample manifest", manifest),
@@ -221,15 +224,61 @@ pub(crate) fn run_with_output_paths(
     let mod_rows = crate::io::mod_manifest::read_mod_manifest_tsv(mod_manifest)?;
     ensure_nested_inputs_are_not_outputs(&mod_rows, &outputs.labeled())?;
 
+    let assigned_by_sample = if scope.is_some() {
+        read_to_isoform_records.iter().try_fold(
+            std::collections::HashMap::<String, std::collections::HashSet<String>>::new(),
+            |mut by_sample, (read, _)| -> anyhow::Result<_> {
+                let (sample, _) = crate::sample::split_tagged_read_name(read)
+                    .with_context(|| format!("invalid assigned read ID {read:?}"))?;
+                by_sample
+                    .entry(sample.to_owned())
+                    .or_default()
+                    .insert(read.clone());
+                Ok(by_sample)
+            },
+        )?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let empty_assignments = std::collections::HashSet::new();
+    let mut filter_stats = Vec::new();
     let mut mod_inputs = Vec::with_capacity(mod_rows.len());
     for row in mod_rows {
         let metadata = crate::io::mod_calls::read_assay_metadata(&row.assay_metadata)?;
-        let observations = crate::io::mod_calls::read_observations_tsv(&row.observations)?;
+        let assigned = assigned_by_sample
+            .get(&row.sample)
+            .unwrap_or(&empty_assignments);
+        let (observations, mut stats) = if let Some(scope) = scope {
+            let (observations, stats) =
+                scope.read_observations(&row.observations, &row.sample, &row.assay_id, assigned)?;
+            (observations, Some(stats))
+        } else {
+            (
+                crate::io::mod_calls::read_observations_tsv(&row.observations)?,
+                None,
+            )
+        };
         let coverage = row
             .coverage_bam
             .as_deref()
-            .map(|path| crate::io::coverage::read_primary_bam_coverage(path, &row.sample))
+            .map(|path| {
+                crate::io::coverage::read_primary_bam_coverage_for_reads(
+                    path,
+                    &row.sample,
+                    scope.map(|_| assigned),
+                )
+            })
             .transpose()?;
+        if let Some(stats) = &mut stats {
+            if let Some(coverage) = &coverage {
+                stats.coverage_total_records = Some(coverage.total_records);
+                stats.coverage_requested_reads = Some(assigned.len());
+                stats.coverage_retained_reads = Some(coverage.reads.len());
+            }
+        }
+        if let Some(stats) = stats {
+            filter_stats.push(stats);
+        }
         mod_inputs.push(ModSampleInput {
             sample: row.sample,
             assay_id: row.assay_id,
@@ -261,7 +310,7 @@ pub(crate) fn run_with_output_paths(
         None
     };
 
-    let result = aggregate_modifications(
+    let result = aggregate_with_empty_assignment_policy(
         &samples,
         &isoform_records,
         &read_to_isoform_records,
@@ -277,10 +326,16 @@ pub(crate) fn run_with_output_paths(
             allow_low_join,
             reference_bases,
         },
+        scope.is_some(),
     )?;
 
     crate::flow::artifact_manifest::atomic_write_with(&outputs.join_qc, |writer| {
-        write_join_qc_tsv(writer, &result.join_qc)
+        write_join_qc_with_scope(
+            writer,
+            &result.join_qc,
+            scope.map(|s| s.definition.input_scope.as_str()),
+            min_read_join_rate,
+        )
     })?;
     crate::flow::artifact_manifest::atomic_write_with(&outputs.site_join_qc, |writer| {
         write_site_join_qc_tsv(writer, &result.site_join_qc)
@@ -291,6 +346,9 @@ pub(crate) fn run_with_output_paths(
     crate::flow::artifact_manifest::atomic_write_with(&outputs.design, |writer| {
         write_isoform_mod_design_tsv(writer, &result.design)
     })?;
+    if let Some(path) = filter_output {
+        crate::modification::scope::write_filter_stats(path, &filter_stats)?;
+    }
 
     Ok(result)
 }
@@ -327,6 +385,8 @@ pub(crate) fn run_with_paths(
         min_read_join_rate,
         allow_low_join,
         &AggregateOutputPaths::for_prefix(out),
+        None,
+        None,
     )
 }
 

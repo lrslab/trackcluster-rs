@@ -86,6 +86,15 @@ fn normalized_read_id(sample: &str, source_name: &str) -> anyhow::Result<String>
 /// Duplicate primary query names are rejected because molecule coverage would
 /// otherwise be counted more than once.
 pub fn read_primary_bam_coverage(path: &Path, sample: &str) -> anyhow::Result<BamCoverageResult> {
+    read_primary_bam_coverage_for_reads(path, sample, None)
+}
+
+/// Retain all requested assigned molecules, including molecules without modification calls.
+pub(crate) fn read_primary_bam_coverage_for_reads(
+    path: &Path,
+    sample: &str,
+    requested: Option<&HashSet<String>>,
+) -> anyhow::Result<BamCoverageResult> {
     if sample.trim().is_empty()
         || sample.chars().any(char::is_control)
         || sample.contains(crate::sample::SAMPLE_DELIM)
@@ -132,6 +141,13 @@ pub fn read_primary_bam_coverage(path: &Path, sample: &str) -> anyhow::Result<Ba
         let read_id = normalized_read_id(sample, &source_name).with_context(|| {
             format!("validate coverage BAM record {ordinal} query name {source_name:?}")
         })?;
+        if requested.is_some_and(|ids| !ids.contains(&read_id)) {
+            // Decode CIGAR errors without retaining irrelevant alignments or read IDs.
+            for operation in record.cigar().iter() {
+                operation?;
+            }
+            continue;
+        }
         if !seen_names.insert(read_id.clone()) {
             anyhow::bail!(
                 "coverage BAM {path:?} contains duplicate primary query name {source_name:?}"

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 
-use crate::annotate::addgene::{add_gene_no_dedup, dedup_longest_by_name, AddGeneOpts};
+use crate::annotate::addgene::{
+    add_gene_no_dedup, dedup_longest_by_name, overlaps_reference, replaces_alignment, AddGeneOpts,
+};
 use crate::flow::artifact_layout::validate_pipeline_gene_namespace;
 use crate::flow::artifact_manifest::{atomic_copy, atomic_write_with};
 use crate::flow::config::InvalidReadPolicy;
@@ -299,6 +301,9 @@ fn prepare_dir(
     let gene_ids = validate_gene_ids(genes.iter().map(String::as_str))?;
     validate_pipeline_gene_namespace(&gene_ids, Some(&prefix))?;
 
+    for gene in &gene_ids {
+        gene_dir_path(output_root, gene)?;
+    }
     // The gene list is the commit marker for a prepared generation. Empty it before
     // publishing any replacement and restore it only after every other artifact succeeds.
     invalidate_prepared_gene_list(output_root, &prefix)?;
@@ -351,7 +356,7 @@ fn prepare_dir(
 }
 
 #[cfg(test)]
-fn prepare_dir_for_test(
+pub(super) fn prepare_dir_for_test(
     reads_raw: &[Transcript],
     refs: &[Transcript],
     output_root: &Path,
@@ -855,9 +860,7 @@ fn prepare_dir_from_buckets(
                     pos.insert(dedup_reads[idx].name.clone(), idx);
                 }
                 Some(existing_idx) => {
-                    let existing_len = exon_len(&dedup_reads[existing_idx]);
-                    let candidate_len = exon_len(&tx);
-                    if candidate_len > existing_len {
+                    if replaces_alignment(&tx, &dedup_reads[existing_idx]) {
                         dedup_reads[existing_idx] = tx;
                     }
                 }
@@ -988,7 +991,8 @@ fn ensure_gene_writer<'a>(
     stage_gene_root: &Path,
 ) -> anyhow::Result<&'a mut BufWriter<File>> {
     let path_key = gene.path_key();
-    if let Some(previous_gene) = path_keys_seen.get(path_key.as_str()) {
+    let portable_key = path_key.as_str().to_ascii_lowercase();
+    if let Some(previous_gene) = path_keys_seen.get(&portable_key) {
         if previous_gene != gene.as_str() {
             anyhow::bail!(
                 "gene path-key collision: biological IDs {previous_gene:?} and {:?} both map to {:?}",
@@ -997,7 +1001,7 @@ fn ensure_gene_writer<'a>(
             );
         }
     } else {
-        path_keys_seen.insert(path_key.as_str().to_owned(), gene.as_str().to_owned());
+        path_keys_seen.insert(portable_key, gene.as_str().to_owned());
     }
     let is_new = if genes_seen.contains(gene.as_str()) {
         false
@@ -1018,20 +1022,6 @@ fn ensure_gene_writer<'a>(
 
     let reads_path = gene_artifact_path(stage_gene_root, gene, "_nano.bed")?;
     writer_cache.get_or_open(gene.as_str(), &reads_path, is_new)
-}
-
-fn exon_len(tx: &Transcript) -> u64 {
-    tx.exons.iter().map(|exon| u64::from(exon.len())).sum()
-}
-
-fn span_len(tx: &Transcript) -> u32 {
-    tx.tx_end.get().saturating_sub(tx.tx_start.get())
-}
-
-fn span_overlap_len(a: &Transcript, b: &Transcript) -> u32 {
-    let start = a.tx_start.get().max(b.tx_start.get());
-    let end = a.tx_end.get().min(b.tx_end.get());
-    end.saturating_sub(start)
 }
 
 const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
@@ -1214,28 +1204,9 @@ impl RefOverlapIndex {
             &mut scratch.candidates,
         );
 
-        let read_len = span_len(read);
-        if read_len == 0 {
-            return;
-        }
-
         for &ref_idx in &scratch.candidates {
             let reference = &refs[ref_idx];
-            let overlap = span_overlap_len(read, reference);
-            if overlap == 0 {
-                continue;
-            }
-
-            let ref_len = span_len(reference);
-            if ref_len == 0 {
-                continue;
-            }
-
-            let overlap_f = overlap as f64;
-            if overlap_f / (read_len as f64) < opts.fraction_read {
-                continue;
-            }
-            if overlap_f / (ref_len as f64) < opts.fraction_ref {
+            if !overlaps_reference(read, reference, opts) {
                 continue;
             }
 
@@ -1882,6 +1853,61 @@ mod tests {
     }
 
     #[test]
+    fn case_collisions_preserve_prepared_files_in_memory_and_bucketed_modes() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let reads_path = repo_root.join("tests/fixtures/reads.bed");
+        let reads = read_bed12(&reads_path)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let refs = read_bed12(repo_root.join("tests/fixtures/ref.bed"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mut conflicting_refs = refs.clone();
+        conflicting_refs[1].metadata_mut().set_gene_id("genea");
+        for bucketed in [false, true] {
+            let root = fresh_temp_dir("preparedir_case_collision");
+            let run = |refs: &[Transcript]| {
+                if bucketed {
+                    prepare_dir_from_paths_bucketed(
+                        &reads_path,
+                        refs,
+                        &root,
+                        "sample",
+                        AddGeneOpts::default(),
+                    )
+                } else {
+                    prepare_dir_for_test(&reads, refs, &root, "sample", AddGeneOpts::default())
+                }
+            };
+            run(&refs).unwrap();
+            let files = [
+                "sample_gene.txt",
+                "sample_gene_paths.tsv",
+                "sample_dedup.bed",
+                "GENEA/GENEA_nano.bed",
+                "GENEA/GENEA_gff.bed",
+                "GENEA/.trackcluster_gene_id",
+            ];
+            let before = files.map(|name| fs::read(root.join(name)).unwrap());
+            let error = run(&conflicting_refs).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("path-key collision"),
+                "{error:#}"
+            );
+            for (name, bytes) in files.iter().zip(before) {
+                assert_eq!(
+                    fs::read(root.join(name)).unwrap(),
+                    bytes,
+                    "{name}; bucketed={bucketed}"
+                );
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn preparedir_rejects_gene_keys_that_collide_with_global_artifacts() {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let reads_path = repo_root.join("tests/fixtures/reads.bed");
@@ -1897,7 +1923,9 @@ mod tests {
         for reserved_name in [
             "sample_dedup.bed",
             "sample_isoform.bed",
+            "SAMPLE_ISOFORM.BED",
             "clusterj_batch_gene_paths.tsv",
+            "CLUSTERJ_BATCH_GENE_PATHS.TSV",
         ] {
             let mut refs = original_refs.clone();
             for reference in &mut refs {

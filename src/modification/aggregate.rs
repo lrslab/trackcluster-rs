@@ -29,6 +29,43 @@ pub struct ModSampleInput {
     pub coverage: Option<crate::io::coverage::BamCoverageResult>,
 }
 
+fn validate_observation_coverage(
+    observations: &ObservationReadResult,
+    coverage: &crate::io::coverage::BamCoverageResult,
+    assignments: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let by_read = coverage
+        .reads
+        .iter()
+        .map(|read| (read.read_id.as_str(), read))
+        .collect::<HashMap<_, _>>();
+    for observation in &observations.observations {
+        if !assignments.contains_key(&observation.key.read_id) {
+            continue;
+        }
+        let read = by_read
+            .get(observation.key.read_id.as_str())
+            .with_context(|| {
+                format!(
+                    "coverage BAM is missing assigned read {:?}",
+                    observation.key.read_id
+                )
+            })?;
+        let site = &observation.key.site;
+        if read.chrom != site.chrom
+            || read.strand != site.strand
+            || !read
+                .match_blocks
+                .iter()
+                .any(|block| block.start.get() <= site.pos0 && site.pos0 < block.end.get())
+        {
+            anyhow::bail!("assigned observation for read {:?} is outside its primary BAM match blocks at {}:{}",
+                observation.key.read_id, site.chrom, site.pos0);
+        }
+    }
+    Ok(())
+}
+
 /// Scientific and QC gates for V1 modification aggregation.
 #[derive(Clone, Debug)]
 pub struct AggregateOptions {
@@ -334,6 +371,12 @@ fn isoform_gene(isoform: &Transcript) -> anyhow::Result<String> {
 }
 
 fn assay_compatible(left: &AssayMetadata, right: &AssayMetadata) -> bool {
+    let motif_unfiltered = |metadata: &AssayMetadata| {
+        metadata.dorado_provenance.as_ref().is_some_and(|evidence| {
+            evidence.emission_policy
+                == crate::modification::DoradoEmissionPolicy::NotApplicableMotif
+        })
+    };
     left.assay_id == right.assay_id
         && left.caller == right.caller
         && left.caller_version == right.caller_version
@@ -341,6 +384,7 @@ fn assay_compatible(left: &AssayMetadata, right: &AssayMetadata) -> bool {
         && left.chemistry == right.chemistry
         && left.candidate_rule == right.candidate_rule
         && left.source_emission_threshold == right.source_emission_threshold
+        && motif_unfiltered(left) == motif_unfiltered(right)
         && left.source_site_filter == right.source_site_filter
         && left.implicit_skip_policy == right.implicit_skip_policy
         && left.coordinate_source == right.coordinate_source
@@ -447,11 +491,29 @@ pub fn aggregate_modifications(
     mod_inputs: &[ModSampleInput],
     options: &AggregateOptions,
 ) -> anyhow::Result<AggregateResult> {
+    aggregate_with_empty_assignment_policy(
+        samples,
+        isoforms,
+        read_to_isoform,
+        mod_inputs,
+        options,
+        false,
+    )
+}
+
+pub(crate) fn aggregate_with_empty_assignment_policy(
+    samples: &[SampleRow],
+    isoforms: &[Transcript],
+    read_to_isoform: &[(String, String)],
+    mod_inputs: &[ModSampleInput],
+    options: &AggregateOptions,
+    report_empty_assignments: bool,
+) -> anyhow::Result<AggregateResult> {
     validate_options(options)?;
     if samples.is_empty() {
         anyhow::bail!("sample manifest is empty");
     }
-    if isoforms.is_empty() {
+    if isoforms.is_empty() && !(report_empty_assignments && read_to_isoform.is_empty()) {
         anyhow::bail!("isoform catalog is empty");
     }
     if mod_inputs.is_empty() {
@@ -680,7 +742,9 @@ pub fn aggregate_modifications(
         let read_join_rate = join_rate(joined_reads.len() as u64, assigned_reads);
         let observation_join_rate =
             join_rate(joined_rows, input.observations.observations.len() as u64);
-        if read_join_rate < options.min_read_join_rate {
+        if read_join_rate < options.min_read_join_rate
+            && !(report_empty_assignments && assigned_reads == 0)
+        {
             low_join.insert((input.sample.clone(), input.assay_id.clone()));
             if !options.allow_low_join {
                 anyhow::bail!(
@@ -795,6 +859,8 @@ pub fn aggregate_modifications(
                 );
             }
         }
+
+        validate_observation_coverage(&input.observations, coverage, &assignments)?;
 
         let mut missing_assignments = 0usize;
         let mut first_missing = None;
@@ -1113,11 +1179,20 @@ fn optional<T: ToString>(value: Option<T>) -> String {
 
 /// Write join/QC rows as deterministic TSV.
 pub fn write_join_qc_tsv<W: Write>(writer: W, rows: &[JoinQcRow]) -> anyhow::Result<()> {
+    write_join_qc_with_scope(writer, rows, None, 0.0)
+}
+
+pub(crate) fn write_join_qc_with_scope<W: Write>(
+    writer: W,
+    rows: &[JoinQcRow],
+    scope: Option<&str>,
+    minimum: f64,
+) -> anyhow::Result<()> {
     let mut output = WriterBuilder::new()
         .delimiter(b'\t')
         .has_headers(false)
         .from_writer(writer);
-    output.write_record([
+    let mut header = vec![
         "assay_id",
         "analysis_threshold",
         "sample",
@@ -1137,9 +1212,13 @@ pub fn write_join_qc_tsv<W: Write>(writer: W, rows: &[JoinQcRow]) -> anyhow::Res
         "unprojectable",
         "invalid_probability",
         "candidate_observations_complete",
-    ])?;
+    ];
+    if scope.is_some() {
+        header.extend(["input_scope", "join_status", "qc_schema_version"]);
+    }
+    output.write_record(header)?;
     for row in rows {
-        output.write_record([
+        let mut values = vec![
             row.assay_id.clone(),
             row.analysis_threshold.to_string(),
             row.sample.clone(),
@@ -1149,7 +1228,11 @@ pub fn write_join_qc_tsv<W: Write>(writer: W, rows: &[JoinQcRow]) -> anyhow::Res
             row.joined_rows.to_string(),
             row.joined_reads.to_string(),
             row.assigned_reads.to_string(),
-            row.read_join_rate.to_string(),
+            if scope.is_some() && row.assigned_reads == 0 {
+                "NA".to_owned()
+            } else {
+                row.read_join_rate.to_string()
+            },
             row.observation_join_rate.to_string(),
             row.unknown_read.to_string(),
             row.unknown_sample.to_string(),
@@ -1159,7 +1242,22 @@ pub fn write_join_qc_tsv<W: Write>(writer: W, rows: &[JoinQcRow]) -> anyhow::Res
             row.unprojectable.to_string(),
             row.invalid_probability.to_string(),
             row.candidate_observations_complete.to_string(),
-        ])?;
+        ];
+        if let Some(scope) = scope {
+            values.extend([
+                scope.to_owned(),
+                if row.assigned_reads == 0 {
+                    "no_assigned_reads"
+                } else if row.read_join_rate < minimum {
+                    "low_join"
+                } else {
+                    "ok"
+                }
+                .to_owned(),
+                "1".to_owned(),
+            ]);
+        }
+        output.write_record(values)?;
     }
     output.flush().context("flush modification join QC")?;
     Ok(())
@@ -1397,6 +1495,7 @@ mod tests {
             source_site_filter: "none".to_owned(),
             candidate_observations_complete: complete,
             provenance_status: ProvenanceStatus::UserDeclared,
+            dorado_provenance: None,
             implicit_skip_policy: ImplicitSkipPolicy::LowProbability,
             coordinate_source: "genome".to_owned(),
             read_id_mapping: "test".to_owned(),
@@ -1975,6 +2074,32 @@ mod tests {
     }
 
     #[test]
+    fn not_applicable_and_unknown_emission_policies_are_distinct_assays() {
+        let mut unknown = metadata(true);
+        unknown.source_emission_threshold = None;
+        unknown.implicit_skip_policy = ImplicitSkipPolicy::Unknown;
+        let mut verified = unknown.clone();
+        verified.dorado_provenance = Some(crate::modification::DoradoProvenanceEvidence {
+            canonical_header_sha256: "sha256:test".to_owned(),
+            primary_records_checked: 1,
+            used_read_groups: BTreeMap::from([("rg1".to_owned(), 1)]),
+            ungrouped_primary_records: 0,
+            caller_program_ids: vec!["caller".to_owned()],
+            model_sources: vec!["RG:rg1".to_owned()],
+            mod_code: "A+a".to_owned(),
+            emission_policy: crate::modification::DoradoEmissionPolicy::NotApplicableMotif,
+            emission_policy_basis: None,
+            command_thresholds: Vec::new(),
+        });
+        assert!(!assay_compatible(&unknown, &verified));
+        let mut another_sample = verified.clone();
+        let evidence = another_sample.dorado_provenance.as_mut().unwrap();
+        evidence.primary_records_checked = 2;
+        evidence.canonical_header_sha256 = "sha256:other".to_owned();
+        assert!(assay_compatible(&verified, &another_sample));
+    }
+
+    #[test]
     fn explicit_only_site_with_unknown_skip_policy_has_a_known_denominator() {
         let samples = vec![SampleRow {
             sample: "S1".to_owned(),
@@ -2105,6 +2230,42 @@ mod tests {
             result.sites[0].eligibility_reason,
             EligibilityReason::ReferenceUnvalidated
         );
+    }
+
+    #[test]
+    fn assigned_observations_require_their_own_coverage_in_every_profile() {
+        for profile in [EligibilityProfile::Exploratory, EligibilityProfile::Strict] {
+            for mismatch in ["gap", "outside", "chromosome", "strand"] {
+                let (samples, isoforms, assignments, mut inputs, mut options) =
+                    strict_representation_fixture(true, true);
+                options.eligibility_profile = profile;
+                let read = &mut inputs[0].coverage.as_mut().unwrap().reads[0];
+                match mismatch {
+                    "gap" => {
+                        read.match_blocks = vec![
+                            Interval::new(Coord::new(100), Coord::new(110)).unwrap(),
+                            Interval::new(Coord::new(115), Coord::new(120)).unwrap(),
+                        ]
+                    }
+                    "outside" => {
+                        read.match_blocks =
+                            vec![Interval::new(Coord::new(111), Coord::new(120)).unwrap()]
+                    }
+                    "chromosome" => read.chrom = "chr2".to_owned(),
+                    "strand" => read.strand = Strand::Minus,
+                    _ => unreachable!(),
+                }
+                // The other 99 assigned reads cover this site but have no calls.
+                let error =
+                    aggregate_modifications(&samples, &isoforms, &assignments, &inputs, &options)
+                        .unwrap_err()
+                        .to_string();
+                assert!(
+                    error.contains("outside its primary BAM match blocks"),
+                    "{profile:?}/{mismatch}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

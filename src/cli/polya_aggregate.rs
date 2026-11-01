@@ -112,7 +112,6 @@ pub(crate) fn prepare_flow(
     args: &super::flow::Args,
 ) -> anyhow::Result<Option<(Vec<crate::polya::SampleInput>, crate::polya::ReadIdMode)>> {
     crate::flow::path_key::SafePathComponent::parse("output prefix", &args.prefix)?;
-    let polya_prefix = args.output_root.join(&args.prefix);
     let sample_rows = args
         .manifest
         .as_deref()
@@ -156,67 +155,9 @@ pub(crate) fn prepare_flow(
     } else {
         None
     };
-    if let Some((inputs, _)) = &polya_inputs {
-        if args.assignment_mode != crate::count::AssignmentMode::Unique {
-            anyhow::bail!("flow: poly(A) aggregation requires --assignment-mode unique");
-        }
-        let mut extra_inputs = inputs
-            .iter()
-            .map(|input| ("poly(A) source input", input.source.path()))
-            .collect::<Vec<_>>();
-        if let Some(manifest) = args.polya_manifest.as_deref() {
-            extra_inputs.push(("poly(A) manifest input", manifest));
-        }
-        crate::flow::path_key::reject_external_inputs_in_output_root(
-            &args.output_root,
-            extra_inputs,
-        )?;
+    // The shared flow preflight protects every direct and nested external input.
+    if polya_inputs.is_some() && args.assignment_mode != crate::count::AssignmentMode::Unique {
+        anyhow::bail!("flow: poly(A) aggregation requires --assignment-mode unique");
     }
-    let polya_outputs = crate::polya::output_paths(&polya_prefix);
-    let polya_outputs = polya_outputs
-        .iter()
-        .map(|path| ("poly(A) output", path.as_path()))
-        .collect::<Vec<_>>();
-    let mut flow_inputs = vec![("reference input", args.reference.as_path())];
-    if let Some(reads) = args.reads.as_deref() {
-        flow_inputs.push(("reads input", reads));
-    }
-    if let Some(manifest) = args.manifest.as_deref() {
-        flow_inputs.push(("sample manifest input", manifest));
-    }
-    if let Some(manifest) = args.mod_manifest.as_deref() {
-        flow_inputs.push(("modification manifest input", manifest));
-    }
-    if let Some(fasta) = args.mod_reference_fasta.as_deref() {
-        flow_inputs.push(("modification reference input", fasta));
-    }
-    if let Some(contrasts) = args.mod_contrasts.as_deref() {
-        flow_inputs.push(("modification contrasts input", contrasts));
-    }
-    if let Some(samples) = &sample_rows {
-        flow_inputs.extend(
-            samples
-                .iter()
-                .map(|row| ("sample reads input", row.reads.as_path())),
-        );
-    }
-    let mod_rows = args
-        .mod_manifest
-        .as_deref()
-        .map(crate::io::mod_manifest::read_mod_manifest_tsv)
-        .transpose()?;
-    if let Some(rows) = &mod_rows {
-        for row in rows {
-            flow_inputs.push((
-                "modification observations input",
-                row.observations.as_path(),
-            ));
-            flow_inputs.push(("modification metadata input", row.assay_metadata.as_path()));
-            if let Some(bam) = row.coverage_bam.as_deref() {
-                flow_inputs.push(("modification coverage BAM input", bam));
-            }
-        }
-    }
-    super::ensure_distinct_inputs_and_outputs(&flow_inputs, &polya_outputs)?;
     Ok(polya_inputs)
 }

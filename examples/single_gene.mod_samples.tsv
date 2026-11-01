@@ -1,0 +1,2 @@
+sample	assay_id	observations	assay_metadata	coverage_bam
+S1	a1	single_gene.observations.tsv	single_gene.assay.json	NA

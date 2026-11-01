@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "assay_id": "a1",
+  "caller": "synthetic",
+  "caller_version": "1",
+  "model_id": "synthetic-example",
+  "chemistry": "RNA004",
+  "candidate_rule": "all-context-A",
+  "source_emission_threshold": null,
+  "source_site_filter": "none",
+  "candidate_observations_complete": true,
+  "provenance_status": "user_declared",
+  "implicit_skip_policy": "not_applicable",
+  "coordinate_source": "synthetic_genomic",
+  "read_id_mapping": "sample_prefixed",
+  "source_files": []
+}

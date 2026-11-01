@@ -328,6 +328,58 @@ The summary also records `gene_error_policy`, `mergeable_genes`,
 even if an older artifact remains in their directory; aggregate downsampling state is rebuilt only
 from the mergeable subset.
 
+## Single-gene analysis (`flow-gene`)
+
+Supply all reference transcripts for one gene in a BED12/bigg file. They must
+share a chromosome and known strand; gene IDs may be missing. Supply complete
+reads or a sample manifest. The program selects the target reads while keeping
+the same global longest-alignment deduplication rule as `flow`.
+
+```bash
+trackcluster flow-gene \
+  --reference examples/ref.bed \
+  --manifest examples/single_gene.samples.tsv \
+  --output-root out/gene --prefix gene \
+  --max-reads-per-gene 0 \
+  --mod-manifest examples/single_gene.mod_samples.tsv \
+  --mod-analysis-threshold a1=0.5
+```
+
+This synthetic example produces a count of 1 and a modification fraction of 1
+for the assigned isoform at chr1:125 on the plus strand. An unrelated source
+observation is counted in the region-filter audit. No biological performance
+claim is implied by these tiny inputs. Omit the modification options for core
+discovery/counting; use a one-row sample manifest even for single-sample
+modification analysis. Existing poly(A), strict-profile and contrast options
+work through the shared downstream stages.
+
+Reuse selected reads to compare discovery settings without rescanning complete
+reads, using a new output directory:
+
+```bash
+trackcluster flow-gene \
+  --reference examples/ref.bed \
+  --manifest out/gene/gene_selected_samples.tsv \
+  --selection-provenance out/gene/gene_selection.json \
+  --output-root out/gene_rna004 --prefix gene \
+  --max-reads-per-gene 0 --platform-preset rna004
+```
+
+Keep the per-reference spans and sample/group identities unchanged, and do not
+loosen either preparation overlap threshold. Snapshot hashes and these
+conditions are checked. Add the modification options again if this comparison
+also needs modification results. For recounting existing discovery, use
+`flow-gene --count-only` with the same reference, output root, prefix and sample
+manifest; discovery defaults are restored from selection provenance.
+
+Clustering has one effective worker. The default 5,000-read cap still applies
+unless explicitly disabled. Cross-gene sharing can yield different counts from
+full-reference flow, and a single-gene reference cannot diagnose cross-gene
+fusion. The reported 5'/3' overhangs are geometric diagnostics, not contamination
+rates. Reads from nested genes can remain entirely within the target span.
+For isolated genes, comparisons to full flow should use the same gene label
+and disable sampling; reservoir sampling also depends on input ordering.
+
 ## Step 0 - Validate inputs (optional but recommended)
 
 Before running the pipeline, sanity-check your files parse cleanly:

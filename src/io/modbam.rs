@@ -498,7 +498,7 @@ fn header_text(value: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn command_tokens(command: &str) -> Vec<String> {
+pub(crate) fn command_tokens(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut token = String::new();
     let mut quote = None;
@@ -540,7 +540,7 @@ fn command_tokens(command: &str) -> Vec<String> {
     tokens
 }
 
-fn option_values(tokens: &[String], names: &[&str]) -> Vec<String> {
+pub(crate) fn option_values(tokens: &[String], names: &[&str]) -> Vec<String> {
     let mut values = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
@@ -560,7 +560,7 @@ fn option_values(tokens: &[String], names: &[&str]) -> Vec<String> {
     values
 }
 
-fn is_dorado_program_identity(value: &str) -> bool {
+pub(crate) fn is_dorado_program_identity(value: &str) -> bool {
     let basename = value
         .rsplit(['/', '\\'])
         .next()

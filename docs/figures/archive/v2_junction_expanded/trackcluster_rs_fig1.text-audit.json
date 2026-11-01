@@ -1,0 +1,884 @@
+[
+  {
+    "text": "TrackCluster-RS",
+    "x": 32,
+    "y": 43,
+    "width": 250.75,
+    "font_px": 32
+  },
+  {
+    "text": "Isoform discovery, quantification and RNA modification analysis",
+    "x": 32,
+    "y": 77,
+    "width": 646.85,
+    "font_px": 23
+  },
+  {
+    "text": "a",
+    "x": 32,
+    "y": 133,
+    "width": 16.13,
+    "font_px": 29
+  },
+  {
+    "text": "From long reads to an isoform-resolved transcriptome",
+    "x": 63,
+    "y": 132,
+    "width": 594.28,
+    "font_px": 23
+  },
+  {
+    "text": "Long-read inputs",
+    "x": 52,
+    "y": 181,
+    "width": 171.49,
+    "font_px": 21
+  },
+  {
+    "text": "Pool & cluster by gene",
+    "x": 351,
+    "y": 181,
+    "width": 226.39,
+    "font_px": 21
+  },
+  {
+    "text": "Shared isoform catalog",
+    "x": 678,
+    "y": 181,
+    "width": 233.39,
+    "font_px": 21
+  },
+  {
+    "text": "Biological outputs",
+    "x": 1000,
+    "y": 181,
+    "width": 183.16,
+    "font_px": 21
+  },
+  {
+    "text": "Aligned reads (BAM / BED)",
+    "x": 52,
+    "y": 208,
+    "width": 218.08,
+    "font_px": 18
+  },
+  {
+    "text": "S1",
+    "x": 52,
+    "y": 250,
+    "width": 19.57,
+    "font_px": 16
+  },
+  {
+    "text": "S2",
+    "x": 52,
+    "y": 290,
+    "width": 19.57,
+    "font_px": 16
+  },
+  {
+    "text": "One or multiple samples",
+    "x": 52,
+    "y": 324,
+    "width": 194.08,
+    "font_px": 18
+  },
+  {
+    "text": "Reference: GTF / GFF3 / BED",
+    "x": 52,
+    "y": 386,
+    "width": 242.06,
+    "font_px": 18
+  },
+  {
+    "text": "Gene 1",
+    "x": 380.48,
+    "y": 218,
+    "width": 59.04,
+    "font_px": 18
+  },
+  {
+    "text": "Gene 2",
+    "x": 523.48,
+    "y": 218,
+    "width": 59.04,
+    "font_px": 18
+  },
+  {
+    "text": "Correct junctions → cluster chains",
+    "x": 351,
+    "y": 338,
+    "width": 298.07,
+    "font_px": 18
+  },
+  {
+    "text": "Default mode; parallel in Rust",
+    "x": 351,
+    "y": 363,
+    "width": 236.12,
+    "font_px": 18
+  },
+  {
+    "text": "Alternative: exon / intron overlap",
+    "x": 351,
+    "y": 388,
+    "width": 258.14,
+    "font_px": 18
+  },
+  {
+    "text": "I1",
+    "x": 678,
+    "y": 236,
+    "width": 14.18,
+    "font_px": 17
+  },
+  {
+    "text": "I2",
+    "x": 678,
+    "y": 266,
+    "width": 14.18,
+    "font_px": 17
+  },
+  {
+    "text": "I3",
+    "x": 678,
+    "y": 296,
+    "width": 14.18,
+    "font_px": 17
+  },
+  {
+    "text": "Known + novel structures",
+    "x": 678,
+    "y": 323,
+    "width": 202.61,
+    "font_px": 18
+  },
+  {
+    "text": "Unique read-to-isoform map",
+    "x": 684.69,
+    "y": 383,
+    "width": 227.62,
+    "font_px": 17
+  },
+  {
+    "text": "Structures",
+    "x": 1090,
+    "y": 233,
+    "width": 86.59,
+    "font_px": 19
+  },
+  {
+    "text": "Counts &",
+    "x": 1070,
+    "y": 291,
+    "width": 78.15,
+    "font_px": 19
+  },
+  {
+    "text": "isoform usage",
+    "x": 1070,
+    "y": 314,
+    "width": 119.33,
+    "font_px": 19
+  },
+  {
+    "text": "RNA",
+    "x": 1080,
+    "y": 360,
+    "width": 40.12,
+    "font_px": 19
+  },
+  {
+    "text": "modifications*",
+    "x": 1080,
+    "y": 383,
+    "width": 118.28,
+    "font_px": 19
+  },
+  {
+    "text": "b",
+    "x": 32,
+    "y": 454,
+    "width": 17.71,
+    "font_px": 29
+  },
+  {
+    "text": "Splice-junction correction in junction mode",
+    "x": 63,
+    "y": 453,
+    "width": 474.08,
+    "font_px": 23
+  },
+  {
+    "text": "1",
+    "x": 59.27,
+    "y": 498,
+    "width": 9.45,
+    "font_px": 17
+  },
+  {
+    "text": "Collect locus-wide",
+    "x": 85,
+    "y": 494,
+    "width": 166.81,
+    "font_px": 19
+  },
+  {
+    "text": "splice-site evidence",
+    "x": 85,
+    "y": 517,
+    "width": 179.54,
+    "font_px": 19
+  },
+  {
+    "text": "2",
+    "x": 450.27,
+    "y": 498,
+    "width": 9.45,
+    "font_px": 17
+  },
+  {
+    "text": "Resolve sites by support",
+    "x": 476,
+    "y": 494,
+    "width": 224.9,
+    "font_px": 19
+  },
+  {
+    "text": "and correction distance",
+    "x": 476,
+    "y": 517,
+    "width": 214.33,
+    "font_px": 19
+  },
+  {
+    "text": "3",
+    "x": 895.27,
+    "y": 498,
+    "width": 9.45,
+    "font_px": 17
+  },
+  {
+    "text": "Rebuild and validate",
+    "x": 921,
+    "y": 494,
+    "width": 184.76,
+    "font_px": 19
+  },
+  {
+    "text": "corrected read tracks",
+    "x": 921,
+    "y": 517,
+    "width": 193.27,
+    "font_px": 19
+  },
+  {
+    "text": "Reference",
+    "x": 106,
+    "y": 637,
+    "width": 78.43,
+    "font_px": 17
+  },
+  {
+    "text": "Reads",
+    "x": 261,
+    "y": 637,
+    "width": 49.14,
+    "font_px": 17
+  },
+  {
+    "text": "Weighted site support (illustrative)",
+    "x": 53,
+    "y": 658,
+    "width": 256.05,
+    "font_px": 17
+  },
+  {
+    "text": "k",
+    "x": 66.5,
+    "y": 713,
+    "width": 8.5,
+    "font_px": 17
+  },
+  {
+    "text": "8",
+    "x": 121.55,
+    "y": 676,
+    "width": 8.9,
+    "font_px": 16
+  },
+  {
+    "text": "2",
+    "x": 155.55,
+    "y": 724,
+    "width": 8.9,
+    "font_px": 16
+  },
+  {
+    "text": "6",
+    "x": 259.55,
+    "y": 692,
+    "width": 8.9,
+    "font_px": 16
+  },
+  {
+    "text": "1",
+    "x": 341.55,
+    "y": 732,
+    "width": 8.9,
+    "font_px": 16
+  },
+  {
+    "text": "Genomic splice-site position",
+    "x": 125.18,
+    "y": 774,
+    "width": 211.65,
+    "font_px": 17
+  },
+  {
+    "text": "Site weights: read = 1; reference = 5",
+    "x": 53,
+    "y": 808,
+    "width": 290.17,
+    "font_px": 18
+  },
+  {
+    "text": "Low support; eligible anchor within δ",
+    "x": 450,
+    "y": 553,
+    "width": 318.91,
+    "font_px": 18
+  },
+  {
+    "text": "Correct position",
+    "x": 642,
+    "y": 583,
+    "width": 139.01,
+    "font_px": 18
+  },
+  {
+    "text": "High support, including non-reference sites",
+    "x": 450,
+    "y": 636,
+    "width": 373.03,
+    "font_px": 18
+  },
+  {
+    "text": "Retain position",
+    "x": 642,
+    "y": 669,
+    "width": 130.0,
+    "font_px": 18
+  },
+  {
+    "text": "Low support; no eligible correction target",
+    "x": 450,
+    "y": 720,
+    "width": 356.02,
+    "font_px": 18
+  },
+  {
+    "text": "Read → unused",
+    "x": 642,
+    "y": 756,
+    "width": 130.09,
+    "font_px": 18
+  },
+  {
+    "text": "Defaults: k = 5; δ = 10 bp (configurable)",
+    "x": 450,
+    "y": 808,
+    "width": 316.2,
+    "font_px": 18
+  },
+  {
+    "text": "Reference remains unchanged",
+    "x": 894,
+    "y": 551,
+    "width": 232.48,
+    "font_px": 17
+  },
+  {
+    "text": "Corrected reads",
+    "x": 894,
+    "y": 609,
+    "width": 121.89,
+    "font_px": 17
+  },
+  {
+    "text": "Validate exon geometry",
+    "x": 894,
+    "y": 713,
+    "width": 202.07,
+    "font_px": 18
+  },
+  {
+    "text": "Distinct, ordered internal boundaries",
+    "x": 894,
+    "y": 739,
+    "width": 265.06,
+    "font_px": 16.5
+  },
+  {
+    "text": "Positive exons within the read span",
+    "x": 894,
+    "y": 762,
+    "width": 258.65,
+    "font_px": 16.5
+  },
+  {
+    "text": "Invalid reconstruction → unused",
+    "x": 894,
+    "y": 787,
+    "width": 242.86,
+    "font_px": 17
+  },
+  {
+    "text": "Then cluster corrected chains",
+    "x": 894,
+    "y": 811,
+    "width": 256.09,
+    "font_px": 18
+  },
+  {
+    "text": "c",
+    "x": 32,
+    "y": 852,
+    "width": 16.13,
+    "font_px": 29
+  },
+  {
+    "text": "Cluster corrected chains with terminal evidence",
+    "x": 63,
+    "y": 851,
+    "width": 522.79,
+    "font_px": 23
+  },
+  {
+    "text": "Collapse compatible",
+    "x": 53,
+    "y": 901,
+    "width": 184.77,
+    "font_px": 19
+  },
+  {
+    "text": "5′ fragments",
+    "x": 53,
+    "y": 924,
+    "width": 112.26,
+    "font_px": 19
+  },
+  {
+    "text": "Retain supported",
+    "x": 306,
+    "y": 901,
+    "width": 156.23,
+    "font_px": 19
+  },
+  {
+    "text": "5′ starts",
+    "x": 306,
+    "y": 924,
+    "width": 72.15,
+    "font_px": 19
+  },
+  {
+    "text": "Retain supported",
+    "x": 559,
+    "y": 901,
+    "width": 156.23,
+    "font_px": 19
+  },
+  {
+    "text": "3′ ends",
+    "x": 559,
+    "y": 924,
+    "width": 64.75,
+    "font_px": 19
+  },
+  {
+    "text": "Compatible reads merge;",
+    "x": 53,
+    "y": 1110,
+    "width": 190.87,
+    "font_px": 17
+  },
+  {
+    "text": "membership is retained.",
+    "x": 53,
+    "y": 1133,
+    "width": 181.41,
+    "font_px": 17
+  },
+  {
+    "text": "Optional SL evidence;",
+    "x": 307,
+    "y": 1110,
+    "width": 166.33,
+    "font_px": 17
+  },
+  {
+    "text": "off by default.",
+    "x": 307,
+    "y": 1133,
+    "width": 102.07,
+    "font_px": 17
+  },
+  {
+    "text": "Same-chain 3′ support;",
+    "x": 560,
+    "y": 1110,
+    "width": 174.23,
+    "font_px": 17
+  },
+  {
+    "text": "endpoints are retained.",
+    "x": 560,
+    "y": 1133,
+    "width": 173.9,
+    "font_px": 17
+  },
+  {
+    "text": "Terminal support is determined before batching.",
+    "x": 53,
+    "y": 1176,
+    "width": 382.2,
+    "font_px": 18
+  },
+  {
+    "text": "Alternative mode: two-pass exon / intron overlap clustering",
+    "x": 53,
+    "y": 1207,
+    "width": 467.24,
+    "font_px": 18
+  },
+  {
+    "text": "d",
+    "x": 812,
+    "y": 852,
+    "width": 17.71,
+    "font_px": 29
+  },
+  {
+    "text": "Interpret transcript structures",
+    "x": 843,
+    "y": 851,
+    "width": 324.64,
+    "font_px": 23
+  },
+  {
+    "text": "Reference",
+    "x": 836,
+    "y": 892,
+    "width": 78.43,
+    "font_px": 17
+  },
+  {
+    "text": "Query isoform",
+    "x": 985,
+    "y": 892,
+    "width": 106.75,
+    "font_px": 17
+  },
+  {
+    "text": "Terminal exon gain / loss",
+    "x": 814,
+    "y": 919,
+    "width": 205.65,
+    "font_px": 18.5
+  },
+  {
+    "text": "UTR extension / truncation",
+    "x": 814,
+    "y": 973,
+    "width": 219.02,
+    "font_px": 18.5
+  },
+  {
+    "text": "Exon inclusion / skipping",
+    "x": 814,
+    "y": 1027,
+    "width": 202.59,
+    "font_px": 18.5
+  },
+  {
+    "text": "Intron retention",
+    "x": 814,
+    "y": 1081,
+    "width": 124.44,
+    "font_px": 18.5
+  },
+  {
+    "text": "Alternative splice site",
+    "x": 814,
+    "y": 1135,
+    "width": 173.77,
+    "font_px": 18.5
+  },
+  {
+    "text": "Gene fusion",
+    "x": 814,
+    "y": 1189,
+    "width": 99.76,
+    "font_px": 18.5
+  },
+  {
+    "text": "11 event labels + annotated reference",
+    "x": 814,
+    "y": 1244,
+    "width": 285.9,
+    "font_px": 17
+  },
+  {
+    "text": "e",
+    "x": 32,
+    "y": 1282,
+    "width": 16.13,
+    "font_px": 29
+  },
+  {
+    "text": "Quantify across samples",
+    "x": 63,
+    "y": 1281,
+    "width": 272.28,
+    "font_px": 23
+  },
+  {
+    "text": "One shared catalog, separate sample counts",
+    "x": 52,
+    "y": 1322,
+    "width": 378.12,
+    "font_px": 19
+  },
+  {
+    "text": "I1",
+    "x": 53,
+    "y": 1426,
+    "width": 15.01,
+    "font_px": 18
+  },
+  {
+    "text": "I2",
+    "x": 53,
+    "y": 1474,
+    "width": 15.01,
+    "font_px": 18
+  },
+  {
+    "text": "I3",
+    "x": 53,
+    "y": 1522,
+    "width": 15.01,
+    "font_px": 18
+  },
+  {
+    "text": "A1",
+    "x": 317.99,
+    "y": 1388,
+    "width": 22.02,
+    "font_px": 18
+  },
+  {
+    "text": "A2",
+    "x": 366.99,
+    "y": 1388,
+    "width": 22.02,
+    "font_px": 18
+  },
+  {
+    "text": "B1",
+    "x": 415.99,
+    "y": 1388,
+    "width": 22.02,
+    "font_px": 18
+  },
+  {
+    "text": "B2",
+    "x": 464.99,
+    "y": 1388,
+    "width": 22.02,
+    "font_px": 18
+  },
+  {
+    "text": "Condition A",
+    "x": 312.64,
+    "y": 1356,
+    "width": 82.72,
+    "font_px": 16
+  },
+  {
+    "text": "Condition B",
+    "x": 410.64,
+    "y": 1356,
+    "width": 82.72,
+    "font_px": 16
+  },
+  {
+    "text": "Isoform × sample count matrix",
+    "x": 308,
+    "y": 1558,
+    "width": 228.16,
+    "font_px": 17
+  },
+  {
+    "text": "Counts → within-gene usage → group summaries",
+    "x": 99.41,
+    "y": 1596,
+    "width": 398.19,
+    "font_px": 18
+  },
+  {
+    "text": "Each assigned molecule contributes to one isoform.",
+    "x": 52,
+    "y": 1636,
+    "width": 389.32,
+    "font_px": 17
+  },
+  {
+    "text": "f",
+    "x": 617,
+    "y": 1282,
+    "width": 9.66,
+    "font_px": 29
+  },
+  {
+    "text": "Resolve RNA modifications by isoform*",
+    "x": 648,
+    "y": 1281,
+    "width": 433.25,
+    "font_px": 23
+  },
+  {
+    "text": "Dorado modBAM / m6Anet calls",
+    "x": 636,
+    "y": 1323,
+    "width": 288.21,
+    "font_px": 19
+  },
+  {
+    "text": "Normalize sites",
+    "x": 1073,
+    "y": 1323,
+    "width": 123.03,
+    "font_px": 18
+  },
+  {
+    "text": "Join unique assignments; retain per-read call states",
+    "x": 636,
+    "y": 1351,
+    "width": 399.8,
+    "font_px": 17.5
+  },
+  {
+    "text": "Site 1",
+    "x": 815.26,
+    "y": 1385,
+    "width": 43.47,
+    "font_px": 17
+  },
+  {
+    "text": "Site 2",
+    "x": 953.26,
+    "y": 1385,
+    "width": 43.47,
+    "font_px": 17
+  },
+  {
+    "text": "Site 3",
+    "x": 1098.26,
+    "y": 1385,
+    "width": 43.47,
+    "font_px": 17
+  },
+  {
+    "text": "I1",
+    "x": 638,
+    "y": 1421,
+    "width": 15.01,
+    "font_px": 18
+  },
+  {
+    "text": "I2",
+    "x": 638,
+    "y": 1467,
+    "width": 15.01,
+    "font_px": 18
+  },
+  {
+    "text": "I3",
+    "x": 638,
+    "y": 1513,
+    "width": 15.01,
+    "font_px": 18
+  },
+  {
+    "text": "?",
+    "x": 833.33,
+    "y": 1503.3,
+    "width": 7.33,
+    "font_px": 12
+  },
+  {
+    "text": "Modified",
+    "x": 658,
+    "y": 1555,
+    "width": 60.48,
+    "font_px": 16
+  },
+  {
+    "text": "Unmodified",
+    "x": 770,
+    "y": 1555,
+    "width": 80.93,
+    "font_px": 16
+  },
+  {
+    "text": "?",
+    "x": 884.33,
+    "y": 1554,
+    "width": 7.33,
+    "font_px": 12
+  },
+  {
+    "text": "Unknown",
+    "x": 902,
+    "y": 1555,
+    "width": 66.7,
+    "font_px": 16
+  },
+  {
+    "text": "Site absent",
+    "x": 1036,
+    "y": 1555,
+    "width": 80.05,
+    "font_px": 16
+  },
+  {
+    "text": "Modified fraction = modified / callable molecules",
+    "x": 731.65,
+    "y": 1596,
+    "width": 382.69,
+    "font_px": 18
+  },
+  {
+    "text": "Coverage QC · Wilson intervals · effect-size contrasts",
+    "x": 636,
+    "y": 1636,
+    "width": 404.35,
+    "font_px": 17
+  },
+  {
+    "text": "Schematic tracks, support values and matrix intensities.",
+    "x": 32,
+    "y": 1678,
+    "width": 393.95,
+    "font_px": 16
+  },
+  {
+    "text": "* Optional modification analysis; contrasts are descriptive.",
+    "x": 818.92,
+    "y": 1678,
+    "width": 409.08,
+    "font_px": 16
+  }
+]

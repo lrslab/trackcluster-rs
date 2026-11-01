@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Fix Dorado provenance recovery for real basecaller/aligner chains and models
+  recorded in used read groups. Bind version/model/emission evidence to actual
+  primary read sources, preserve conflicts, and record auditable source details.
+  Recognize the audited Dorado 1.3.0 RNA004 sup v5.2.0 m6A_DRACH v1 encoder's
+  unfiltered motif policy without inventing a numeric threshold or converting
+  missing probabilities to unmodified calls. Existing assay JSON remains readable.
+
+- Add `flow-gene`: select one reference gene from complete reads, then reuse
+  flow discovery, assignment, counting, annotation, poly(A) and modification
+  stages. Normalize missing gene labels, preserve global deduplication, publish
+  hashed per-sample snapshots and validate snapshot/count-only reuse.
+- Bound single-gene modification retention by selected-read spans and final
+  assignments; preserve site QC denominators and distinguish zero-assignment
+  samples. Publish the scope and filtering audit with the modification generation.
+
 ## 0.3.2
 
 _Prepared for release: 2026-10-04._

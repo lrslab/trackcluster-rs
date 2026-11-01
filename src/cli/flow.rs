@@ -273,11 +273,12 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-const MOD_AGGREGATE_OUTPUT_SUFFIXES: [&str; 4] = [
+const MOD_AGGREGATE_OUTPUT_SUFFIXES: [&str; 5] = [
     ".mod_join_qc.tsv",
     ".mod_site_join_qc.tsv",
     ".isoform_mod_sites.tsv",
     ".isoform_mod_design.tsv",
+    ".mod_region_filter.tsv",
 ];
 const MOD_CONTRAST_OUTPUT_SUFFIX: &str = ".isoform_mod_contrasts.tsv";
 
@@ -322,7 +323,68 @@ impl Args {
     }
 }
 
+fn validate_external_inputs(args: &Args, provenance: Option<&Path>) -> anyhow::Result<()> {
+    let mut inputs = vec![("reference input", args.reference.clone())];
+    for (role, path) in [
+        ("reads input", args.reads.as_deref()),
+        ("sample manifest input", args.manifest.as_deref()),
+        ("selection provenance", provenance),
+        ("modification manifest input", args.mod_manifest.as_deref()),
+        (
+            "modification reference input",
+            args.mod_reference_fasta.as_deref(),
+        ),
+        (
+            "modification contrasts input",
+            args.mod_contrasts.as_deref(),
+        ),
+        ("poly(A) manifest input", args.polya_manifest.as_deref()),
+        ("poly(A) BAM input", args.polya_bam.as_deref()),
+        ("poly(A) Nanopolish input", args.polya_nanopolish.as_deref()),
+    ] {
+        if let Some(path) = path {
+            inputs.push((role, path.to_path_buf()));
+        }
+    }
+    if let Some(manifest) = &args.manifest {
+        for row in crate::io::manifest::read_manifest_tsv(manifest)? {
+            inputs.push(("sample reads input", row.reads));
+        }
+    }
+    if let Some(manifest) = &args.polya_manifest {
+        for row in crate::polya::read_manifest(manifest)? {
+            inputs.push(("poly(A) source input", row.source.path().to_path_buf()));
+        }
+    }
+    if let Some(manifest) = &args.mod_manifest {
+        for row in crate::io::mod_manifest::read_mod_manifest_tsv(manifest)? {
+            inputs.push(("modification observations input", row.observations));
+            inputs.push(("modification metadata input", row.assay_metadata));
+            if let Some(bam) = row.coverage_bam {
+                inputs.push(("modification coverage input", bam));
+            }
+        }
+    }
+    if let Some(fasta) = &args.mod_reference_fasta {
+        let mut fai = fasta.as_os_str().to_owned();
+        fai.push(".fai");
+        inputs.push(("modification FASTA index input", PathBuf::from(fai)));
+    }
+    // Check before the shared runner invalidates current outputs or creates managed state.
+    crate::flow::path_key::reject_external_inputs_in_output_root(
+        &args.output_root,
+        inputs.iter().map(|(role, path)| (*role, path.as_path())),
+    )
+}
+
 pub fn run(args: Args) -> anyhow::Result<()> {
+    run_with_single_gene(args, None)
+}
+
+pub(crate) fn run_with_single_gene(
+    args: Args,
+    single: Option<crate::flow::single_gene::SingleGeneOptions>,
+) -> anyhow::Result<()> {
     if args.reads.is_some() && args.manifest.is_some() {
         anyhow::bail!("flow: use either --reads or --manifest, not both");
     }
@@ -362,6 +424,12 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     {
         anyhow::bail!("flow: modification analysis options require --mod-manifest");
     }
+    validate_external_inputs(
+        &args,
+        single
+            .as_ref()
+            .and_then(|mode| mode.selection_provenance.as_deref()),
+    )?;
     let polya_prefix = args.output_root.join(&args.prefix);
     let polya_inputs = crate::cli::polya_aggregate::prepare_flow(&args)?;
     let junction = args.junction_config();
@@ -378,64 +446,59 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     if mod_manifest.is_some() {
         crate::modification::generation::ensure_managed(&mod_output_prefix)?;
     }
-    crate::modification::generation::invalidate_current(&mod_output_prefix)?;
-
-    // A failed core rerun can already have replaced catalogs or assignments.
-    // Invalidate old poly(A) tables before any of those writes can occur.
-    for suffix in crate::polya::OUTPUT_SUFFIXES {
-        remove_stale_optional_output(&polya_prefix, suffix)?;
-    }
-
-    let result = crate::flow::full::run_full_flow(crate::flow::full::FullFlowOptions {
-        cluster_mode: args.cluster_mode,
-        reads: args.reads,
-        manifest: args.manifest,
-        reference: args.reference,
-        output_root: args.output_root,
-        prefix: args.prefix,
-        prepare: crate::flow::config::PrepareConfig {
-            fraction_read: args.prepare_fraction_read,
-            fraction_ref: args.prepare_fraction_ref,
-        },
-        clustering: crate::flow::config::ClusteringConfig {
-            sw_score: args.sw_score,
-            batch_size: args.batch_size,
-            batch_rounds: args.batch_rounds,
-            name2_mode: args.name2_mode,
-            junction,
-            overlap: crate::flow::config::OverlapConfig {
-                cutoff1: args.overlap_cutoff1,
-                cutoff2: args.overlap_cutoff2,
-                intron_weight: args.overlap_intron_weight,
+    let (result, prepared_gene) = crate::flow::full::run_full_flow_with_single_gene(
+        crate::flow::full::FullFlowOptions {
+            cluster_mode: args.cluster_mode,
+            reads: args.reads,
+            manifest: args.manifest,
+            reference: args.reference,
+            output_root: args.output_root,
+            prefix: args.prefix,
+            prepare: crate::flow::config::PrepareConfig {
+                fraction_read: args.prepare_fraction_read,
+                fraction_ref: args.prepare_fraction_ref,
             },
-        },
-        counting: crate::flow::config::CountingConfig {
-            assignment_mode: args.assignment_mode,
-            unique_assignment: crate::count::UniqueAssignmentOptions {
-                junction_offset: args.unique_assignment_junction_offset,
+            clustering: crate::flow::config::ClusteringConfig {
+                sw_score: args.sw_score,
+                batch_size: args.batch_size,
+                batch_rounds: args.batch_rounds,
+                name2_mode: args.name2_mode,
+                junction,
+                overlap: crate::flow::config::OverlapConfig {
+                    cutoff1: args.overlap_cutoff1,
+                    cutoff2: args.overlap_cutoff2,
+                    intron_weight: args.overlap_intron_weight,
+                },
             },
-        },
-        runtime: crate::flow::config::RuntimeConfig {
-            threads: args.threads,
-            force: args.force,
-            progress_every: args.progress_every,
-            heartbeat_seconds: args.heartbeat_seconds,
-            heartbeat_top: args.heartbeat_top,
-            gene_error_policy: if args.strict_gene_errors {
-                crate::flow::config::GeneErrorPolicy::Strict
-            } else {
-                crate::flow::config::GeneErrorPolicy::Continue
+            counting: crate::flow::config::CountingConfig {
+                assignment_mode: args.assignment_mode,
+                unique_assignment: crate::count::UniqueAssignmentOptions {
+                    junction_offset: args.unique_assignment_junction_offset,
+                },
             },
-            invalid_read_policy: args.invalid_read_policy,
+            runtime: crate::flow::config::RuntimeConfig {
+                threads: args.threads,
+                force: args.force,
+                progress_every: args.progress_every,
+                heartbeat_seconds: args.heartbeat_seconds,
+                heartbeat_top: args.heartbeat_top,
+                gene_error_policy: if args.strict_gene_errors {
+                    crate::flow::config::GeneErrorPolicy::Strict
+                } else {
+                    crate::flow::config::GeneErrorPolicy::Continue
+                },
+                invalid_read_policy: args.invalid_read_policy,
+            },
+            downsample: crate::flow::config::DownsampleConfig {
+                genes: args.downsample_genes,
+                max_reads_per_gene: args.max_reads_per_gene,
+                seed: args.downsample_seed,
+            },
+            emit_pooled_reads: args.emit_pooled_reads,
+            count_only: args.count_only,
         },
-        downsample: crate::flow::config::DownsampleConfig {
-            genes: args.downsample_genes,
-            max_reads_per_gene: args.max_reads_per_gene,
-            seed: args.downsample_seed,
-        },
-        emit_pooled_reads: args.emit_pooled_reads,
-        count_only: args.count_only,
-    })?;
+        single.as_ref(),
+    )?;
 
     if let Some((inputs, mode)) = polya_inputs {
         crate::cli::polya_aggregate::run_with_inputs(
@@ -452,6 +515,10 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     }
 
     if let Some(mod_manifest) = mod_manifest.as_deref() {
+        let scope = prepared_gene
+            .as_ref()
+            .map(crate::modification::scope::AnalysisScope::from_prepared)
+            .transpose()?;
         let sample_manifest = flow_manifest
             .as_deref()
             .expect("validated modification flow manifest");
@@ -470,7 +537,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             sites: generation.sites.clone(),
             design: generation.design.clone(),
         };
-        let generation_options = crate::modification::generation::GenerationOptions::new(
+        let mut generation_options = crate::modification::generation::GenerationOptions::new(
             mod_thresholds.clone(),
             args.mod_eligibility_profile,
             args.mod_min_covering,
@@ -482,7 +549,8 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             args.mod_reference_fasta.is_some(),
             mod_contrasts.is_some(),
         );
-        let inputs_before = crate::modification::generation::collect_inputs(
+        generation_options.input_scope = scope.as_ref().map(|s| s.definition.clone());
+        let mut inputs_before = crate::modification::generation::collect_inputs(
             sample_manifest,
             &result.isoform_bed,
             read_to_isoform,
@@ -493,6 +561,12 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         .with_context(|| {
             "flow modification generation failed; no current pointer was published and flat modification outputs must not be used"
         })?;
+        if let Some(scope) = &scope {
+            if scope.inputs != scope.current_inputs()? {
+                anyhow::bail!("single-gene selection changed before modification aggregation");
+            }
+            inputs_before.extend(scope.inputs.clone());
+        }
         let generation_result = (|| -> anyhow::Result<_> {
             let mod_result = crate::cli::mod_aggregate::run_with_output_paths(
                 sample_manifest,
@@ -509,6 +583,8 @@ pub fn run(args: Args) -> anyhow::Result<()> {
                 args.mod_min_read_join_rate,
                 args.mod_allow_low_join,
                 &generation_outputs,
+                scope.as_ref(),
+                scope.as_ref().map(|_| generation.region_filter.as_path()),
             )?;
             if let Some(contrasts) = mod_contrasts.as_deref() {
                 crate::cli::mod_contrast::run_with_output_path(
@@ -517,7 +593,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
                     &generation.contrasts,
                 )?;
             }
-            let inputs_after = crate::modification::generation::collect_inputs(
+            let mut inputs_after = crate::modification::generation::collect_inputs(
                 sample_manifest,
                 &result.isoform_bed,
                 read_to_isoform,
@@ -525,6 +601,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
                 args.mod_reference_fasta.as_deref(),
                 mod_contrasts.as_deref(),
             )?;
+            if let Some(scope) = &scope { inputs_after.extend(scope.current_inputs()?); }
             if inputs_before != inputs_after {
                 anyhow::bail!("modification inputs changed while the generation was running");
             }
@@ -548,6 +625,9 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         );
     } else {
         remove_stale_modification_outputs(&mod_output_prefix)?;
+        if single.is_some() {
+            eprintln!("flow-gene: modification stage not requested (no --mod-manifest)");
+        }
     }
 
     eprintln!(

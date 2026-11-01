@@ -136,6 +136,7 @@ fn aggregate_and_effect_only_contrast_run_end_to_end() {
         source_site_filter: "none".to_owned(),
         candidate_observations_complete: true,
         provenance_status: trackcluster_rs::modification::ProvenanceStatus::UserDeclared,
+        dorado_provenance: None,
         implicit_skip_policy: ImplicitSkipPolicy::NotApplicable,
         coordinate_source: "synthetic_genomic".to_owned(),
         read_id_mapping: "explicit".to_owned(),

@@ -7,6 +7,7 @@ pub mod count_multi;
 pub mod desc;
 pub mod export;
 pub mod flow;
+pub mod flow_gene;
 pub mod gff2bigg;
 pub mod mod_aggregate;
 pub mod mod_contrast;
@@ -196,6 +197,8 @@ pub enum Commands {
     Cluster(cluster::Args),
     /// Run preparation, per-gene clustering, merging, counting, and annotation.
     Flow(Box<flow::Args>),
+    /// Discover, count, annotate and optionally aggregate modifications for one reference gene.
+    FlowGene(Box<flow_gene::Args>),
     /// Count one sample against a fixed catalog or clustered isoforms.
     Count(count::Args),
     /// Count multiple samples against a fixed catalog or clustered isoforms.
@@ -246,6 +249,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Clusterj(args) => clusterj::run(args),
         Commands::Cluster(args) => cluster::run(args),
         Commands::Flow(args) => flow::run(*args),
+        Commands::FlowGene(args) => flow_gene::run(*args),
         Commands::Count(args) => count::run(args),
         Commands::CountMulti(args) => count_multi::run(args),
         Commands::AddGene(args) => addgene::run(args),

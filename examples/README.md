@@ -12,9 +12,34 @@ commands in the top-level README can be run immediately after extraction.
   the directory containing `samples.tsv`.
 - `polya.nanopolish.tsv`: a synthetic PASS tail estimate for `read_trunc` in
   `reads.bed`, using the standard Nanopolish ten-column layout.
+- `single_gene.*`: a one-sample manifest, normalized synthetic modification
+  observations and assay metadata for the single-gene example below. The
+  existing `ref.bed` already contains one gene with two reference transcripts.
 
 All files are synthetic and intentionally small; they demonstrate file layout
 and command wiring, not biological performance.
+
+## Discover, count and aggregate modifications for one gene
+
+```bash
+trackcluster flow-gene \
+  --reference examples/ref.bed \
+  --manifest examples/single_gene.samples.tsv \
+  --output-root out/gene --prefix gene --max-reads-per-gene 0 \
+  --mod-manifest examples/single_gene.mod_samples.tsv \
+  --mod-analysis-threshold a1=0.5
+```
+
+The assigned isoform `ref_a` has count 1. Its chr1:125:+ site has one callable,
+modified molecule and modification fraction 1. The unrelated chr1:500:+ record
+appears in `gene.mod_region_filter.tsv` as an out-of-scope observation. This is
+a synthetic exploratory example, without coverage BAM or a strict-profile
+claim. `gene.mod.current.json` identifies the complete modification generation.
+
+For parameter comparisons, use `out/gene/gene_selected_samples.tsv` as the
+manifest and `--selection-provenance out/gene/gene_selection.json`, with a new
+output root outside `out/gene`. Keep the reference spans and sample identities
+fixed and retain or strengthen selection thresholds.
 
 ## Count given isoforms without discovery
 

@@ -303,6 +303,7 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
             source_site_filter: "none".to_owned(),
             candidate_observations_complete: true,
             provenance_status: trackcluster_rs::modification::ProvenanceStatus::UserDeclared,
+            dorado_provenance: None,
             implicit_skip_policy: ImplicitSkipPolicy::NotApplicable,
             coordinate_source: "synthetic_genomic".to_owned(),
             read_id_mapping: "sample_prefixed".to_owned(),

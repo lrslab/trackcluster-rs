@@ -52,8 +52,22 @@ grep -F 'polya-aggregate' "$work_dir/trackcluster-help.txt"
   --output-root "$work_dir/polya" --prefix sample --threads 1 --heartbeat-seconds 0 \
   --polya-nanopolish "$asset_root/examples/polya.nanopolish.tsv" --polya-sample S1
 
+"$trackcluster" flow-gene \
+  --reference "$asset_root/examples/ref.bed" \
+  --manifest "$asset_root/examples/single_gene.samples.tsv" \
+  --output-root "$work_dir/gene" --prefix gene --max-reads-per-gene 0 \
+  --mod-manifest "$asset_root/examples/single_gene.mod_samples.tsv" \
+  --mod-analysis-threshold a1=0.5
+"$trackcluster" flow-gene \
+  --reference "$asset_root/examples/ref.bed" \
+  --manifest "$work_dir/gene/gene_selected_samples.tsv" \
+  --selection-provenance "$work_dir/gene/gene_selection.json" \
+  --output-root "$work_dir/gene_rna004" --prefix gene \
+  --max-reads-per-gene 0 --platform-preset rna004
+
 python3 - "$work_dir" <<'PY'
 import csv
+import json
 import sys
 from pathlib import Path
 
@@ -91,6 +105,26 @@ assert calls[0]["status"] == "estimated"
 mapping = (root / "polya/sample_read_to_isoform.unique.tsv").read_text()
 assert mapping == f"read_trunc\t{calls[0]['isoform_id']}\n"
 assert rows("polya/sample.polya_qc.tsv")[0]["read_join_rate"] == "1.000000"
+gene_counts = rows("gene/gene_isoform_count.csv", ",")
+assert gene_counts == [
+    {"gene": "GENEA", "isoform_id": "ref_a", "count": "1"},
+    {"gene": "GENEA", "isoform_id": "ref_b", "count": "0"},
+]
+assert rows("gene_rna004/gene_isoform_count.csv", ",") == gene_counts
+gene_sites = {row["isoform_id"]: row for row in rows("gene/gene.isoform_mod_sites.tsv")}
+assert set(gene_sites) == {"ref_a", "ref_b"}
+assert gene_sites["ref_a"]["pos0"] == "125"
+assert gene_sites["ref_a"]["n_callable"] == "1"
+assert gene_sites["ref_a"]["n_modified"] == "1"
+assert gene_sites["ref_a"]["mod_fraction"] == "1"
+assert gene_sites["ref_b"]["n_assigned"] == "0"
+assert gene_sites["ref_b"]["mod_fraction"] == "NA"
+gene_filter = rows("gene/gene.mod_region_filter.tsv")[0]
+assert gene_filter["source_rows"] == "2"
+assert gene_filter["in_scope_rows"] == "1"
+assert gene_filter["out_of_scope_rows"] == "1"
+assert json.loads((root / "gene/gene.mod.current.json").read_text())["complete"]
+assert json.loads((root / "gene/gene_selection.json").read_text())["status"] == "complete"
 for name in [
     "single/sample_isoform.gtf",
     "single/sample_isoform.gff3",
@@ -98,5 +132,5 @@ for name in [
     "pooled/pooled.isoform_counts.matrix.tsv",
 ]:
     assert (root / name).stat().st_size > 0, name
-print("Release examples passed: flow, export, recount, fixed catalog and Nanopolish poly(A).")
+print("Release examples passed: flow, export, recount, fixed catalog, Nanopolish poly(A), single-gene modifications and snapshot reuse.")
 PY

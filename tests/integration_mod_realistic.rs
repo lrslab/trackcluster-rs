@@ -185,6 +185,7 @@ fn multi_sample_isoform_condition_effects_recover_known_integer_truth() {
         source_site_filter: "shared_exon_site".to_owned(),
         candidate_observations_complete: true,
         provenance_status: trackcluster_rs::modification::ProvenanceStatus::UserDeclared,
+        dorado_provenance: None,
         implicit_skip_policy: ImplicitSkipPolicy::NotApplicable,
         coordinate_source: "synthetic_genomic_truth".to_owned(),
         read_id_mapping: "sample_prefixed_simulated_read".to_owned(),

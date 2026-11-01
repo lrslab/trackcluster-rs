@@ -407,13 +407,14 @@ pub(crate) fn validate_gene_ids<'a>(
 }
 
 fn validate_unique_path_keys(genes: &[GeneId]) -> anyhow::Result<()> {
-    let mut by_key: HashMap<GenePathKey, &GeneId> = HashMap::new();
+    // Keys are ASCII. Use a portable namespace even on case-sensitive filesystems.
+    let mut by_key: HashMap<String, &GeneId> = HashMap::new();
     for gene in genes {
         let key = gene.path_key();
-        if let Some(previous) = by_key.insert(key.clone(), gene) {
+        if let Some(previous) = by_key.insert(key.as_str().to_ascii_lowercase(), gene) {
             if previous != gene {
                 anyhow::bail!(
-                    "gene path-key collision: biological IDs {:?} and {:?} both map to {:?}",
+                    "gene path-key collision: biological IDs {:?} and {:?} have case-insensitively equivalent keys (including {:?})",
                     previous.as_str(),
                     gene.as_str(),
                     key.as_str()
@@ -513,6 +514,7 @@ pub(crate) fn write_gene_id_marker(gene_dir: &Path, gene: &GeneId) -> anyhow::Re
         .parent()
         .context("gene directory has no output-root parent")?;
     ensure_destination_within(root, &marker)?;
+    validate_gene_id_marker(gene_dir, gene)?;
     atomic_write_with(&marker, |temporary| {
         let mut writer = BufWriter::new(temporary);
         writeln!(writer, "{}", gene.as_str())?;
@@ -520,6 +522,28 @@ pub(crate) fn write_gene_id_marker(gene_dir: &Path, gene: &GeneId) -> anyhow::Re
             .flush()
             .with_context(|| format!("flush temporary gene identity marker {marker:?}"))
     })
+}
+
+fn validate_gene_id_marker(gene_dir: &Path, gene: &GeneId) -> anyhow::Result<()> {
+    let marker = gene_dir.join(GENE_ID_MARKER_FILE);
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            anyhow::bail!("gene identity marker is not a regular file: {marker:?}");
+        }
+        Ok(_) => {
+            let identity = fs::read_to_string(&marker)
+                .with_context(|| format!("read gene identity marker {marker:?}"))?;
+            if identity.strip_suffix('\n').unwrap_or(&identity) != gene.as_str() {
+                anyhow::bail!(
+                    "gene directory identity mismatch at {gene_dir:?}: marker contains {:?}, requested gene {:?}; refusing to overwrite another gene",
+                    identity.trim_end(), gene.as_str()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("inspect {marker:?}")),
+    }
+    Ok(())
 }
 
 /// Verify that a candidate (including its resolved existing ancestor) stays beneath `root`.
@@ -568,6 +592,7 @@ pub(crate) fn ensure_destination_within(root: &Path, candidate: &Path) -> anyhow
 pub(crate) fn gene_dir_path(root: &Path, gene: &GeneId) -> anyhow::Result<PathBuf> {
     let path = root.join(gene.path_key().as_str());
     ensure_destination_within(root, &path)?;
+    validate_gene_id_marker(&path, gene)?;
     Ok(path)
 }
 
@@ -766,7 +791,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn metadata_publication_replaces_internal_hard_links_without_clobbering_targets() {
+    fn metadata_publication_preserves_hard_link_targets_and_rejects_wrong_identity() {
         let parent = fresh_temp_dir("metadata_hard_links");
         let root = parent.join("root");
         let gene_dir = root.join("GENEA");
@@ -777,9 +802,10 @@ mod tests {
         let marker = gene_dir.join(GENE_ID_MARKER_FILE);
         fs::hard_link(&protected, &marker).unwrap();
         let gene = GeneId::parse("GENEA").unwrap();
-        write_gene_id_marker(&gene_dir, &gene).unwrap();
+        let error = write_gene_id_marker(&gene_dir, &gene).unwrap_err();
+        assert!(error.to_string().contains("identity mismatch"), "{error:#}");
         assert_eq!(fs::read_to_string(&protected).unwrap(), "protected reads\n");
-        assert_eq!(fs::read_to_string(&marker).unwrap(), "GENEA\n");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "protected reads\n");
 
         let mapping = root.join("clusterj_batch_gene_paths.tsv");
         fs::hard_link(&protected, &mapping).unwrap();
@@ -787,5 +813,35 @@ mod tests {
         assert_eq!(fs::read_to_string(&protected).unwrap(), "protected reads\n");
         assert_eq!(read_gene_path_map(&mapping).unwrap(), vec![gene]);
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn gene_keys_reject_case_collisions_on_every_filesystem() {
+        for names in [["GeneA", "genea"], ["基因-A", "基因-a"]] {
+            let error = validate_gene_ids(names).unwrap_err();
+            assert!(
+                error.to_string().contains("path-key collision"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(validate_gene_ids(["GeneA", "GeneA"]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn existing_gene_identity_is_checked_on_reads_and_writes() {
+        let root = fresh_temp_dir("marker_identity");
+        let gene = GeneId::parse("GeneA").unwrap();
+        let directory = root.join("GeneA");
+        fs::create_dir(&directory).unwrap();
+        write_gene_id_marker(&directory, &gene).unwrap();
+        write_gene_id_marker(&directory, &gene).unwrap();
+        fs::write(directory.join(GENE_ID_MARKER_FILE), "OtherGene\n").unwrap();
+        assert!(gene_artifact_path(&root, &gene, "_nano.bed").is_err());
+        assert!(write_gene_id_marker(&directory, &gene).is_err());
+        assert_eq!(
+            fs::read_to_string(directory.join(GENE_ID_MARKER_FILE)).unwrap(),
+            "OtherGene\n"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

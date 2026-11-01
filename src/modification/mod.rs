@@ -6,6 +6,7 @@ pub mod aggregate;
 pub mod contrast;
 /// Transactional output generations for flow-integrated modification analysis.
 pub(crate) mod generation;
+pub(crate) mod scope;
 /// Streaming per-site summaries of isoform modification audit tables.
 pub mod site_summary;
 /// Deterministic molecule-level pseudo-sample bundle generation.
@@ -14,7 +15,7 @@ pub mod subsample;
 pub mod types;
 
 pub use types::{
-    AssayMetadata, CoverageBasis, EligibilityProfile, EligibilityReason, ImplicitSkipPolicy,
-    ModObservation, ModObservationKey, ModSiteKey, ObservationState, ProvenanceStatus, SiteState,
-    MODIFICATION_SCHEMA_VERSION,
+    AssayMetadata, CoverageBasis, DoradoEmissionPolicy, DoradoProvenanceEvidence,
+    EligibilityProfile, EligibilityReason, ImplicitSkipPolicy, ModObservation, ModObservationKey,
+    ModSiteKey, ObservationState, ProvenanceStatus, SiteState, MODIFICATION_SCHEMA_VERSION,
 };

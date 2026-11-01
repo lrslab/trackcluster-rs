@@ -169,6 +169,28 @@ Relative read paths are resolved against the manifest directory. The run builds
 one catalog and writes per-sample counts, within-gene isoform usage and group
 summaries. Add `--emit-pooled-reads` to retain the pooled read tracks.
 
+### One target gene: discover, count and analyze modifications
+
+`flow-gene` takes a reference BED12/bigg containing one gene's transcripts and
+selects its reads from complete inputs. Gene names are optional. The bundled
+single-gene example includes synthetic modification observations:
+
+```bash
+trackcluster flow-gene \
+  --reference examples/ref.bed \
+  --manifest examples/single_gene.samples.tsv \
+  --output-root out/gene --prefix gene \
+  --max-reads-per-gene 0 \
+  --mod-manifest examples/single_gene.mod_samples.tsv \
+  --mod-analysis-threshold a1=0.5
+```
+
+Use `--reads all_reads.bigg` for discovery/counting without a sample manifest.
+Selected-read snapshots support repeated parameter comparisons; see the
+[single-gene tutorial](docs/PIPELINE.md#single-gene-analysis-flow-gene).
+Clustering uses one worker in this mode. Overlapping genes and fusion calls
+require the context of a full-reference analysis.
+
 ### Given isoforms: count directly without discovery
 
 Use a reference or external BED12/bigGenePred catalog as `--isoform`:
@@ -329,6 +351,7 @@ manual batching, rejected reads and resuming completed work.
 | Task | Commands |
 | --- | --- |
 | Complete workflow | `flow` |
+| Complete workflow for one reference gene | `flow-gene` |
 | Import, validate and export | `bam2bigg`, `gff2bigg`, `validate-bed`, `export` |
 | Prepare and cluster | `preparedir`, `clusterj`, `cluster`, `clusterj_batch` (separate binary) |
 | Quantify and interpret | `count`, `count-multi`, `desc`, `addgene` |

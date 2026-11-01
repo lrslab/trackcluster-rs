@@ -209,6 +209,19 @@ pub fn read_bed12_with_mode<P: AsRef<Path>>(
 }
 
 impl<R: BufRead> Bed12Reader<R> {
+    /// Use the normal strict parser with an instrumented input stream.
+    pub(crate) fn from_reader(path: &Path, reader: R) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            line_number: 0,
+            reader,
+            line_buf: String::new(),
+            mode: BedParseMode::Strict,
+            warnings: Vec::new(),
+            rejected_reads: Vec::new(),
+        }
+    }
+
     /// Return all repairs emitted for records already consumed from this reader.
     pub fn warnings(&self) -> &[BedRepairWarning] {
         &self.warnings

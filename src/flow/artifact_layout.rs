@@ -26,6 +26,10 @@ const PREFIX_TOP_LEVEL_SUFFIXES: &[&str] = &[
     "_gene_paths.tsv",
     "_rejected_reads.tsv",
     "_pooled_reads.bed",
+    "_selection.json",
+    "_selection.tsv",
+    "_selected_reads",
+    "_selected_samples.tsv",
     "_isoform.bed",
     "_unused.bed",
     "_read_to_isoform.tsv",
@@ -45,6 +49,14 @@ const PREFIX_TOP_LEVEL_SUFFIXES: &[&str] = &[
     ".isoform_polya.tsv",
     ".read_polya.tsv",
     ".polya_qc.tsv",
+    ".mod_region_filter.tsv",
+    ".mod_join_qc.tsv",
+    ".mod_site_join_qc.tsv",
+    ".isoform_mod_sites.tsv",
+    ".isoform_mod_design.tsv",
+    ".isoform_mod_contrasts.tsv",
+    ".mod.generations",
+    ".mod.current.json",
 ];
 
 /// Keep biological gene directories disjoint from every top-level pipeline artifact.
@@ -58,19 +70,22 @@ pub(super) fn validate_pipeline_gene_namespace(
 ) -> anyhow::Result<()> {
     let mut reserved = BATCH_TOP_LEVEL_NAMES
         .iter()
-        .map(|name| (*name).to_owned())
+        .map(|name| name.to_ascii_lowercase())
         .collect::<std::collections::HashSet<_>>();
     if let Some(prefix) = prefix {
         reserved.extend(
             PREFIX_TOP_LEVEL_SUFFIXES
                 .iter()
-                .map(|suffix| format!("{}{suffix}", prefix.as_str())),
+                .map(|suffix| format!("{}{suffix}", prefix.as_str()).to_ascii_lowercase()),
         );
     }
     for gene in genes {
         let key = gene.path_key();
-        if reserved.contains(key.as_str()) {
-            if BATCH_TOP_LEVEL_NAMES.contains(&key.as_str()) {
+        if reserved.contains(&key.as_str().to_ascii_lowercase()) {
+            if BATCH_TOP_LEVEL_NAMES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key.as_str()))
+            {
                 anyhow::bail!(
                     "gene {:?} maps to reserved top-level pipeline artifact name {:?} (fixed name); choose a different biological gene ID",
                     gene.as_str(),

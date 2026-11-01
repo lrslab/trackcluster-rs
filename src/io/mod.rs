@@ -8,6 +8,7 @@ pub mod bam_subset;
 pub mod bed;
 /// Exact genomic-base coverage from primary BAM alignments.
 pub mod coverage;
+pub(crate) mod dorado_provenance;
 /// Indexed FASTA reference-base access.
 pub mod fasta;
 /// GFF3/GTF transcript annotation parsing and bigGenePred conversion.

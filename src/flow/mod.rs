@@ -9,3 +9,4 @@ pub(crate) mod path_key;
 pub mod pool;
 pub mod preparedir;
 pub(crate) mod reporting;
+pub(crate) mod single_gene;
