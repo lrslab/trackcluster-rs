@@ -6,6 +6,31 @@ use crate::cluster::clusterj::{
 };
 use crate::count::{AssignmentMode, UniqueAssignmentOptions};
 
+/// Optional discovery of unannotated, strand-specific loci after annotated genes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NovelGeneConfig {
+    /// Minimum distinct input molecules per locus and per exclusion isoform.
+    pub min_reads: usize,
+}
+
+impl Default for NovelGeneConfig {
+    fn default() -> Self {
+        Self { min_reads: 5 }
+    }
+}
+
+impl NovelGeneConfig {
+    /// Reject a zero support threshold before modifying outputs.
+    pub fn validate(self) -> Result<(), crate::config::ParameterError> {
+        if self.min_reads == 0 {
+            return Err(crate::config::ParameterError::Zero {
+                parameter: "novel gene minimum reads",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Overlap fractions used while assigning input records to per-gene folders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrepareConfig {
@@ -246,6 +271,11 @@ pub struct CountingConfig {
     pub assignment_mode: AssignmentMode,
     /// Settings used by unique assignment.
     pub unique_assignment: UniqueAssignmentOptions,
+    /// Whether a recount uses the junction offset its run was made with, not the one in
+    /// `unique_assignment`. A run that clusters always uses the one in there.
+    pub recount_keeps_junction_offset: bool,
+    /// As `recount_keeps_junction_offset`, for the 3' offset.
+    pub recount_keeps_three_prime_offset: bool,
 }
 
 /// Default per-gene read cap used to keep high-expression loci tractable.

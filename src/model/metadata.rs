@@ -114,6 +114,11 @@ impl<'a> TrackMetadataMut<'a> {
         self.set(NAME2, value);
     }
 
+    /// Set the serialized exon-frame list.
+    pub(crate) fn set_exon_frames(&mut self, value: impl Into<String>) {
+        self.set(EXON_FRAMES, value);
+    }
+
     /// Set the biological transcript-type annotation.
     pub fn set_transcript_type(&mut self, value: impl Into<String>) {
         self.set(TRANSCRIPT_TYPE, value);

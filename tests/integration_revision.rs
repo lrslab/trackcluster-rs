@@ -175,6 +175,7 @@ fn recount_invalidates_optional_results_for_cli_and_shared_api() {
                     },
                     emit_pooled_reads: false,
                     count_only: true,
+                    novel_genes: None,
                 })
                 .unwrap();
             } else {
@@ -222,13 +223,17 @@ fn failed_recount_preflight_preserves_the_previous_generation() {
 fn changing_unique_assignment_tolerance_invalidates_dependents_even_on_late_failure() {
     for late_failure in [false, true] {
         let input = inputs();
+        // The read starts 2 bp before `nearer_start` begins. Within the default
+        // tolerance that is the same start, and the read goes to the isoform with the
+        // nearer ends. At tolerance 0 the read runs past `nearer_start`, which leaves
+        // `longer_start`.
         fs::write(input.join("ref.bed"), concat!(
-            "chr1\t100\t400\tnear_ends\t0\t+\t0\t0\t0\t2\t100,100,\t0,200,\tnone\tnone\tnone\tnone\tisoform_anno\tGENEA\n",
-            "chr1\t100\t440\texact_splice\t0\t+\t0\t0\t0\t2\t105,135,\t0,205,\tnone\tnone\tnone\tnone\tisoform_anno\tGENEA\n",
+            "chr1\t100\t400\tlonger_start\t0\t+\t0\t0\t0\t2\t100,100,\t0,200,\tnone\tnone\tnone\tnone\tisoform_anno\tGENEA\n",
+            "chr1\t110\t400\tnearer_start\t0\t+\t0\t0\t0\t2\t90,100,\t0,190,\tnone\tnone\tnone\tnone\tisoform_anno\tGENEA\n",
         )).unwrap();
         fs::write(
             input.join("reads.bed"),
-            "chr1\t100\t400\tread_trunc\t0\t+\t0\t0\t0\t2\t105,95,\t0,205,\n",
+            "chr1\t108\t400\tread_trunc\t0\t+\t0\t0\t0\t2\t92,100,\t0,192,\n",
         )
         .unwrap();
         let out = TestDir::new("revision-unique-tolerance");
@@ -237,6 +242,7 @@ fn changing_unique_assignment_tolerance_invalidates_dependents_even_on_late_fail
             "initial unique assignment",
         );
         let before = fs::read(out.join("gene_read_to_isoform.unique.tsv")).unwrap();
+        assert_eq!(before, b"S1::read_trunc\tnearer_start\n");
         if late_failure {
             fs::remove_file(out.join("gene_desc.txt")).unwrap();
             fs::create_dir(out.join("gene_desc.txt")).unwrap();
@@ -250,9 +256,9 @@ fn changing_unique_assignment_tolerance_invalidates_dependents_even_on_late_fail
         } else {
             assert_success(&result, "changed unique assignment tolerance");
         }
-        assert_ne!(
+        assert_eq!(
             fs::read(out.join("gene_read_to_isoform.unique.tsv")).unwrap(),
-            before
+            b"S1::read_trunc\tlonger_start\n"
         );
         assert_optional_results_invalid(&out, &input.join("summary"));
     }
@@ -418,7 +424,12 @@ fn case_collisions_and_wrong_identity_preserve_a_previous_flow() {
     );
     let before = tree(&out);
     let original = fs::read_to_string(input.join("ref.bed")).unwrap();
-    // Assign both reference isoforms to different case spellings of the same key.
+    // Assign both reference isoforms to different case spellings of the same key. A
+    // gene only gets a folder when a read is assigned to it, and the example read ends
+    // closest to `ref_a`, so add a read on the upstream intron that only `ref_b` has.
+    let mut reads = fs::read_to_string(input.join("reads.bed")).unwrap();
+    reads.push_str("chr1\t80\t110\tread_upstream\t1\t+\t0\t0\t0\t2\t10,10,\t0,20,\tnone\tnone\tnone\t-1,-1,\tnanopore_read\tnone\tgroup1\tnone\n");
+    fs::write(input.join("reads.bed"), reads).unwrap();
     let mut lines = original.lines();
     fs::write(
         input.join("ref.bed"),

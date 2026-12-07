@@ -78,7 +78,8 @@ pub struct Args {
     #[arg(long = "sl-5prime-min-support", allow_hyphen_values = true, value_parser = crate::config::parse_minimum_support)]
     pub sl_5prime_min_support: Option<usize>,
 
-    /// Same-junction biological 3' offset tolerated for merging
+    /// Same-junction biological 3' offset tolerated for merging; a read without introns
+    /// may run this far past an isoform's 3' end, in clustering and unique counting
     #[arg(long = "same-junction-3prime-offset", allow_hyphen_values = true, value_parser = crate::config::parse_base_pair_offset)]
     pub same_junction_3prime_offset: Option<u32>,
 
@@ -106,20 +107,34 @@ pub struct Args {
     #[arg(long = "prepare-fraction-read", default_value_t = 0.01, allow_hyphen_values = true, value_parser = crate::config::parse_unit_fraction)]
     pub prepare_fraction_read: f64,
 
-    /// Prepare step: minimum fraction of reference span overlapping a read span
+    /// Prepare step: minimum fraction of reference span overlapping a read span; a read with at least half of its exonic bases in the transcript's exons matches whatever this fraction is
     #[arg(long = "prepare-fraction-ref", default_value_t = 0.05, allow_hyphen_values = true, value_parser = crate::config::parse_unit_fraction)]
     pub prepare_fraction_ref: f64,
+
+    /// Discover unannotated genes from unmatched reads after annotated-gene clustering (off by default)
+    #[arg(long = "find-novel-genes", conflicts_with = "count_only")]
+    pub find_novel_genes: bool,
+
+    /// Minimum distinct reads per novel locus and supported exclusion isoform
+    #[arg(long = "novel-gene-min-reads", requires = "find_novel_genes", value_parser = crate::config::parse_minimum_support)]
+    pub novel_gene_min_reads: Option<usize>,
 
     /// Counting mode for reads with multiple isoform candidates: fractional or unique
     #[arg(long = "assignment-mode", default_value_t = crate::count::AssignmentMode::Unique)]
     pub assignment_mode: crate::count::AssignmentMode,
 
-    /// Junction tolerance in bp used only for unique read-to-isoform assignment
-    #[arg(
-        long = "unique-assignment-junction-offset",
-        default_value_t = crate::count::DEFAULT_UNIQUE_ASSIGNMENT_JUNCTION_OFFSET
-    )]
-    pub unique_assignment_junction_offset: u32,
+    /// Junction tolerance in bp used only for unique read-to-isoform assignment; a read
+    /// end reaching at most this far into an intron counts as ending at the exon boundary;
+    /// defaults to 15, or with `flow --count-only` to the value recorded for that run
+    #[arg(long = "unique-assignment-junction-offset")]
+    pub unique_assignment_junction_offset: Option<u32>,
+
+    /// 3' end tolerance in bp for unique assignment of clustered reads: a read's 3' end
+    /// within this distance of two isoforms' 3' ends is as near to either; keep it below
+    /// --same-junction-3prime-offset so isoforms kept apart for their 3' ends stay apart;
+    /// defaults to 30, or with `flow --count-only` to the value recorded for that run
+    #[arg(long = "unique-assignment-3prime-offset")]
+    pub unique_assignment_three_prime_offset: Option<u32>,
 
     /// Dorado BAM with pt:i tags for poly(A) summaries in single-sample --reads mode.
     #[arg(long = "polya-bam", conflicts_with_all = ["polya_manifest", "polya_nanopolish", "manifest"])]
@@ -385,6 +400,9 @@ pub(crate) fn run_with_single_gene(
     args: Args,
     single: Option<crate::flow::single_gene::SingleGeneOptions>,
 ) -> anyhow::Result<()> {
+    if single.is_some() && args.find_novel_genes {
+        anyhow::bail!("flow-gene: --find-novel-genes requires whole-input flow");
+    }
     if args.reads.is_some() && args.manifest.is_some() {
         anyhow::bail!("flow: use either --reads or --manifest, not both");
     }
@@ -473,8 +491,21 @@ pub(crate) fn run_with_single_gene(
             counting: crate::flow::config::CountingConfig {
                 assignment_mode: args.assignment_mode,
                 unique_assignment: crate::count::UniqueAssignmentOptions {
-                    junction_offset: args.unique_assignment_junction_offset,
+                    junction_offset: args
+                        .unique_assignment_junction_offset
+                        .unwrap_or(crate::count::DEFAULT_UNIQUE_ASSIGNMENT_JUNCTION_OFFSET),
+                    three_prime_offset: args
+                        .unique_assignment_three_prime_offset
+                        .unwrap_or(crate::count::DEFAULT_UNIQUE_ASSIGNMENT_THREE_PRIME_OFFSET),
+                    // A read without introns ends where an isoform ends as far from it
+                    // as clustering takes spliced reads to.
+                    three_prime_reach: junction.three_prime.same_junction_three_prime_end_offset,
+                    sw_score: args.sw_score,
                 },
+                recount_keeps_junction_offset: args.unique_assignment_junction_offset.is_none(),
+                recount_keeps_three_prime_offset: args
+                    .unique_assignment_three_prime_offset
+                    .is_none(),
             },
             runtime: crate::flow::config::RuntimeConfig {
                 threads: args.threads,
@@ -496,6 +527,11 @@ pub(crate) fn run_with_single_gene(
             },
             emit_pooled_reads: args.emit_pooled_reads,
             count_only: args.count_only,
+            novel_genes: args
+                .find_novel_genes
+                .then_some(crate::flow::config::NovelGeneConfig {
+                    min_reads: args.novel_gene_min_reads.unwrap_or(5),
+                }),
         },
         single.as_ref(),
     )?;

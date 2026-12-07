@@ -595,6 +595,28 @@ pub fn run_count_multi_from_read_to_isoform_unique_with_options(
     out_prefix: &Path,
     options: crate::count::UniqueAssignmentOptions,
 ) -> anyhow::Result<MultiSampleOutputPaths> {
+    Ok(run_count_multi_unique_reporting_unplaced(
+        sample_rows,
+        isoforms,
+        reads,
+        read_to_isoform,
+        out_prefix,
+        options,
+    )?
+    .0)
+}
+
+/// Unique multi-sample counting that also returns the assignment itself, so callers
+/// can report the clustered reads that fit no isoform and the reads that were shared
+/// among several.
+pub fn run_count_multi_unique_reporting_unplaced(
+    sample_rows: &[SampleRow],
+    isoforms: &[Transcript],
+    reads: &[Transcript],
+    read_to_isoform: &[(String, String)],
+    out_prefix: &Path,
+    options: crate::count::UniqueAssignmentOptions,
+) -> anyhow::Result<(MultiSampleOutputPaths, crate::count::UniqueSelection)> {
     if let Some(parent) = out_prefix
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -602,22 +624,21 @@ pub fn run_count_multi_from_read_to_isoform_unique_with_options(
         std::fs::create_dir_all(parent).with_context(|| format!("create output dir {parent:?}"))?;
     }
 
-    let unique_pairs = crate::count::select_unique_best_read_to_isoform_with_options(
-        reads,
-        isoforms,
-        read_to_isoform,
-        options,
-    )?;
-    let result = count_multi_by_read_to_isoform(isoforms, &unique_pairs, sample_rows)?;
+    let selection =
+        crate::count::select_unique_assignments(reads, isoforms, read_to_isoform, options)?;
+    let result = count_multi_by_read_to_isoform(isoforms, &selection.read_to_isoform, sample_rows)?;
     let mut outputs = write_count_multi_outputs(sample_rows, &result, out_prefix)?;
     let provenance = unique_assignment_provenance_path(out_prefix);
     crate::flow::artifact_manifest::atomic_write_with(&provenance, |writer| {
-        crate::count::write_unique_assignment_provenance_to_writer(writer, options)
-            .map_err(Into::into)
+        crate::count::write_clustered_assignment_provenance_to_writer(
+            writer,
+            &selection.applied_options,
+        )
+        .map_err(Into::into)
     })
     .with_context(|| format!("write unique-assignment provenance {provenance:?}"))?;
     outputs.unique_assignment_provenance_tsv = Some(provenance);
-    Ok(outputs)
+    Ok((outputs, selection))
 }
 
 #[cfg(test)]

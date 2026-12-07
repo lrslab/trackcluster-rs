@@ -304,7 +304,10 @@ mod tests {
         let exact = assign_reads_to_catalog(
             &reads,
             &isoforms,
-            UniqueAssignmentOptions { junction_offset: 0 },
+            UniqueAssignmentOptions {
+                junction_offset: 0,
+                ..UniqueAssignmentOptions::default()
+            },
         )
         .unwrap();
         assert_eq!(exact.read_to_isoform[0].1, "exact_splice");

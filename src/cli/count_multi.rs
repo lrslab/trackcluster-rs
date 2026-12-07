@@ -38,12 +38,45 @@ pub struct Args {
     #[arg(long = "assignment-mode", default_value_t = crate::count::AssignmentMode::Unique)]
     pub assignment_mode: crate::count::AssignmentMode,
 
-    /// Junction tolerance in bp used only for unique read-to-isoform assignment
+    /// Junction tolerance in bp used only for unique read-to-isoform assignment; a read
+    /// end reaching at most this far into an intron counts as ending at the exon boundary
     #[arg(
         long = "unique-assignment-junction-offset",
         default_value_t = crate::count::DEFAULT_UNIQUE_ASSIGNMENT_JUNCTION_OFFSET
     )]
     pub unique_assignment_junction_offset: u32,
+
+    /// 3' end tolerance in bp for unique assignment of clustered reads: a read's 3' end
+    /// within this distance of two isoforms' 3' ends is as near to either; keep it below
+    /// --same-junction-3prime-offset so isoforms kept apart for their 3' ends stay apart;
+    /// not taken with --assign-against-catalog, which ranks every isoform and has no use
+    /// for it
+    #[arg(
+        long = "unique-assignment-3prime-offset",
+        default_value_t = crate::count::DEFAULT_UNIQUE_ASSIGNMENT_THREE_PRIME_OFFSET,
+        conflicts_with = "assign_against_catalog"
+    )]
+    pub unique_assignment_three_prime_offset: u32,
+
+    /// How far in bp a read without introns may run past an isoform's 3' end in unique
+    /// assignment; repeat the value the isoforms were clustered with; defaults to 50
+    #[arg(
+        long = "same-junction-3prime-offset",
+        allow_hyphen_values = true,
+        value_parser = crate::config::parse_base_pair_offset,
+        conflicts_with = "assign_against_catalog"
+    )]
+    pub same_junction_3prime_offset: Option<u32>,
+
+    /// Smith-Waterman score cutoff for SL-supported 5' ends in unique assignment; repeat
+    /// the value the isoforms were clustered with; default -1 treats reads as having no SW
+    /// 5' signal
+    #[arg(
+        long = "sw-score",
+        allow_hyphen_values = true,
+        conflicts_with = "assign_against_catalog"
+    )]
+    pub sw_score: Option<i64>,
 
     /// Output prefix for aggregate count, long, matrix, optional group, and unique-provenance files
     #[arg(short = 'o', long = "out")]
@@ -68,8 +101,19 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             || args.assignment_mode == crate::count::AssignmentMode::Unique,
         "count-multi: --assign-against-catalog requires --assignment-mode unique"
     );
+    anyhow::ensure!(
+        args.assignment_mode == crate::count::AssignmentMode::Unique
+            || (args.same_junction_3prime_offset.is_none() && args.sw_score.is_none()),
+        "count-multi: --same-junction-3prime-offset and --sw-score require --assignment-mode unique"
+    );
+    let defaults = crate::count::UniqueAssignmentOptions::default();
     let unique_assignment_options = crate::count::UniqueAssignmentOptions {
         junction_offset: args.unique_assignment_junction_offset,
+        three_prime_offset: args.unique_assignment_three_prime_offset,
+        three_prime_reach: args
+            .same_junction_3prime_offset
+            .unwrap_or(defaults.three_prime_reach),
+        sw_score: args.sw_score.unwrap_or(defaults.sw_score),
     };
     let sample_rows = crate::io::manifest::read_manifest_tsv(&args.manifest)?;
     let mapping_path = if args.assign_against_catalog {
@@ -146,14 +190,25 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             .with_context(|| format!("read mapping {mapping_path:?}"))?;
         if args.assignment_mode == crate::count::AssignmentMode::Unique {
             let reads = crate::count::multi::read_tagged_sample_reads(&sample_rows)?;
-            crate::count::multi::run_count_multi_from_read_to_isoform_unique_with_options(
-                &sample_rows,
-                &isoforms,
-                &reads,
-                &pairs,
-                &args.out_prefix,
-                unique_assignment_options,
-            )?
+            let (outputs, selection) =
+                crate::count::multi::run_count_multi_unique_reporting_unplaced(
+                    &sample_rows,
+                    &isoforms,
+                    &reads,
+                    &pairs,
+                    &args.out_prefix,
+                    unique_assignment_options,
+                )?;
+            if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
+                eprintln!("count-multi: {summary}");
+            }
+            if let Some(summary) = crate::count::shared_reads_summary(
+                selection.shared_reads.len(),
+                selection.read_to_isoform.len(),
+            ) {
+                eprintln!("count-multi: {summary}");
+            }
+            outputs
         } else {
             crate::count::multi::run_count_multi_from_read_to_isoform(
                 &sample_rows,
@@ -184,14 +239,25 @@ Provide --read-to-isoform, re-run clustering with --name2-mode full, or use --as
         if args.assignment_mode == crate::count::AssignmentMode::Unique {
             let reads = crate::count::multi::read_tagged_sample_reads(&sample_rows)?;
             let pairs = crate::count::read_to_isoform_from_subreads(&isoforms, &refs)?;
-            crate::count::multi::run_count_multi_from_read_to_isoform_unique_with_options(
-                &sample_rows,
-                &isoforms,
-                &reads,
-                &pairs,
-                &args.out_prefix,
-                unique_assignment_options,
-            )?
+            let (outputs, selection) =
+                crate::count::multi::run_count_multi_unique_reporting_unplaced(
+                    &sample_rows,
+                    &isoforms,
+                    &reads,
+                    &pairs,
+                    &args.out_prefix,
+                    unique_assignment_options,
+                )?;
+            if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
+                eprintln!("count-multi: {summary}");
+            }
+            if let Some(summary) = crate::count::shared_reads_summary(
+                selection.shared_reads.len(),
+                selection.read_to_isoform.len(),
+            ) {
+                eprintln!("count-multi: {summary}");
+            }
+            outputs
         } else {
             crate::count::multi::run_count_multi(&sample_rows, &isoforms, &refs, &args.out_prefix)?
         }

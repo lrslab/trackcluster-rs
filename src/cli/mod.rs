@@ -468,6 +468,8 @@ mod tests {
             "-1",
             "--unique-assignment-junction-offset",
             "7",
+            "--unique-assignment-3prime-offset",
+            "40",
         ])
         .unwrap();
 
@@ -481,7 +483,8 @@ mod tests {
                 assert_eq!(args.prefix, "sample");
                 assert_eq!(args.threads, 8);
                 assert_eq!(args.sw_score, -1);
-                assert_eq!(args.unique_assignment_junction_offset, 7);
+                assert_eq!(args.unique_assignment_junction_offset, Some(7));
+                assert_eq!(args.unique_assignment_three_prime_offset, Some(40));
             }
             _ => panic!("expected flow args"),
         }
@@ -640,7 +643,8 @@ mod tests {
                 assert_eq!(args.prefix, Some("sample".to_owned()));
                 assert_eq!(args.cluster_mode, crate::flow::full::ClusterMode::Cluster);
                 assert_eq!(args.isoform, None);
-                assert_eq!(args.unique_assignment_junction_offset, 9);
+                assert_eq!(args.unique_assignment_junction_offset, Some(9));
+                assert_eq!(args.unique_assignment_three_prime_offset, None);
             }
             _ => panic!("expected count args"),
         }
@@ -661,6 +665,8 @@ mod tests {
             "out/prefix",
             "--unique-assignment-junction-offset",
             "11",
+            "--unique-assignment-3prime-offset",
+            "20",
         ])
         .unwrap();
 
@@ -672,6 +678,7 @@ mod tests {
                 assert_eq!(args.out_prefix, PathBuf::from("out/prefix"));
                 assert_eq!(args.assignment_mode, crate::count::AssignmentMode::Unique);
                 assert_eq!(args.unique_assignment_junction_offset, 11);
+                assert_eq!(args.unique_assignment_three_prime_offset, 20);
             }
             _ => panic!("expected count-multi args"),
         }

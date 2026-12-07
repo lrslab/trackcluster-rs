@@ -78,6 +78,20 @@ impl ClusterMode {
             Self::Cluster => "_simple_coverage.bed",
         }
     }
+
+    /// How the catalog of this mode is compared with the reference when it is described.
+    ///
+    /// Junction clustering settles every splice site: a stray site is corrected to a
+    /// supported one, and a supported site is kept apart even a few bases from an
+    /// annotated one. An isoform kept for such a site is described as an alternative
+    /// splice site. Overlap clustering does not correct junctions, so there a difference
+    /// of a few bases stays alignment noise.
+    pub(super) fn description_options(self) -> crate::annotate::desc::DescOpts {
+        match self {
+            Self::Clusterj => crate::annotate::desc::DescOpts::for_settled_junctions(),
+            Self::Cluster => crate::annotate::desc::DescOpts::default(),
+        }
+    }
 }
 
 impl std::fmt::Display for ClusterMode {
@@ -168,11 +182,16 @@ pub struct FullFlowOptions {
     pub downsample: DownsampleConfig,
     pub emit_pooled_reads: bool,
     pub count_only: bool,
+    /// Disabled by default; count-only reuses the previously selected novel loci.
+    pub novel_genes: Option<crate::flow::config::NovelGeneConfig>,
 }
 
 impl FullFlowOptions {
     /// Validate all scientific and runtime parameters before any output is created.
     pub fn validate(&self) -> Result<(), crate::config::ParameterError> {
+        if let Some(config) = self.novel_genes {
+            config.validate()?;
+        }
         self.runtime.validate()?;
         self.prepare.validate()?;
         self.clustering.validate()?;
@@ -306,7 +325,7 @@ fn reservoir_sample_reads(
     seed: u64,
     invalid_read_policy: InvalidReadPolicy,
 ) -> anyhow::Result<(Vec<Transcript>, usize, Vec<RejectedReadRecord>)> {
-    let mut rng = crate::rng::Lcg64::new(seed);
+    let mut rng = crate::rng::SplitMix64::new(seed);
     // Avoid huge preallocation when downsampling is enabled by default. The vector will grow to
     // `target_reads` as needed, but most genes are far smaller than the cap.
     let mut sampled: Vec<Transcript> = Vec::with_capacity(target_reads.min(4096));
@@ -746,6 +765,10 @@ fn per_gene_run_request(
             overlap_intron_weight: args.clustering.overlap.intron_weight,
             assignment_mode: args.counting.assignment_mode.to_string(),
             unique_assignment_junction_offset: args.counting.unique_assignment.junction_offset,
+            unique_assignment_three_prime_offset: args
+                .counting
+                .unique_assignment
+                .three_prime_offset,
             invalid_read_policy: args.runtime.invalid_read_policy.to_string(),
             downsample_selected,
             max_reads_per_gene: if downsample_selected {
@@ -1114,6 +1137,13 @@ fn process_gene_inputs(
 }
 
 pub fn run_clusterj_batch(args: BatchRunOptions) -> anyhow::Result<BatchRunResult> {
+    run_clusterj_batch_with_novel(args, None)
+}
+
+fn run_clusterj_batch_with_novel(
+    args: BatchRunOptions,
+    novel: Option<(&str, &Path, crate::flow::config::NovelGeneConfig)>,
+) -> anyhow::Result<BatchRunResult> {
     args.validate().context("invalid batch options")?;
     if let Some(prefix) = args.prepare_prefix.as_deref() {
         SafePathComponent::parse("output prefix", prefix)?;
@@ -1125,7 +1155,7 @@ pub fn run_clusterj_batch(args: BatchRunOptions) -> anyhow::Result<BatchRunResul
     let batch_log_label = args.cluster_mode.batch_log_label();
     let batch_file_prefix = args.cluster_mode.batch_file_prefix();
 
-    let prepared = if args.prepare_reads.is_some()
+    let mut prepared = if args.prepare_reads.is_some()
         || args.prepare_reference.is_some()
         || args.prepare_prefix.is_some()
     {
@@ -1151,17 +1181,16 @@ pub fn run_clusterj_batch(args: BatchRunOptions) -> anyhow::Result<BatchRunResul
             reference,
             &args.input_root,
             prefix,
-            AddGeneOpts {
-                fraction_read: args.prepare.fraction_read,
-                fraction_ref: args.prepare.fraction_ref,
-            },
+            AddGeneOpts::for_reads(args.prepare.fraction_read, args.prepare.fraction_ref),
             args.runtime.invalid_read_policy,
         )?;
         eprintln!(
-            "prepare: genes={}, dedup_reads={}, novel_reads={}, rejected_read_tracks={}",
+            "prepare: genes={}, dedup_reads={}, novel_reads={}, multi_gene_reads={}, gene_id_ties={}, rejected_read_tracks={}",
             res.genes.len(),
             res.dedup_reads,
             res.novel_reads,
+            res.multi_gene_reads,
+            res.gene_id_ties,
             res.rejected_read_tracks
         );
         Some(res)
@@ -1204,8 +1233,8 @@ pub fn run_clusterj_batch(args: BatchRunOptions) -> anyhow::Result<BatchRunResul
         gene_dir_path(&args.output_root, gene)?;
     }
 
-    let total = genes.len();
-    if total == 0 {
+    let mut total = genes.len();
+    if total == 0 && novel.is_none() {
         anyhow::bail!("no genes found (input-root={:?})", args.input_root);
     }
 
@@ -1245,7 +1274,34 @@ each gene will run one full two-pass overlap merge"
         );
     }
 
-    let mut execution = crate::flow::executor::execute_genes(genes, &args, process_gene);
+    let mut execution = crate::flow::executor::execute_genes(genes.clone(), &args, process_gene);
+    if let Some((prefix, reference, config)) = novel {
+        // Exclusion depends on a complete first pass; never call a failed known
+        // locus a new gene merely because its supported isoforms are unavailable.
+        if execution.errors == 0 {
+            let selection = crate::flow::novel::prepare(
+                &args,
+                prefix,
+                config,
+                reference,
+                &genes,
+                &execution.mergeable_genes,
+            )?;
+            total = selection.genes.len();
+            write_gene_path_map(
+                &gene_path_map,
+                &validate_gene_ids(selection.genes.iter().map(String::as_str))?,
+            )?;
+            if let Some(prepared) = prepared.as_mut() {
+                prepared.genes = selection.genes.clone();
+            }
+            execution.append(crate::flow::executor::execute_genes(
+                selection.novel_genes,
+                &args,
+                process_gene,
+            ));
+        }
+    }
     execution.prepare_rejected_read_tracks = args.prepare_rejected_read_tracks.saturating_add(
         prepared
             .as_ref()
@@ -1306,14 +1362,21 @@ each gene will run one full two-pass overlap merge"
             published.error_path
         );
     }
-    if errors > 0 && args.runtime.gene_error_policy == crate::flow::config::GeneErrorPolicy::Strict
+    if errors > 0
+        && (novel.is_some()
+            || args.runtime.gene_error_policy == crate::flow::config::GeneErrorPolicy::Strict)
     {
         let first_error = published
             .first_error
             .as_deref()
             .unwrap_or("<error details unavailable>");
+        let requirement = if novel.is_some() {
+            "novel-gene discovery (both passes must be complete)"
+        } else {
+            "strict mode"
+        };
         anyhow::bail!(
-            "{batch_log_label} failed in strict mode: {errors} required gene(s) failed; no merge/count/description stages were run; details: {:?}; first failure: {first_error}",
+            "{batch_log_label} failed in {requirement}: {errors} required gene(s) failed; no merge/count/description stages were run; details: {:?}; first failure: {first_error}",
             published.error_path
         );
     }
@@ -1392,6 +1455,12 @@ pub(crate) fn run_full_flow_with_single_gene(
     Option<crate::flow::single_gene::PreparedGene>,
 )> {
     opts.validate().context("invalid flow options")?;
+    if opts.novel_genes.is_some() && (opts.count_only || single.is_some()) {
+        anyhow::bail!("novel-gene discovery requires whole-input flow without --count-only");
+    }
+    let novel_request = opts
+        .novel_genes
+        .map(|config| (opts.prefix.as_str(), opts.reference.as_path(), config));
     if opts.reads.is_some() && opts.manifest.is_some() {
         anyhow::bail!("flow: use either reads or manifest, not both");
     }
@@ -1441,6 +1510,11 @@ pub(crate) fn run_full_flow_with_single_gene(
 
     let layout = FlowArtifactLayout::new(&opts.output_root, &prefix)?;
     let gene_list = layout.gene_list.clone();
+    let saved_novel = if opts.count_only {
+        crate::flow::novel::load(&opts.output_root, &opts.prefix)?
+    } else {
+        None
+    };
     let mut count_only_genes: Option<Vec<String>> = None;
     let prepared_gene = single
         .map(|single| {
@@ -1461,7 +1535,7 @@ pub(crate) fn run_full_flow_with_single_gene(
             .exists()
             .then(|| read_gene_list(&gene_list).with_context(|| format!("read {gene_list:?}")))
             .transpose()?;
-        if list_genes.as_ref().is_some_and(Vec::is_empty) {
+        if list_genes.as_ref().is_some_and(Vec::is_empty) && saved_novel.is_none() {
             anyhow::bail!(
                 "flow: count-only selected no genes from the prefix-scoped gene list {:?}; rerun flow without --count-only",
                 gene_list
@@ -1532,7 +1606,7 @@ pub(crate) fn run_full_flow_with_single_gene(
         };
         genes.sort();
         genes.dedup();
-        if genes.is_empty() {
+        if genes.is_empty() && saved_novel.is_none() {
             anyhow::bail!(
                 "flow: count-only selected no genes from the prefix-scoped metadata for {:?}; rerun flow without --count-only",
                 opts.prefix
@@ -1574,21 +1648,24 @@ pub(crate) fn run_full_flow_with_single_gene(
         run_clusterj_batch(single_gene_batch_options(&opts, prepared, &gene_list))?
     } else {
         match (&opts.reads, &opts.manifest) {
-            (Some(reads), None) => run_clusterj_batch(BatchRunOptions {
-                cluster_mode: opts.cluster_mode,
-                prepare_reads: Some(reads.clone()),
-                prepare_reference: Some(opts.reference.clone()),
-                prepare_prefix: Some(opts.prefix.clone()),
-                prepare: opts.prepare,
-                prepare_rejected_read_tracks: 0,
-                input_root: opts.output_root.clone(),
-                gene_list: Some(gene_list.clone()),
-                output_root: opts.output_root.clone(),
-                clustering: opts.clustering,
-                counting: opts.counting,
-                runtime: opts.runtime,
-                downsample: opts.downsample.clone(),
-            })?,
+            (Some(reads), None) => run_clusterj_batch_with_novel(
+                BatchRunOptions {
+                    cluster_mode: opts.cluster_mode,
+                    prepare_reads: Some(reads.clone()),
+                    prepare_reference: Some(opts.reference.clone()),
+                    prepare_prefix: Some(opts.prefix.clone()),
+                    prepare: opts.prepare,
+                    prepare_rejected_read_tracks: 0,
+                    input_root: opts.output_root.clone(),
+                    gene_list: Some(gene_list.clone()),
+                    output_root: opts.output_root.clone(),
+                    clustering: opts.clustering,
+                    counting: opts.counting,
+                    runtime: opts.runtime,
+                    downsample: opts.downsample.clone(),
+                },
+                novel_request,
+            )?,
             (None, Some(manifest_path)) => {
                 let rows = sample_rows
                     .take()
@@ -1606,10 +1683,7 @@ pub(crate) fn run_full_flow_with_single_gene(
                     &opts.reference,
                     &opts.output_root,
                     &opts.prefix,
-                    AddGeneOpts {
-                        fraction_read: opts.prepare.fraction_read,
-                        fraction_ref: opts.prepare.fraction_ref,
-                    },
+                    AddGeneOpts::for_reads(opts.prepare.fraction_read, opts.prepare.fraction_ref),
                     pooled_reads_out.as_deref(),
                     opts.runtime.invalid_read_policy,
                 )
@@ -1623,28 +1697,35 @@ pub(crate) fn run_full_flow_with_single_gene(
                     );
                 }
                 eprintln!(
-                    "prepare: genes={}, dedup_reads={}, novel_reads={}, rejected_read_tracks={}",
+                    "prepare: genes={}, dedup_reads={}, novel_reads={}, multi_gene_reads={}, gene_id_ties={}, rejected_read_tracks={}",
                     prepared.genes.len(),
                     prepared.dedup_reads,
                     prepared.novel_reads,
+                    prepared.multi_gene_reads,
+                    prepared.gene_id_ties,
                     prepared.rejected_read_tracks
                 );
 
-                let mut batch = run_clusterj_batch(BatchRunOptions {
-                    cluster_mode: opts.cluster_mode,
-                    prepare_reads: None,
-                    prepare_reference: None,
-                    prepare_prefix: None,
-                    prepare: opts.prepare,
-                    prepare_rejected_read_tracks: prepared.rejected_read_tracks,
-                    input_root: opts.output_root.clone(),
-                    gene_list: Some(gene_list.clone()),
-                    output_root: opts.output_root.clone(),
-                    clustering: opts.clustering,
-                    counting: opts.counting,
-                    runtime: opts.runtime,
-                    downsample: opts.downsample.clone(),
-                })?;
+                let mut batch = run_clusterj_batch_with_novel(
+                    BatchRunOptions {
+                        cluster_mode: opts.cluster_mode,
+                        prepare_reads: None,
+                        prepare_reference: None,
+                        prepare_prefix: None,
+                        prepare: opts.prepare,
+                        prepare_rejected_read_tracks: prepared.rejected_read_tracks,
+                        input_root: opts.output_root.clone(),
+                        gene_list: Some(gene_list.clone()),
+                        output_root: opts.output_root.clone(),
+                        clustering: opts.clustering,
+                        counting: opts.counting,
+                        runtime: opts.runtime,
+                        downsample: opts.downsample.clone(),
+                    },
+                    novel_request,
+                )?;
+                let mut prepared = prepared;
+                prepared.genes = read_gene_list(&gene_list)?;
                 batch.prepared = Some(prepared);
                 sample_rows = Some(rows);
                 batch
@@ -1658,6 +1739,18 @@ pub(crate) fn run_full_flow_with_single_gene(
     } else {
         read_gene_list(&gene_list).with_context(|| format!("read {:?}", gene_list))?
     };
+    let novel_selection = if opts.count_only {
+        saved_novel
+    } else if opts.novel_genes.is_some() {
+        crate::flow::novel::load(&opts.output_root, &opts.prefix)?
+    } else {
+        None
+    };
+    if let Some(selection) = &novel_selection {
+        if selection.genes != selected_genes {
+            anyhow::bail!("novel-gene selection differs from the prepared gene list; rerun flow without --count-only");
+        }
+    }
     if let Some(prepared) = &prepared_gene {
         if selected_genes != [prepared.gene.clone()] {
             anyhow::bail!("flow-gene: gene list differs from completed selection");
@@ -1716,6 +1809,9 @@ pub(crate) fn run_full_flow_with_single_gene(
     // All reusable-artifact checks precede invalidation, so a rejected recount leaves
     // the previous generation intact. Any later failure must leave it invalid.
     invalidate_dependent_outputs(&layout.desc_prefix)?;
+    if !opts.count_only && opts.novel_genes.is_none() {
+        crate::flow::novel::clear(&opts.output_root, &opts.prefix)?;
+    }
     write_gene_path_map(&layout.gene_path_map, &gene_ids)?;
     if opts.count_only {
         if downsample_records.is_empty() {
@@ -1745,6 +1841,8 @@ pub(crate) fn run_full_flow_with_single_gene(
     let unused_bed = layout.unused_bed.clone();
     let read_to_isoform_tsv = layout.read_to_isoform_tsv.clone();
     let unique_read_to_isoform_tsv = layout.unique_read_to_isoform_tsv.clone();
+    let unassigned_reads_tsv = layout.unassigned_reads_tsv.clone();
+    let shared_reads_tsv = layout.shared_reads_tsv.clone();
     let unique_assignment_provenance_tsv = layout.unique_assignment_provenance_tsv.clone();
     let count_csv = layout.count_csv.clone();
     let desc_prefix = layout.desc_prefix.clone();
@@ -1759,6 +1857,36 @@ pub(crate) fn run_full_flow_with_single_gene(
 
     eprintln!("flow: merge unused -> {:?}", unused_bed);
     merge_gene_outputs(&opts.output_root, &merge_genes, "_unused.bed", &unused_bed)?;
+    if let Some(selection) = &novel_selection {
+        crate::flow::merge::merge_files(
+            &[
+                unused_bed.clone(),
+                crate::flow::novel::path(
+                    &opts.output_root,
+                    &opts.prefix,
+                    crate::flow::novel::UNUSED_SUFFIX,
+                )?,
+            ],
+            &unused_bed,
+        )?;
+        let mergeable: HashSet<_> = merge_genes.iter().collect();
+        let novel_genes = selection
+            .novel_genes
+            .iter()
+            .filter(|g| mergeable.contains(g))
+            .cloned()
+            .collect::<Vec<_>>();
+        merge_gene_isoform_outputs(
+            &opts.output_root,
+            &novel_genes,
+            opts.cluster_mode.per_gene_isoform_suffix(),
+            &crate::flow::novel::path(
+                &opts.output_root,
+                &opts.prefix,
+                crate::flow::novel::ISOFORMS_SUFFIX,
+            )?,
+        )?;
+    }
 
     eprintln!("flow: merge read-to-isoform -> {:?}", read_to_isoform_tsv);
     merge_gene_outputs(
@@ -1781,13 +1909,44 @@ pub(crate) fn run_full_flow_with_single_gene(
         == crate::count::AssignmentMode::Unique
     {
         eprintln!("flow: unique assignment from per-gene folders");
-        selected_read_to_isoform = select_unique_read_to_isoform_by_gene(
+        let selection = select_unique_read_to_isoform_by_gene(
             &opts.output_root,
             &merge_genes,
             opts.cluster_mode,
-            opts.counting.unique_assignment,
+            opts.counting,
+            opts.count_only,
             opts.runtime.invalid_read_policy,
         )?;
+        selected_read_to_isoform = selection.read_to_isoform;
+        // Clustered reads that fit no isoform get no count. List each one with its
+        // reason so the difference from the clustered total is never silent.
+        eprintln!(
+            "flow: unique assignment: assigned={} unassigned={} -> {:?}",
+            selected_read_to_isoform.len(),
+            selection.unplaced_reads.len(),
+            unassigned_reads_tsv
+        );
+        if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
+            eprintln!("flow: {summary}");
+        }
+        // A shared read is counted, but says nothing about its own isoform. List
+        // them so an analysis of single reads can leave them out.
+        if let Some(summary) = crate::count::shared_reads_summary(
+            selection.shared_reads.len(),
+            selected_read_to_isoform.len(),
+        ) {
+            eprintln!("flow: {summary} -> {shared_reads_tsv:?}");
+        }
+        atomic_write_with(&shared_reads_tsv, |file| {
+            crate::count::write_shared_reads_tsv_to_writer(file, &selection.shared_reads)
+                .map_err(anyhow::Error::from)
+        })
+        .with_context(|| format!("atomically write shared reads {shared_reads_tsv:?}"))?;
+        atomic_write_with(&unassigned_reads_tsv, |file| {
+            crate::count::write_unplaced_reads_tsv_to_writer(file, &selection.unplaced_reads)
+                .map_err(anyhow::Error::from)
+        })
+        .with_context(|| format!("atomically write unassigned reads {unassigned_reads_tsv:?}"))?;
         eprintln!(
             "flow: write unique read-to-isoform -> {:?}",
             unique_read_to_isoform_tsv
@@ -1803,9 +1962,9 @@ pub(crate) fn run_full_flow_with_single_gene(
             format!("atomically write unique read-to-isoform {unique_read_to_isoform_tsv:?}")
         })?;
         atomic_write_with(&unique_assignment_provenance_tsv, |file| {
-            crate::count::write_unique_assignment_provenance_to_writer(
+            crate::count::write_clustered_assignment_provenance_to_writer(
                 file,
-                opts.counting.unique_assignment,
+                &selection.applied_options,
             )
             .map_err(anyhow::Error::from)
         })
@@ -1829,6 +1988,7 @@ pub(crate) fn run_full_flow_with_single_gene(
         &count_csv,
         &desc_prefix,
         downsample_scales.as_ref(),
+        opts.cluster_mode.description_options(),
     )?;
 
     let multi_sample = if let Some(rows) = sample_rows.as_ref() {
@@ -1862,6 +2022,8 @@ pub(crate) fn run_full_flow_with_single_gene(
             &unique_assignment_provenance_tsv,
             "unique-assignment provenance",
         )?;
+        remove_optional_output(&unassigned_reads_tsv, "unassigned reads")?;
+        remove_optional_output(&shared_reads_tsv, "shared reads")?;
     }
 
     Ok((
@@ -2050,6 +2212,7 @@ mod tests {
             },
             emit_pooled_reads: false,
             count_only: true,
+            novel_genes: None,
         })
         .expect_err("missing prepared reads must fail before merging");
         assert!(format!("{error:#}").contains("prepared_reads"));
@@ -2061,6 +2224,46 @@ mod tests {
         }
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(input_root).unwrap();
+    }
+
+    #[test]
+    fn the_read_cap_keeps_every_part_of_a_gene_equally_often() {
+        // A gene's reads are sampled as they come from its file, which is sorted by
+        // start. Eight samples of 1,000 from 5,000 reads should keep about 800 reads in
+        // each tenth of the file. With the generator used before, the first tenth kept
+        // 1,200 and each of the last eight about 700: the reads with the lowest starts,
+        // which on the minus strand are those with the furthest 3' ends, were kept too
+        // often.
+        let dir = fresh_temp_dir("read_cap_is_even");
+        let reads = dir.join("reads.bed");
+        let rows: String = (0..5_000)
+            .map(|row| {
+                let (start, end) = (1_000 + row, 1_100 + row);
+                format!("chr1\t{start}\t{end}\tread{row}\t0\t+\t{start}\t{end}\t0\t1\t100,\t0,\n")
+            })
+            .collect();
+        fs::write(&reads, rows).unwrap();
+
+        let mut kept = [0usize; 10];
+        for seed in 1..=8 {
+            let (sampled, total_reads, rejected) =
+                reservoir_sample_reads(&reads, 1_000, seed, InvalidReadPolicy::Fail).unwrap();
+            assert_eq!(
+                (sampled.len(), total_reads, rejected.len()),
+                (1_000, 5_000, 0)
+            );
+            for read in &sampled {
+                let row: usize = read.name["read".len()..].parse().unwrap();
+                kept[row / 500] += 1;
+            }
+        }
+        for (tenth, &count) in kept.iter().enumerate() {
+            assert!(
+                (680..=920).contains(&count),
+                "tenth {tenth} of the file kept {count} reads, not about 800: {kept:?}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2226,11 +2429,92 @@ mod tests {
             &dir,
             &[gene],
             ClusterMode::Clusterj,
-            crate::count::UniqueAssignmentOptions::default(),
+            CountingConfig::default(),
+            false,
             InvalidReadPolicy::Skip,
         )
         .expect_err("missing per-gene reads must fail strict assignment");
         assert!(format!("{error:#}").contains("requires every selected gene artifact"));
+    }
+
+    /// Write a two-gene layout by hand in which `shared` sits in both gene folders,
+    /// as preparation before the one-gene-per-molecule rule produced it.
+    fn write_shared_read_gene_folders(dir: &Path) {
+        for (gene, isoform) in [("GENEA", "iso_a"), ("GENEB", "iso_b")] {
+            let gene_dir = dir.join(gene);
+            fs::create_dir_all(&gene_dir).unwrap();
+            fs::write(
+                gene_dir.join(format!("{gene}_nano.bed")),
+                format!("chr1\t100\t200\tshared\t0\t+\t0\t0\t0\t1\t100,\t0,\tnone\tnone\tnone\tnone\tnone\t{gene}\n"),
+            )
+            .unwrap();
+            fs::write(
+                gene_dir.join(format!("{gene}_simple_coveragej.bed")),
+                format!("chr1\t100\t200\t{isoform}\t0\t+\t0\t0\t0\t1\t100,\t0,\tnone\tnone\tnone\tnone\tnone\t{gene}\n"),
+            )
+            .unwrap();
+            fs::write(
+                gene_dir.join(format!("{gene}_read_to_isoform.tsv")),
+                format!("shared\t{isoform}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn unique_assignment_rejects_a_molecule_selected_in_two_genes() {
+        let dir = fresh_temp_dir("unique_rejects_shared_molecule");
+        write_shared_read_gene_folders(&dir);
+
+        let error = select_unique_read_to_isoform_by_gene(
+            &dir,
+            &["GENEA".to_owned(), "GENEB".to_owned()],
+            ClusterMode::Clusterj,
+            CountingConfig::default(),
+            false,
+            InvalidReadPolicy::Skip,
+        )
+        .expect_err("one molecule cannot be uniquely assigned in two genes");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("\"shared\"")
+                && message.contains("\"GENEA\"")
+                && message.contains("\"GENEB\"")
+                && message.contains("one gene folder"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn downsampling_rejects_a_molecule_prepared_into_two_genes() {
+        let dir = fresh_temp_dir("downsample_rejects_shared_molecule");
+        write_shared_read_gene_folders(&dir);
+        let genes = ["GENEA".to_owned(), "GENEB".to_owned()];
+        let sampled = |gene: &str| DownsampleRecord {
+            gene: gene.to_owned(),
+            original_reads: 2,
+            sampled_reads: 1,
+            target_reads: 1,
+            seed: 1,
+            scale_factor: 2.0,
+            input_fingerprint: None,
+        };
+
+        reject_cross_gene_downsampling(&dir, &genes, &[], InvalidReadPolicy::Skip)
+            .expect("no gene was sampled");
+        for gene in ["GENEA", "GENEB"] {
+            let error = reject_cross_gene_downsampling(
+                &dir,
+                &genes,
+                &[sampled(gene)],
+                InvalidReadPolicy::Skip,
+            )
+            .expect_err("sampling one of two genes sharing a molecule is biased");
+            assert!(
+                format!("{error:#}").contains("independent per-gene downsampling is unsafe"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
@@ -2279,12 +2563,14 @@ mod tests {
             &dir,
             &[gene_a, gene_b],
             ClusterMode::Clusterj,
-            crate::count::UniqueAssignmentOptions::default(),
+            CountingConfig::default(),
+            false,
             InvalidReadPolicy::Skip,
         )
         .expect("unique assignment should run per gene folder");
+        assert!(selected.unplaced_reads.is_empty());
         assert_eq!(
-            selected,
+            selected.read_to_isoform,
             vec![
                 ("read_a".to_owned(), "iso_a_retained_like".to_owned()),
                 ("read_b".to_owned(), "iso_b_spliced".to_owned()),

@@ -1,0 +1,6 @@
+chr1	120	150	read_trunc	1	+	0	0	0	2	10,10,	0,20,	none	none	none	-1,-1,	nanopore_read	none	group1	none
+chr1	1000	1100	novel0	0	+	0	0	0	2	30,30,	0,70,
+chr1	1000	1100	novel1	0	+	0	0	0	2	30,30,	0,70,
+chr1	1000	1100	novel2	0	+	0	0	0	2	30,30,	0,70,
+chr1	1000	1100	novel3	0	+	0	0	0	2	30,30,	0,70,
+chr1	1000	1100	novel4	0	+	0	0	0	2	30,30,	0,70,

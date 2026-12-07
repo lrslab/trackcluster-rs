@@ -95,10 +95,18 @@ pub(crate) struct EffectiveOptions {
     pub overlap_intron_weight: f64,
     pub assignment_mode: String,
     pub unique_assignment_junction_offset: u32,
+    #[serde(default = "legacy_unique_assignment_three_prime_offset")]
+    pub unique_assignment_three_prime_offset: u32,
     #[serde(default = "legacy_invalid_read_policy")]
     pub invalid_read_policy: String,
     pub downsample_selected: bool,
     pub max_reads_per_gene: usize,
+}
+
+/// Runs recorded before the option existed compared 3' ends within the junction
+/// offset, 15 by default.
+fn legacy_unique_assignment_three_prime_offset() -> u32 {
+    crate::count::DEFAULT_UNIQUE_ASSIGNMENT_JUNCTION_OFFSET
 }
 
 fn legacy_invalid_read_policy() -> String {
@@ -781,6 +789,7 @@ mod tests {
                 overlap_intron_weight: 0.5,
                 assignment_mode: "unique".to_owned(),
                 unique_assignment_junction_offset: 15,
+                unique_assignment_three_prime_offset: 30,
                 invalid_read_policy: "skip".to_owned(),
                 downsample_selected: true,
                 max_reads_per_gene: 50_000,
@@ -926,6 +935,13 @@ mod tests {
 
         let mut changed = request.clone();
         changed.options.unique_assignment_junction_offset += 1;
+        assert_eq!(
+            assess_cache(&manifest, &changed, &specs).reason(),
+            "effective_options_changed"
+        );
+
+        let mut changed = request.clone();
+        changed.options.unique_assignment_three_prime_offset += 1;
         assert_eq!(
             assess_cache(&manifest, &changed, &specs).reason(),
             "effective_options_changed"

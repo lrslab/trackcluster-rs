@@ -270,21 +270,35 @@ Key flags:
   its score is at or above the cutoff, subject to the same-5' and equal-length
   representative merge rules below; with `-1`, ordinary short-read merging
   still runs. The separate direct `trackcluster cluster` command defaults to
-  `11` for legacy compatibility.
+  `11` for legacy compatibility. Unique assignment uses the same evidence: a
+  read scoring above the cutoff stays with an isoform that starts at its 5'
+  end. A recount reads the cutoff from the per-gene discovery records, so it
+  need not be repeated.
 - `--batch-size`, `--batch-rounds`: bounds for very large genes; in overlap mode these control iterative pre-merging rounds before the final two-pass overlap clustering
 - `--name2-mode`: `coverage` (default), `full`, or `none` (controls isoform `name2` payload size; mapping TSVs are used for counting)
 - `--platform-preset`: `generic` (default), `rna002`, or `rna004`. Presets seed junction correction, SL 5', and same-junction 3' defaults; explicit option values override the preset.
-- `--junction-correction-offset` (default: `10`; `rna002`: `15`; `rna004`: `10`), `--junction-correction-min-support` (default: `5`): internal junction-site correction controls used by junction-mode clustering.
-- `--sl-partial-5prime-offset` (default: `15`), `--sl-same-junction-5prime-offset` (default: `25`), `--sl-5prime-cluster-offset` (default: `15`), `--sl-5prime-min-support` (default: `2`): junction-mode SL 5' merge controls
+- `--junction-correction-offset` (default: `10`; `rna002`: `15`; `rna004`: `10`), `--junction-correction-min-support` (default: `5`): internal junction-site correction controls used by junction-mode clustering. Within the offset, a site below the minimum support is corrected to the nearest supported site of its own kind, intron start or intron end ([rule](behavior/cluster.md#which-site-a-boundary-is-corrected-to)); a whole intron below it is corrected to a better-supported one, and an intron with at least the minimum support is kept apart from other introns ([rule](behavior/cluster.md#introns-a-few-bases-apart)).
+- `--sl-partial-5prime-offset` (default: `15`), `--sl-same-junction-5prime-offset` (default: `25`), `--sl-5prime-cluster-offset` (default: `15`), `--sl-5prime-min-support` (default: `2`): junction-mode SL 5' merge controls. `--sl-5prime-cluster-offset` is also the distance within which reads without SL evidence count as starting together when they start where the longer isoform has no exon; `--junction-correction-min-support` of them make an [alternative start](behavior/cluster.md#junction-mode-alternative-starts), and a start up to `--junction-correction-offset` before an exon still counts as inside it
 - In overlap mode, `--sl-partial-5prime-offset` also allows structurally similar SL-supported reads of different lengths to merge within this biological 5' distance. Read containers must themselves meet the SL score cutoff and must not already be dropped; reference containers need no SL score. Similar equal-length reads retain their existing representative-selection rule. The resolved offset is recorded in per-gene manifests, including preset overrides.
-- `--same-junction-3prime-offset` (default: `50`), `--3prime-cluster-offset` (default: active junction correction offset), `--3prime-min-support` (default: `5`): junction-mode same-junction 3' terminal retention controls.
+- `--same-junction-3prime-offset` (default: `50`), `--3prime-cluster-offset` (default: active junction correction offset), `--3prime-min-support` (default: `5`): junction-mode same-junction 3' terminal retention controls. The reads of one splice chain are grouped into [3' end sites](behavior/cluster.md#junction-mode-end-sites): at least `--3prime-min-support` reads ending within `--3prime-cluster-offset` of one coordinate are a site, and every 3' end within `--same-junction-3prime-offset` of the coordinate most of them share ends there. A site is merged into an annotated isoform that ends within that offset of it, or kept as an isoform that ends where most of its reads end. A read that ends at no site joins the isoforms of the sites of its splice chain, even when it is longer than their reads. The SL 5' controls above group the reads with SL evidence the same way.
+- Reads without introns use three of these offsets as end tolerances when they are merged as fragments: `--same-junction-3prime-offset` past a 3' end, as far as the spliced reads of an isoform end from where it ends, `--sl-partial-5prime-offset` before a 5' end, and `--junction-correction-offset` into the last intron of a spliced isoform. Unique counting lets a read without introns run as far past a 3' end, and takes the distance from the clustering of each gene. See [reads without introns](behavior/cluster.md#junction-mode-reads-without-introns).
 - Junction-mode clustering retains supported same-junction 3' terminal
   clusters as isoforms. The minus-strand 3' end is on the lower-coordinate
   side, but an early stop has a higher `tx_start` than the full-length isoform.
 - `--overlap-cutoff1`, `--overlap-cutoff2`, `--overlap-intron-weight`: overlap-mode controls used when `--cluster-mode cluster`
-- `--prepare-fraction-read`, `--prepare-fraction-ref`: overlap thresholds for gene assignment
-- `--assignment-mode`: final counting mode, `unique` (default) or `fractional`; flow unique mode expands candidates within each gene folder before choosing the closest compatible isoform, including retained 3' early-stop isoforms. This is deliberately gene-local: a molecule assigned to multiple genes can retain one selected isoform per gene. Final counts divide that molecule across its distinct selected isoforms, preserving total abundance. The `.unique.tsv` filename does not imply global uniqueness across genes; modification aggregation separately requires globally unambiguous assignments.
-- `--unique-assignment-junction-offset` (default: `15`): maximum per-boundary difference for the ordered one-to-one intron matcher used by unique assignment.
+- `--prepare-fraction-read`, `--prepare-fraction-ref`: span-overlap thresholds that make a gene a candidate for a read. A read with at least half of its exonic bases in a transcript's exons is a candidate whatever these fractions are, so a short read inside an exon of a long gene is not lost. A read with several candidate genes is assigned to the one it matches best; see [`preparedir`](#trackcluster-preparedir).
+- `--find-novel-genes`: opt-in second discovery pass for unmatched reads. Default: off.
+  Available for whole-input `flow`, using either clustering algorithm. Requires
+  both passes to complete without gene errors, so incomplete exclusion evidence
+  cannot create false novel genes. Conflicts with `--count-only`; `flow-gene`
+  rejects this option.
+- `--novel-gene-min-reads N`: positive integer, default `5` when discovery is
+  enabled; requires `--find-novel-genes`. The threshold applies to distinct
+  deduplicated molecules in a merged locus and to discovered isoforms used for
+  same-strand exclusion. Junction correction has its own support threshold.
+- `--assignment-mode`: final counting mode, `unique` (default) or `fractional`; flow unique mode expands candidates within each gene folder, keeps the isoforms a read fits best by splice sites and 3' end (including retained 3' early-stop isoforms), and shares reads that fit several isoforms equally well in proportion to isoform abundance; see [how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen). Preparation gives each molecule to exactly one gene, so `.unique.tsv` holds one row per molecule across the whole run and can feed poly(A) and modification aggregation directly. Gene folders assembled by hand that place one read under two genes are rejected in unique mode. A clustered read that is compatible with no isoform is not counted; it is listed with a reason in `<prefix>_unassigned_reads.tsv`.
+- `--unique-assignment-junction-offset` (default: `15`, or with `--count-only` the value recorded for the run): maximum per-boundary difference for the ordered one-to-one intron matcher used by unique assignment. It is also the tolerance for read ends when clustered reads are assigned: an end may reach this far into an intron, and 5' ends this close together count as the same end. An overhang into an intron is weighed after the read's splice sites ([order](PIPELINE.md#how-a-reads-isoform-is-chosen)). `0` requires exact boundaries, no overhang, and the single nearest 5' end.
+- `--unique-assignment-3prime-offset` (default: `30`, or with `--count-only` the value recorded for the run): when clustered reads are assigned, 3' ends within this distance of the nearest one count as the same end. Keep it below `--same-junction-3prime-offset` (`50`), the distance by which clustering requires two 3' ends of one splice chain to differ, so isoforms kept apart for their 3' ends are still told apart. Fixed-catalog counting (`--assign-against-catalog`) does not use it.
 - `--polya-bam`: Dorado BAM carrying `pt:i` tags for single-sample flow.
 - `--polya-nanopolish`: Nanopolish `polya` TSV for single-sample flow; lengths
   require `qc_tag=PASS`. This is mutually exclusive with `--polya-bam`.
@@ -314,14 +328,14 @@ Key flags:
   `--downsample-gene <BIOLOGICAL_GENE_ID>` (repeatable),
   `--downsample-seed`: per-gene downsampling (writes
   `clusterj_batch_downsample.tsv` or `cluster_batch_downsample.tsv` and scales
-  counts). Final flow/count-only processing rejects a molecule found in more
-  than one selected gene when any of those genes was actually downsampled;
-  use `--max-reads-per-gene 0` or exclude every affected gene from
-  downsampling rather than publish a biased cross-gene count.
+  counts). Preparation gives each molecule to one gene, so sampling one gene
+  does not affect another. As a safeguard for gene folders assembled by hand,
+  final flow/count-only processing still rejects a molecule found in more than
+  one selected gene when any of those genes was actually downsampled.
 - `--force`: rebuild every per-gene result (otherwise only exact, hash-verified `run.json` results are reused); cannot be combined with `--count-only`
 - `--invalid-read-policy`: `skip` (default) excludes only an individual malformed read track or a read track with an empty ID and records it in a rejected-read TSV; `fail` restores strict read parsing and fails the enclosing stage on the first invalid read track.
 - `--strict-gene-errors`: restore all-or-nothing behavior. By default, gene-local failures are written to the batch error report, excluded from downstream inputs, and verified genes continue through merge/count/description.
-- `--count-only`: reuse existing per-gene outputs and run only merge, unique/fractional count, multi-sample count, and desc outputs
+- `--count-only`: reuse existing per-gene outputs and run only merge, unique/fractional count, multi-sample count, and desc outputs. `--unique-assignment-junction-offset` and `--unique-assignment-3prime-offset` keep the values the run was made with, unless they are given.
 - `--heartbeat-seconds`, `--heartbeat-top`: periodic status line (and which gene(s) are currently in-flight when progress is not moving)
 
 Outputs (under `--output-root`):
@@ -333,9 +347,11 @@ Outputs (under `--output-root`):
 - `<prefix>_unused.bed`
 - `<prefix>_read_to_isoform.tsv`
 - `<prefix>_read_to_isoform.unique.tsv` (unique assignment mode only; exact selected mapping used for final counts)
+- `<prefix>_unassigned_reads.tsv` (unique mode; clustered reads that fit no isoform, each with a reason, so they are not counted; see [FORMATS](FORMATS.md#clustered-reads-that-fit-no-isoform-prefix_unassigned_readstsv))
+- `<prefix>_shared_reads.tsv` (unique mode; assigned reads that fit several isoforms equally well and were shared among them; see [FORMATS](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv))
 - `<prefix>_unique_assignment.provenance.tsv` (unique mode; records the effective tolerance and one-to-one/no-collapse policy)
 - `<prefix>_isoform_count.csv`
-- `<prefix>_desc.txt`, `<prefix>_class4.txt`, `<prefix>_class12.txt`, `<prefix>_fusion.txt`
+- `<prefix>_desc.txt`, `<prefix>_class4.txt`, `<prefix>_class12.txt`, `<prefix>_fusion.txt` (isoforms compared with the annotation of their gene; in junction mode an isoform kept for a splice site a few bases from an annotated one is an alternative splice site, and `_class12.txt` leaves out isoforms that are no Figure 2 event, which the log reports; see [`behavior/desc.md`](behavior/desc.md))
 - `clusterj_batch_summary.txt` / `cluster_batch_summary.txt`; the matching
   `*_errors.txt` exists only when the run records errors
 - `clusterj_batch_gene_paths.tsv` / `cluster_batch_gene_paths.tsv`
@@ -354,6 +370,30 @@ Outputs (under `--output-root`):
   `<prefix>.isoform_mod_sites.tsv`, and `<prefix>.isoform_mod_design.tsv`
   (manifest mode + `--mod-manifest`)
 - `<prefix>.isoform_mod_contrasts.tsv` (`--mod-contrasts`)
+
+With `--find-novel-genes`, additional outputs are:
+
+- `<prefix>_novel_loci.tsv`: candidate spans, molecule support, selected-read
+  counts and filtering reasons (`retained`, `low_support`, `unknown_strand`,
+  `supported_isoform_overlap`, `no_selected_reads`).
+- `<prefix>_novel_regions.bed`: retained `region_mark` records, used only to
+  delimit clustering. They are not real transcripts and never enter counts.
+- `<prefix>_novel_unused.bed`: unmatched reads excluded before clustering;
+  also included in the merged `_unused.bed`. Reads rejected by clustering
+  itself are in their per-gene and merged unused outputs.
+- `<prefix>_novel_discovery.json`: selection settings, selected gene IDs,
+  tool identity and artifact hashes, verified before recounting.
+- `<prefix>_isoform_novel.bed`: read-derived isoforms from the retained novel
+  genes; these also appear in the main `_isoform.bed` and all final counts.
+  In the description files they have `reference_id` `none`, class4
+  `no_reference` and class12 `novel_gene`
+  ([details](behavior/desc.md#isoforms-of-a-gene-without-a-reference)).
+
+`_novel.bed` remains the original unmatched-read snapshot. `_gene.txt` and
+`_gene_paths.tsv` include both annotated and discovered genes. Recount with
+`--count-only` without the discovery flag; it reuses the recorded selection.
+A fresh run without the flag removes previous novel-discovery reports and
+selects only the current annotated genes, even if old novel folders remain.
 
 #### Platform presets and SL/no-SL data
 
@@ -461,12 +501,15 @@ The command shares `flow` scientific options and defaults, with these changes:
 | `--strict-gene-errors` | Normal single-gene execution already fails on gene errors; explicitly combining this flag with count-only is rejected. |
 | `--downsample-gene`, `--emit-pooled-reads` | Rejected. Use the read cap and selected-read snapshots. |
 | `--max-reads-per-gene` | Same 5,000 default as flow; use `0` for comparisons without sampling. |
+| `--unique-assignment-junction-offset`, `--unique-assignment-3prime-offset` | Not recorded for the run. With `--count-only`, one that is not given is `15` or `30`; `count --output-root` on the folder does the same. |
 
 Selection scans each complete read input twice. For candidate read IDs it
 retains the alignment with the longest summed exon length across the entire
 sample, including other chromosomes; ties keep the first source alignment.
-Only the winner is tested against individual reference spans using the shared
-`0.01` read and `0.05` reference overlap defaults. Unknown-strand reads do not
+Only the winner is tested against individual reference transcripts using the
+shared `0.01` read and `0.05` reference span-overlap defaults, or the exon test
+of [`preparedir`](#trackcluster-preparedir): at least half of the read's exonic
+bases in the transcript's exons. Unknown-strand reads do not
 match. Selected structures are never cropped, and multiple reference hits do
 not multiply counts. The two scans must have identical SHA-256 fingerprints.
 
@@ -479,7 +522,10 @@ are no whole-input `_dedup.bed`, `_novel.bed` or `_pooled_reads.bed` copies.
 Snapshots with `--selection-provenance` require the recorded sample/group
 identities, file hashes, individual reference spans and parsing policy.
 Each overlap threshold must stay the same or increase. Changing reference
-spans or loosening a threshold requires complete reads. Use an output root
+spans or loosening a threshold requires complete reads. So does a selection
+written before the exon test existed (`selection_policy`
+`global_longest_first_span_overlap_v1`): its snapshot lacks the short reads
+that test admits. Use an output root
 outside the previous output tree. Equivalence is to the recorded historical
 source, whose current contents are not rescanned. Without provenance, reads
 are simply the supplied dataset, with no historical equivalence claim.
@@ -818,8 +864,16 @@ Key flags:
 - `--reference/-r`: reference BED
 - `--output-root/-o`: directory to create (gene folders written here)
 - `--prefix`: prefix for summary outputs
-- `--fraction-read`, `--fraction-ref`: overlap thresholds for gene assignment
+- `--fraction-read`, `--fraction-ref`: span-overlap thresholds that make a gene a candidate for a read. A read with at least half of its exonic bases in a transcript's exons is a candidate whatever these fractions are.
 - `--invalid-read-policy`: `skip` (default) omits only malformed/empty-ID read tracks and writes `<prefix>_rejected_reads.tsv`; `fail` stops preparation on the first such track.
+
+Each read is written to one gene folder. When it is a candidate for
+several same-strand genes, it goes to the gene sharing the most splice sites
+with it (10 bp tolerance). Genes whose exons cover clearly less of the read are
+dropped next; then the nearest annotated 3' end, the nearest 5' end, the most
+exonic overlap and the smaller gene ID decide. The summary line reports
+`multi_gene_reads` and `gene_id_ties`; see
+[how a read's gene is chosen](PIPELINE.md#how-a-reads-gene-is-chosen).
 
 Example:
 ```bash
@@ -834,7 +888,8 @@ trackcluster preparedir \
 Assign gene names to reads by overlap with reference and write `reads_gene.bed`.
 
 Notes:
-- Uses default overlap thresholds (same as `preparedir` defaults).
+- Uses the default span thresholds and the exon test (same as `preparedir` defaults).
+- Labels a read with every candidate gene, joined by `||`; `preparedir` and `flow` then keep one.
 - If you need custom thresholds, use `preparedir` (it exposes them via flags).
 
 Example:
@@ -852,7 +907,7 @@ Outputs:
 If `--out isoform.bed`, this command writes:
 - `isoform.bed`: isoform BED
 - `isoform.read_to_isoform.tsv`: read -> isoform mapping
-- `isoform.unused.bed`: rare/filtered reads
+- `isoform.unused.bed`: rare/filtered reads, including reads with a splice site that has no supported site of its kind within `--junction-correction-offset`
 - `isoform.rejected_reads.tsv`: malformed/empty-ID read tracks excluded before clustering (header-only when none)
 
 Key flags:
@@ -862,8 +917,8 @@ Key flags:
 - `--batch-size`, `--batch-rounds`: bounds for very large genes
 - `--name2-mode`: `coverage` (default), `full`, or `none` (controls isoform `name2` payload size)
 - `--platform-preset`: `generic` (default), `rna002`, or `rna004`. Presets seed junction correction, SL 5', and same-junction 3' defaults; explicit option values override the preset.
-- `--junction-correction-offset` (default: `10`; `rna002`: `15`; `rna004`: `10`), `--junction-correction-min-support` (default: `5`): internal junction-site correction controls. This offset is separate from the SL/5' and 3' terminal merge/protection offsets.
-- `--sl-partial-5prime-offset` (default: `15`), `--sl-same-junction-5prime-offset` (default: `25`), `--sl-5prime-cluster-offset` (default: `15`), `--sl-5prime-min-support` (default: `2`): SL 5' merge controls
+- `--junction-correction-offset` (default: `10`; `rna002`: `15`; `rna004`: `10`), `--junction-correction-min-support` (default: `5`): internal junction-site correction controls. This offset is separate from the SL/5' and 3' terminal merge/protection offsets. Within it, a site below the minimum support is corrected to the nearest supported site of its own kind, intron start or intron end ([rule](behavior/cluster.md#which-site-a-boundary-is-corrected-to)); a whole intron below it is corrected to a better-supported one, and an intron with at least the minimum support is kept apart from other introns ([rule](behavior/cluster.md#introns-a-few-bases-apart)).
+- `--sl-partial-5prime-offset` (default: `15`), `--sl-same-junction-5prime-offset` (default: `25`), `--sl-5prime-cluster-offset` (default: `15`), `--sl-5prime-min-support` (default: `2`): SL 5' merge controls; the cluster offset, with `--junction-correction-min-support` and `--junction-correction-offset`, also decides [alternative starts](behavior/cluster.md#junction-mode-alternative-starts) without SL evidence
 - `--same-junction-3prime-offset` (default: `50`), `--3prime-cluster-offset` (default: active junction correction offset), `--3prime-min-support` (default: `5`): same-junction 3' terminal retention controls
 - `--invalid-read-policy`: `skip` (default) excludes only the invalid read track; `fail` restores strict parsing
 - `--max-reads-per-locus` (default: `5000`; set `0` to disable): reservoir-sample each overlapping locus. Dropped reads are written to `unused.bed` and are **not** scaled back into counts. `flow`/`clusterj_batch` already cap per gene and do not apply this locus cap again.
@@ -871,12 +926,14 @@ Key flags:
 - `--heartbeat-seconds` (default: `60`; `0` disables), `--heartbeat-top`: periodic status while a chrom/strand partition is in flight
 
 Performance note:
-- 5' truncation collapsing uses a junction-suffix index. Single-exon containment, same-5′, and terminal-exon merges use a candidate index instead of all-pairs scans. Equal-length fuzzy same-junction compares zip within a first-junction window rather than a DP over every same-length pair. `--batch-size`/`--batch-rounds` still bound intermediate work; remaining tracks always receive one final full merge.
+- 5' truncation collapsing uses a junction-suffix index. Reads without introns are merged after the spliced isoforms have their ends, as fragments of a longer read or of a spliced isoform's last exon ([rule](behavior/cluster.md#junction-mode-reads-without-introns)); a candidate index replaces all-pairs scans. Equal-length fuzzy same-junction compares zip within a first-junction window rather than a DP over every same-length pair; it applies to introns below the minimum support, while supported introns must match exactly. `--batch-size`/`--batch-rounds` still bound intermediate work; remaining tracks always receive one final full merge.
 - `--max-reads-per-locus 0` disables the standalone cap for time, not only memory: a diverse single-exon locus can still run for a long time.
 - SL-supported reads with enough nearby 5' support can be protected as alternative isoforms; singleton likely-degradation reads can still merge into compatible longer/reference tracks.
-- Supported same-junction 3' terminal clusters are retained as isoforms and remain compatible with unique counting, which assigns reads to the closest terminal structure.
+- Supported same-junction 3' terminal clusters are retained as isoforms and remain compatible with unique counting, which assigns a read to the isoform with the nearest 3' end among those with the same splicing (3' ends within `--unique-assignment-3prime-offset` count as equally near).
 - SL/3' support is computed over the complete corrected locus before batching and remains fixed through all merge rounds, so a terminal cluster cannot lose support just because it crosses a batch boundary.
+- Reads are merged from the best container down, an order defined by the transcripts and not by genomic position ([rule](behavior/cluster.md#junction-mode-merge-order)). The isoforms and the reads clustered with each do not depend on the strand of the gene, on `--batch-size` or on the order of the input. `--batch-size` and `--batch-rounds` bound memory only; `--batch-size 0` gives the same files.
 - Exact same-structure reads are then coalesced with a stable SL-aware representative. Ordinary members do not add SL support. Protected 3' ends cannot be replaced by read containers without independent 3' support, and original protected 5'/3' coordinates constrain later merges to prevent gradual endpoint drift. See [terminal behavior](behavior/cluster.md#junction-mode-3-terminal-support).
+- After the last merge, each read-derived isoform's ends are set to the coordinates most of its full-length reads share, except an end kept apart by SL or 3' support, which stays as clustering found it ([isoform ends](behavior/cluster.md#junction-mode-isoform-ends)); the reads in `read_to_isoform.tsv` are unchanged.
 
 Example:
 ```bash
@@ -948,7 +1005,11 @@ used for assignment in this mode. No new isoforms are discovered, no reads are
 downsampled, and all catalog IDs are retained in the count CSV, including zeros.
 Existing neighboring mappings and embedded `name2` memberships are ignored.
 This mode requires `--assignment-mode unique` (the default) and cannot be
-combined with `--read-to-isoform`, `--output-root` or `--prefix`.
+combined with `--read-to-isoform`, `--output-root` or `--prefix`. Of the
+assignment options it takes `--unique-assignment-junction-offset` alone:
+`--unique-assignment-3prime-offset`, `--same-junction-3prime-offset` and
+`--sw-score` set how clustered reads are compared, which this mode does not
+do, and are refused.
 
 `--out` is the standalone count CSV filename (default `isoform_count.csv`).
 Use its full spelling: `-o` means `--output-root` for `count` and cannot be used
@@ -1014,12 +1075,16 @@ Input:
 - `--reference/-r`: reference BED
 - `--cluster-mode`: `clusterj` (default) or `cluster`
 - `--assignment-mode`: `unique` (default) or `fractional`
-- `--unique-assignment-junction-offset` (default: `15`): unique-assignment intron tolerance in bp
+- `--unique-assignment-junction-offset` (default: the value recorded for the run): unique-assignment intron tolerance in bp
+- `--unique-assignment-3prime-offset` (default: the value recorded for the run): distance within which 3' ends count as the same end when clustered reads are assigned
+- How far a read without introns may run past a 3' end, and the SL score cutoff, come from the clustering recorded for each gene (`run.json`). `--same-junction-3prime-offset` and `--sw-score` cannot be combined with `--output-root`.
 
 Output:
 - `<prefix>_isoform.bed`
 - `<prefix>_read_to_isoform.tsv`
 - `<prefix>_read_to_isoform.unique.tsv` in unique mode
+- `<prefix>_unassigned_reads.tsv` in unique mode
+- `<prefix>_shared_reads.tsv` in unique mode
 - `<prefix>_unique_assignment.provenance.tsv` in unique mode
 - `<prefix>_isoform_count.csv`
 - description files under `<prefix>_*`
@@ -1039,6 +1104,18 @@ the selector sees the supplied BED/mapping as its full scope, so prefer
 `--out isoform_count.csv` writes `isoform_count.provenance.tsv`. Fractional mode
 does not emit that file and removes a stale unique-mode provenance file on a
 successful rerun with the same `--out`.
+
+This mode has no record of how the isoforms were clustered. Repeat these two
+values in unique mode: otherwise reads that clustering placed can be left out
+or counted with another isoform.
+
+- `--same-junction-3prime-offset` (default: `50`): how far in bp a read without
+  introns may run past an isoform's 3' end.
+- `--sw-score` (default: `-1`, no SL evidence): the SL score cutoff.
+  `trackcluster cluster` clusters with `11` unless it is given another.
+
+`--unique-assignment-junction-offset` and `--unique-assignment-3prime-offset`
+default to `15` and `30` here.
 
 ```bash
 trackcluster count \
@@ -1068,8 +1145,10 @@ Input:
 - `--isoform/-i`: fixed catalog or pooled isoform BED (typically from `flow --manifest` or pooled `clusterj`)
 - `--assign-against-catalog`: assign every manifest read directly against `--isoform`, without discovery or an old mapping; requires `unique` and conflicts with `--read-to-isoform`
 - `--read-to-isoform`: mapping TSV for recount mode (recommended; required when isoform `name2` does not embed read IDs; auto-discovered when next to the isoform BED); not used with `--assign-against-catalog`
-- `--assignment-mode`: `unique` (default) or `fractional`; recount mode selects the closest compatible isoform for unique counting and splits mapped candidates for fractional counting. Fixed-catalog mode requires `unique` and uses the rules above.
+- `--assignment-mode`: `unique` (default) or `fractional`; recount mode assigns each read as discovery runs do for unique counting ([rules](PIPELINE.md#how-a-reads-isoform-is-chosen)) and splits mapped candidates for fractional counting. Fixed-catalog mode requires `unique` and uses the rules above.
 - `--unique-assignment-junction-offset` (default: `15`): unique-assignment intron tolerance in bp
+- `--unique-assignment-3prime-offset` (default: `30`): distance within which 3' ends count as the same end when clustered reads are assigned; cannot be combined with `--assign-against-catalog`, which does not compare 3' ends that way
+- `--same-junction-3prime-offset` (default: `50`), `--sw-score` (default: `-1`, no SL evidence): how far in bp a read without introns may run past an isoform's 3' end, and the SL score cutoff. Repeat the values the isoforms were clustered with: otherwise reads that clustering placed can be left out or counted with another isoform. Both need unique mode and cannot be combined with `--assign-against-catalog`.
 - `--out/-o`: output prefix
 
 Outputs (`--out <prefix>`):
@@ -1133,6 +1212,8 @@ Outputs (`--out <prefix>`):
 Important:
 - `desc` groups isoforms by gene name field. If your isoforms do not have gene names, run `addgene` (or use `flow` / the `preparedir` -> `clusterj_batch` workflow).
 - `_class12.txt` follows the paper's Figure 2 contract: 11 novel-event labels plus `reference`, with a 5% summed-exon threshold for Extra/Missing UTR. The exact labels and the “later match overwrites earlier match” priority are documented in [`behavior/desc.md`](behavior/desc.md).
+- An isoform whose gene has no record in the reference BED is written as `novel_gene` (class4 `no_reference`, `reference_id` `none`). An isoform that is no Figure 2 event has no `_class12.txt` row.
+- `desc` compares splice boundaries within `--offset-bp`. `flow` in junction mode additionally treats a splice site a few bases from an annotated one as an alternative splice site, because clustering has already corrected stray sites; standalone `desc` does not.
 - `--end-shift-bp` controls optional strand-aware text in `_desc.txt` only; it does not add or change Figure 2 `class12` categories.
 
 Example:
@@ -1161,8 +1242,8 @@ Useful flags:
 - `--batch-size`, `--batch-rounds`: bounds for very large genes
 - `--name2-mode`: `coverage` (default), `full`, or `none` (controls isoform `name2` payload size)
 - `--platform-preset`: `generic` (default), `rna002`, or `rna004`. Presets seed junction correction, SL 5', and same-junction 3' defaults; explicit option values override the preset.
-- `--junction-correction-offset` (default: `10`; `rna002`: `15`; `rna004`: `10`), `--junction-correction-min-support` (default: `5`): internal junction-site correction controls. This offset is separate from the SL/5' and 3' terminal merge/protection offsets.
-- `--sl-partial-5prime-offset` (default: `15`), `--sl-same-junction-5prime-offset` (default: `25`), `--sl-5prime-cluster-offset` (default: `15`), `--sl-5prime-min-support` (default: `2`): SL 5' merge controls
+- `--junction-correction-offset` (default: `10`; `rna002`: `15`; `rna004`: `10`), `--junction-correction-min-support` (default: `5`): internal junction-site correction controls. This offset is separate from the SL/5' and 3' terminal merge/protection offsets. Within it, a site below the minimum support is corrected to the nearest supported site of its own kind, intron start or intron end ([rule](behavior/cluster.md#which-site-a-boundary-is-corrected-to)); a whole intron below it is corrected to a better-supported one, and an intron with at least the minimum support is kept apart from other introns ([rule](behavior/cluster.md#introns-a-few-bases-apart)).
+- `--sl-partial-5prime-offset` (default: `15`), `--sl-same-junction-5prime-offset` (default: `25`), `--sl-5prime-cluster-offset` (default: `15`), `--sl-5prime-min-support` (default: `2`): SL 5' merge controls; the cluster offset, with `--junction-correction-min-support` and `--junction-correction-offset`, also decides [alternative starts](behavior/cluster.md#junction-mode-alternative-starts) without SL evidence
 - `--same-junction-3prime-offset` (default: `50`), `--3prime-cluster-offset` (default: active junction correction offset), `--3prime-min-support` (default: `5`): same-junction 3' terminal retention controls
 - `--heartbeat-seconds`, `--heartbeat-top`: periodic status line (and which gene(s) are currently in-flight when progress is not moving)
 - `--invalid-read-policy`: `skip` (default) excludes only malformed/empty-ID read tracks within each gene and writes `<gene-path-key>/rejected_reads.tsv`; `fail` restores strict per-gene read parsing.
@@ -1170,9 +1251,11 @@ Useful flags:
 - `--max-reads-per-gene` (default: `5000`; set `0` to disable),
   `--downsample-gene <BIOLOGICAL_GENE_ID>` (repeatable),
   `--downsample-seed`: per-gene downsampling (writes
-  `clusterj_batch_downsample.tsv`). A later `flow --count-only` or
-  `count --output-root` refuses independently downsampled molecules that occur
-  in more than one selected gene; disable downsampling for every affected gene.
+  `clusterj_batch_downsample.tsv`). `preparedir` never places a molecule in
+  two genes. For gene folders assembled another way, a later
+  `flow --count-only` or `count --output-root` refuses independently
+  downsampled molecules that occur in more than one selected gene; disable
+  downsampling for every affected gene.
 
 Typical usage (after `preparedir`):
 ```bash

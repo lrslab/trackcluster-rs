@@ -1190,8 +1190,8 @@ fn flow_count_only_rebuilds_missing_aggregate_downsample_state() {
 }
 
 #[test]
-fn flow_unique_assignment_is_gene_local_for_shared_molecules() {
-    let input = fresh_temp_dir("flow_gene_local_unique_input");
+fn flow_gives_a_molecule_matching_two_identical_genes_to_one_gene() {
+    let input = fresh_temp_dir("flow_identical_genes_unique_input");
     let reads = input.join("reads.bed");
     let reference = input.join("reference.bed");
     let ref_line = |id: &str, gene: &str| {
@@ -1209,7 +1209,7 @@ fn flow_unique_assignment_is_gene_local_for_shared_molecules() {
         "chr1\t100\t250\tr1\t0\t+\t0\t0\t0\t2\t50,50,\t0,100,\n",
     )
     .unwrap();
-    let out = fresh_temp_dir("flow_gene_local_unique_output");
+    let out = fresh_temp_dir("flow_identical_genes_unique_output");
     let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
         .args([
             "flow",
@@ -1230,23 +1230,23 @@ fn flow_unique_assignment_is_gene_local_for_shared_molecules() {
         .arg(&*out)
         .output()
         .unwrap();
-    assert_success(&output, "gene-local unique assignment");
+    assert_success(&output, "unique assignment with identical genes");
+    // The two annotations cannot be told apart, so the smaller gene ID takes the
+    // molecule whole. GENEB receives no read and therefore no folder or catalog row.
+    assert!(String::from_utf8_lossy(&output.stderr).contains("multi_gene_reads=1, gene_id_ties=1"));
     assert_eq!(
         normalized_lines(&out.join("sample_read_to_isoform.unique.tsv")),
-        vec!["r1\tref_a", "r1\tref_b"],
+        vec!["r1\tref_a"],
     );
     assert_eq!(
         normalized_lines(&out.join("sample_isoform_count.csv")),
-        vec![
-            "gene,isoform_id,count",
-            "GENEA,ref_a,0.5",
-            "GENEB,ref_b,0.5"
-        ],
+        vec!["gene,isoform_id,count", "GENEA,ref_a,1"],
     );
+    assert!(!out.join("GENEB").exists());
 }
 
 #[test]
-fn flow_rejects_independent_downsampling_of_multi_gene_molecules() {
+fn flow_downsamples_molecules_that_overlap_several_genes() {
     let exe = env!("CARGO_BIN_EXE_trackcluster");
     let input_dir = fresh_temp_dir("flow_multi_gene_downsample_input");
     let reads = input_dir.join("reads.bed");
@@ -1293,8 +1293,10 @@ fn flow_rejects_independent_downsampling_of_multi_gene_molecules() {
     assert_success(&safe, "multi-gene flow without downsampling");
     assert!((count_sum(&safe_out.join("safe_isoform_count.csv")) - 2.0).abs() < 1e-9);
 
-    let unsafe_out = fresh_temp_dir("flow_multi_gene_with_downsample");
-    let unsafe_run = Command::new(exe)
+    // Each molecule is prepared into one gene, so sampling one gene cannot bias
+    // another. This run used to abort after clustering.
+    let capped_out = fresh_temp_dir("flow_multi_gene_with_downsample");
+    let capped = Command::new(exe)
         .args([
             "flow",
             "-s",
@@ -1302,9 +1304,9 @@ fn flow_rejects_independent_downsampling_of_multi_gene_molecules() {
             "-r",
             reference.to_str().unwrap(),
             "-o",
-            unsafe_out.to_str().unwrap(),
+            capped_out.to_str().unwrap(),
             "--prefix",
-            "unsafe",
+            "capped",
             "--threads",
             "1",
             "--force",
@@ -1314,11 +1316,12 @@ fn flow_rejects_independent_downsampling_of_multi_gene_molecules() {
             "1",
         ])
         .output()
-        .expect("run unsafe multi-gene downsampling regression");
-    assert!(!unsafe_run.status.success());
-    assert!(String::from_utf8_lossy(&unsafe_run.stderr)
-        .contains("independent per-gene downsampling is unsafe"));
-    assert!(!unsafe_out.join("unsafe_isoform_count.csv").exists());
+        .expect("run multi-gene flow with downsampling");
+    assert_success(&capped, "multi-gene flow with downsampling");
+    assert_eq!(
+        normalized_lines(&capped_out.join("capped_isoform_count.csv")),
+        vec!["gene,isoform_id,count", "GENEA,ref_a,2"],
+    );
 }
 
 #[test]

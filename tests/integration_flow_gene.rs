@@ -348,11 +348,21 @@ fn count_only_replays_discovery_defaults_and_assignment_does_not_recluster() {
                 "fixed",
                 "--unique-assignment-junction-offset",
                 "7",
+                "--unique-assignment-3prime-offset",
+                "20",
             ],
         ),
         "assignment-only rerun",
     );
     assert_eq!(before, fs::read(out.join("fixed/run.json")).unwrap());
+    // Discovery records the default offsets. The run counts with the ones it was given.
+    let provenance = fs::read_to_string(out.join("gene_unique_assignment.provenance.tsv")).unwrap();
+    for row in [
+        "unique_assignment_junction_offset\t7\n",
+        "unique_assignment_three_prime_offset\t20\n",
+    ] {
+        assert!(provenance.contains(row), "missing {row:?} in {provenance}");
+    }
     fs::write(
         out.join("fixed/fixed_nano.bed"),
         bed("chr1", 110, 190, "tampered", "+"),
@@ -1489,7 +1499,7 @@ fn nested_modification_inputs_are_protected_before_output_invalidation() {
 }
 
 #[test]
-fn shared_gene_reads_have_local_full_weight_and_global_fractional_weight() {
+fn a_read_matching_two_identical_genes_has_full_weight_in_one_gene() {
     let input = fixture();
     let annotated = |name: &str, gene: &str| {
         format!(
@@ -1505,7 +1515,7 @@ fn shared_gene_reads_have_local_full_weight_and_global_fractional_weight() {
     .unwrap();
     let single = TestDir::new("flow_gene_shared_local");
     let full = TestDir::new("flow_gene_shared_full");
-    assert_success(&run_reads(&input, &single, &[]), "local shared read");
+    assert_success(&run_reads(&input, &single, &[]), "single-gene shared read");
     assert_success(
         &Command::new(env!("CARGO_BIN_EXE_trackcluster"))
             .args(["flow", "--reference"])
@@ -1517,7 +1527,7 @@ fn shared_gene_reads_have_local_full_weight_and_global_fractional_weight() {
             .args(["--prefix", "gene", "--max-reads-per-gene", "0"])
             .output()
             .unwrap(),
-        "global shared read",
+        "full-reference shared read",
     );
     let counts = |out: &Path| {
         csv::Reader::from_path(out.join("gene_isoform_count.csv"))
@@ -1526,8 +1536,10 @@ fn shared_gene_reads_have_local_full_weight_and_global_fractional_weight() {
             .map(|row| row.unwrap()[2].parse::<f64>().unwrap())
             .collect::<Vec<_>>()
     };
+    // The full-reference flow gives the molecule to one gene (the smaller ID when the
+    // annotations are identical), so it agrees with the single-gene run for gene A.
     assert_eq!(counts(&single), [1.0]);
-    assert_eq!(counts(&full), [0.5, 0.5]);
+    assert_eq!(counts(&full), [1.0]);
 }
 
 #[test]

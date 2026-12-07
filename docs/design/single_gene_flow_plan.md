@@ -124,8 +124,13 @@ reference transcript 满足以下条件：
 
 - 染色体相同、链完全相同。
 - transcript span 有正长度重叠。
-- `overlap / read_span >= --prepare-fraction-read`。
-- `overlap / reference_span >= --prepare-fraction-ref`。
+- 满足以下任一项：
+  - span 判定：`overlap / read_span >= --prepare-fraction-read` 且
+    `overlap / reference_span >= --prepare-fraction-ref`；
+  - exon 判定：read 的 exon 碱基至少一半落在该 transcript 的 exon 内。
+    长基因内的短 read（例如末端 exon 内的 3' 片段）不满足 span 判定，
+    由这一项保留。对应 `selection_policy`
+    `global_longest_first_span_or_exon_overlap_v2`。
 
 沿用当前默认值 `0.01` 和 `0.05`，以及 `flow` 的去重规则：保留 exon 总长度
 最大的 alignment；等长时保留输入中先出现的记录。

@@ -5,12 +5,31 @@ use crate::model::{Strand, Transcript};
 
 const FIGURE2_UTR_MIN_PERCENT: u128 = 5;
 
+/// `class12` value of an isoform whose gene has no reference record.
+pub const NOVEL_GENE_CLASS12: &str = "novel_gene";
+/// `class4` value of an isoform whose gene has no reference record.
+pub const NO_REFERENCE_CLASS4: &str = "no_reference";
+/// Reference ID written for an isoform that has no reference to be compared with.
+const NO_REFERENCE_ID: &str = "none";
+/// Missing and extra features of an isoform that has no reference to be compared with.
+const NO_REFERENCE_FEATURES: &str = "No reference.";
+
 #[derive(Clone, Copy, Debug)]
 pub struct DescOpts {
+    /// How far apart two splice boundaries may be and still count as the same one.
     pub offset_bp: u32,
     pub end_shift_bp: u32,
     pub fusion_fraction_read: f64,
     pub fusion_fraction_ref: f64,
+    /// The isoforms' splice sites are settled: clustering has corrected stray sites and
+    /// kept supported ones apart ([`DescOpts::for_settled_junctions`]).
+    ///
+    /// An isoform whose splice chain equals a reference's within `offset_bp`, but not
+    /// exactly, then differs from it by a splice site of its own. It is described as an
+    /// alternative splice site (Figure 2L, `new_junction`) and not as spliced like the
+    /// reference. Off by default: on tracks whose junctions were not corrected, a
+    /// difference of a few bases is alignment noise.
+    pub junctions_settled: bool,
 }
 
 impl Default for DescOpts {
@@ -20,11 +39,25 @@ impl Default for DescOpts {
             end_shift_bp: 0,
             fusion_fraction_read: 0.1,
             fusion_fraction_ref: 0.1,
+            junctions_settled: false,
         }
     }
 }
 
 impl DescOpts {
+    /// Options for a catalog whose splice sites clustering has already settled.
+    ///
+    /// Junction-mode clustering corrects a stray splice site to a supported one and keeps
+    /// a supported site apart even a few bases from an annotated one. An isoform that
+    /// was kept for such a site must not be described as spliced like the reference,
+    /// which is what the fuzzy comparison alone would say.
+    pub fn for_settled_junctions() -> Self {
+        Self {
+            junctions_settled: true,
+            ..Self::default()
+        }
+    }
+
     /// Validate fusion overlap fractions and materialize typed offsets.
     pub fn validate(self) -> Result<(), crate::config::ParameterError> {
         let _ = crate::config::BasePairOffset::new(self.offset_bp);
@@ -74,6 +107,79 @@ pub struct DescResult {
     pub class4_rows: Vec<Class4Row>,
     pub fusion_rows: Vec<FusionRow>,
     pub class12_rows: Vec<Class12Row>,
+}
+
+/// Why an isoform has no `class12` row.
+///
+/// `class12` holds the Figure 2 events, `reference` and `novel_gene`; an isoform that is
+/// none of these is left out on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnclassifiedReason {
+    /// Its splice chain matches a reference and its summed exon length differs from the
+    /// reference's by less than 5%, so it is not a Figure 2I UTR event.
+    MatchedWithinUtrThreshold,
+    /// It has no gene, or its gene has no reference on its chromosome and strand.
+    NoReferenceAtLocus,
+    /// It was compared with a reference and no Figure 2 rule applies.
+    NoFigure2Event,
+}
+
+impl UnclassifiedReason {
+    /// Stable identifier used in the run log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MatchedWithinUtrThreshold => "matched_splice_chain_within_5_percent",
+            Self::NoReferenceAtLocus => "no_reference_at_locus",
+            Self::NoFigure2Event => "no_figure2_event",
+        }
+    }
+}
+
+impl DescResult {
+    /// The reason `isoform_id` has no `class12` row, or `None` when it has one.
+    pub fn unclassified_reason(&self, isoform_id: &str) -> Option<UnclassifiedReason> {
+        if self
+            .class12_rows
+            .iter()
+            .any(|row| row.isoform_id == isoform_id)
+        {
+            return None;
+        }
+        Some(self.reason_without_class12(isoform_id))
+    }
+
+    /// Every isoform in `isoform_ids` without a `class12` row, with the reason.
+    pub fn unclassified<'a>(
+        &self,
+        isoform_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(&'a str, UnclassifiedReason)> {
+        let classified: HashSet<&str> = self
+            .class12_rows
+            .iter()
+            .map(|row| row.isoform_id.as_str())
+            .collect();
+        isoform_ids
+            .into_iter()
+            .filter(|isoform_id| !classified.contains(isoform_id))
+            .map(|isoform_id| (isoform_id, self.reason_without_class12(isoform_id)))
+            .collect()
+    }
+
+    fn reason_without_class12(&self, isoform_id: &str) -> UnclassifiedReason {
+        let mut class4 = self
+            .class4_rows
+            .iter()
+            .filter(|row| row.isoform_id == isoform_id)
+            .map(|row| row.class.as_str())
+            .peekable();
+        if class4.peek().is_none() {
+            UnclassifiedReason::NoReferenceAtLocus
+        } else if class4.any(|class| class.starts_with("all_matched")) {
+            UnclassifiedReason::MatchedWithinUtrThreshold
+        } else {
+            UnclassifiedReason::NoFigure2Event
+        }
+    }
 }
 
 fn ttype(tx: &Transcript) -> Option<&str> {
@@ -192,27 +298,44 @@ fn has_new_junction(tx: &Transcript, refs: &[Transcript], offset: u32) -> bool {
     ordered_boundary_matches(&junctions, &ref_junctions, offset).len() != junctions.len()
 }
 
+/// The preliminary class of `tx` against the references of its gene.
+///
+/// Of several references with the splice chain of `tx`, the one with the nearest ends
+/// is named, then the one with the smaller ID: the order in which
+/// [`find_nearest_ref`] chooses among them for `_desc.txt`. The first one in the
+/// reference file used to be named, so the class changed with the order of the
+/// reference rows, and an annotated isoform could be classed against another one.
 fn class4(tx: &Transcript, refs: &[Transcript], offset: u32) -> String {
     if has_new_junction(tx, refs, offset) {
         return "new_junction".to_owned();
     }
 
     let tx_j = junction_positions(tx);
-    for reference in refs {
-        let ref_j = junction_positions(reference);
-        if junctions_equal(&tx_j, &ref_j, offset)
-            && (!tx_j.is_empty() || crate::interval::exonic_overlap_bp(tx, reference) > 0)
-        {
-            let tx_len = tx.tx_end.get().abs_diff(tx.tx_start.get());
-            let ref_len = reference.tx_end.get().abs_diff(reference.tx_start.get());
-            if tx_len >= ref_len {
-                return format!("all_matched>=_{}", reference.name);
-            }
-            return format!("all_matched_<_{}", reference.name);
-        }
+    let end_displacement = |reference: &Transcript| {
+        u64::from(tx.tx_start.get().abs_diff(reference.tx_start.get()))
+            + u64::from(tx.tx_end.get().abs_diff(reference.tx_end.get()))
+    };
+    let matched = refs
+        .iter()
+        .filter(|reference| {
+            junctions_equal(&tx_j, &junction_positions(reference), offset)
+                && (!tx_j.is_empty() || crate::interval::exonic_overlap_bp(tx, reference) > 0)
+        })
+        .min_by(|left, right| {
+            end_displacement(left)
+                .cmp(&end_displacement(right))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+    let Some(reference) = matched else {
+        return "new_combination".to_owned();
+    };
+    let tx_len = tx.tx_end.get().abs_diff(tx.tx_start.get());
+    let ref_len = reference.tx_end.get().abs_diff(reference.tx_start.get());
+    if tx_len >= ref_len {
+        format!("all_matched>=_{}", reference.name)
+    } else {
+        format!("all_matched_<_{}", reference.name)
     }
-
-    "new_combination".to_owned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +413,28 @@ fn retains_reference_intron(tx: &Transcript, reference: &Transcript) -> bool {
             .iter()
             .any(|exon| exon.start < intron_start && exon.end > intron_end)
     })
+}
+
+/// The references whose splice chain is exactly the isoform's. Empty for an isoform
+/// without introns: it has no splice site to tell references apart by.
+fn references_with_exact_splice_chain(tx: &Transcript, refs: &[Transcript]) -> Vec<Transcript> {
+    let tx_j = junction_positions(tx);
+    if tx_j.is_empty() {
+        return Vec::new();
+    }
+    refs.iter()
+        .filter(|reference| junction_positions(reference) == tx_j)
+        .cloned()
+        .collect()
+}
+
+/// Whether the isoform's splice chain equals the reference's within `offset` and still
+/// differs from it. With settled junctions that difference is a splice site of the
+/// isoform's own, one for one with a site of the reference.
+fn is_near_site_variant(tx: &Transcript, reference: &Transcript, offset: u32) -> bool {
+    let tx_j = junction_positions(tx);
+    let ref_j = junction_positions(reference);
+    !tx_j.is_empty() && tx_j != ref_j && junctions_equal(&tx_j, &ref_j, offset)
 }
 
 fn find_nearest_ref<'a>(tx: &Transcript, refs: &'a [Transcript], offset: u32) -> &'a Transcript {
@@ -516,13 +661,23 @@ fn flow_desc(tx: &Transcript, refs: &[Transcript], opts: DescOpts) -> DescRow {
 }
 
 fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescOpts) -> DescResult {
+    // Blocks that abut are one exon: nothing is spliced out where they meet. Isoforms
+    // and references are compared with such blocks joined, so that the meeting point is
+    // neither a splice boundary nor an intron of no length that an exon could retain,
+    // and exons are numbered as exons, not as blocks.
+    let with_exons_joined = |tx: &Transcript| {
+        let mut tx = tx.clone();
+        tx.join_exons_that_abut();
+        tx
+    };
+
     let mut iso_by_gene: HashMap<String, Vec<Transcript>> = HashMap::new();
     for tx in isoforms {
         for gene in genes(tx) {
             iso_by_gene
                 .entry(gene.to_owned())
                 .or_default()
-                .push(tx.clone());
+                .push(with_exons_joined(tx));
         }
     }
 
@@ -532,12 +687,39 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
             ref_by_gene
                 .entry(gene.to_owned())
                 .or_default()
-                .push(tx.clone());
+                .push(with_exons_joined(tx));
         }
     }
 
     let mut class4_rows: Vec<Class4Row> = Vec::new();
     let mut desc_rows: Vec<DescRow> = Vec::new();
+
+    // An isoform of a gene without any reference record, such as a gene found by
+    // `flow --find-novel-genes`, has nothing to be compared with. It is recorded as
+    // such, so that every isoform with a gene is in the description files.
+    let mut novel_gene: HashSet<String> = HashSet::new();
+    for tx in isoforms {
+        let tx_genes = genes(tx);
+        if is_isoform_anno(tx)
+            || tx_genes.is_empty()
+            || tx_genes.iter().any(|gene| ref_by_gene.contains_key(*gene))
+            || !novel_gene.insert(tx.name.clone())
+        {
+            continue;
+        }
+        class4_rows.push(Class4Row {
+            isoform_id: tx.name.clone(),
+            class: NO_REFERENCE_CLASS4.to_owned(),
+        });
+        desc_rows.push(DescRow {
+            isoform_id: tx.name.clone(),
+            ref_id: NO_REFERENCE_ID.to_owned(),
+            gene: gene_name(tx).to_owned(),
+            miss: NO_REFERENCE_FEATURES.to_owned(),
+            extra: NO_REFERENCE_FEATURES.to_owned(),
+        });
+    }
+
     let mut fullmatch_more: HashSet<String> = HashSet::new();
     let mut fullmatch_less: HashSet<String> = HashSet::new();
     let mut alternative_splice_site: HashSet<String> = HashSet::new();
@@ -567,7 +749,43 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
                 continue;
             }
 
-            let nearest_ref = find_nearest_ref(tx, &locus_refs, opts.offset_bp);
+            // With settled junctions, a reference with exactly the isoform's splice
+            // chain is the one it matches, ahead of a reference that is only near it.
+            let exact_refs: Vec<Transcript> = if opts.junctions_settled {
+                references_with_exact_splice_chain(tx, &locus_refs)
+            } else {
+                Vec::new()
+            };
+            let compared_refs: &[Transcript] = if exact_refs.is_empty() {
+                &locus_refs
+            } else {
+                &exact_refs
+            };
+
+            let nearest_ref = find_nearest_ref(tx, compared_refs, opts.offset_bp);
+            if opts.junctions_settled
+                && exact_refs.is_empty()
+                && is_near_site_variant(tx, nearest_ref, opts.offset_bp)
+            {
+                // Clustering kept this isoform for a splice site of its own, a few
+                // bases from the reference's: Figure 2L, not a matched splice chain.
+                alternative_splice_site.insert(tx.name.clone());
+                class4_rows.push(Class4Row {
+                    isoform_id: tx.name.clone(),
+                    class: "new_junction".to_owned(),
+                });
+                let (miss_desc, extra_desc) =
+                    desc_ei_by_boundary(tx, nearest_ref, 0, opts.end_shift_bp);
+                desc_rows.push(DescRow {
+                    isoform_id: tx.name.clone(),
+                    ref_id: nearest_ref.name.clone(),
+                    gene: gene_name(nearest_ref).to_owned(),
+                    miss: desc_to_text(&miss_desc),
+                    extra: desc_to_text(&extra_desc),
+                });
+                continue;
+            }
+
             match figure2_utr_class(tx, nearest_ref, opts.offset_bp) {
                 Some(Figure2UtrClass::Extra) => {
                     fullmatch_more.insert(tx.name.clone());
@@ -586,9 +804,9 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
 
             class4_rows.push(Class4Row {
                 isoform_id: tx.name.clone(),
-                class: class4(tx, &locus_refs, opts.offset_bp),
+                class: class4(tx, compared_refs, opts.offset_bp),
             });
-            desc_rows.push(flow_desc(tx, &locus_refs, opts));
+            desc_rows.push(flow_desc(tx, compared_refs, opts));
         }
     }
 
@@ -611,10 +829,9 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
     let fusion_annotated = add_gene(
         &isoforms_for_fusion,
         references,
-        AddGeneOpts {
-            fraction_read: opts.fusion_fraction_read,
-            fraction_ref: opts.fusion_fraction_ref,
-        },
+        // A fusion needs each gene to cover a real share of the isoform span, so the
+        // exon rule for short reads does not apply.
+        AddGeneOpts::span_only(opts.fusion_fraction_read, opts.fusion_fraction_ref),
     );
     for tx in &fusion_annotated {
         let genes: Vec<String> = gene_name(tx)
@@ -716,7 +933,11 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
         // Figure 2 evidence is ordered from low to high priority.  This loop
         // deliberately does not break: when several rules match, each later
         // match overwrites the earlier one (legacy TrackCluster behavior).
+        // `novel_gene` is not a Figure 2 event and comes first: an isoform of a
+        // gene without a reference has no other evidence, except that fusion
+        // detection ignores the gene field and can still find it spans two genes.
         for (label, set) in [
+            (NOVEL_GENE_CLASS12, &novel_gene),
             ("new_junction", &new_junction),
             ("5'missing", &miss5),
             ("3'missing", &miss3),
@@ -933,6 +1154,21 @@ mod tests {
 
         let class = class4(&novel, &refs, 0);
         assert_eq!(class, "new_junction");
+    }
+
+    #[test]
+    fn class4_names_the_nearest_matching_reference_in_any_reference_order() {
+        // Two annotated isoforms with one splice chain and two 3' ends.
+        let short = make_tx("G.a", &[(1000, 1100), (1300, 1500)], "isoform_anno", "G");
+        let long = make_tx("G.c", &[(1000, 1100), (1300, 1700)], "isoform_anno", "G");
+        let read = make_tx("read", &[(1010, 1100), (1300, 1690)], "nanopore_read", "G");
+        for refs in [[short.clone(), long.clone()], [long.clone(), short.clone()]] {
+            // Each annotated isoform is its own nearest reference.
+            assert_eq!(class4(&short, &refs, 0), "all_matched>=_G.a");
+            assert_eq!(class4(&long, &refs, 0), "all_matched>=_G.c");
+            assert_eq!(class4(&read, &refs, 0), "all_matched_<_G.c");
+            assert_eq!(find_nearest_ref(&read, &refs, 0).name, "G.c");
+        }
     }
 
     #[test]
@@ -1394,6 +1630,426 @@ mod tests {
             .class12_rows
             .iter()
             .all(|row| row.class != "fusion_gene"));
+    }
+
+    fn class_of<'a>(result: &'a DescResult, isoform_id: &str) -> Option<&'a str> {
+        result
+            .class12_rows
+            .iter()
+            .find(|row| row.isoform_id == isoform_id)
+            .map(|row| row.class.as_str())
+    }
+
+    fn class4_of<'a>(result: &'a DescResult, isoform_id: &str) -> Vec<&'a str> {
+        result
+            .class4_rows
+            .iter()
+            .filter(|row| row.isoform_id == isoform_id)
+            .map(|row| row.class.as_str())
+            .collect()
+    }
+
+    fn desc_of<'a>(result: &'a DescResult, isoform_id: &str) -> Vec<&'a DescRow> {
+        result
+            .desc_rows
+            .iter()
+            .filter(|row| row.isoform_id == isoform_id)
+            .collect()
+    }
+
+    #[test]
+    fn an_isoform_of_a_gene_without_a_reference_is_a_novel_gene_isoform() {
+        let refs = [make_tx(
+            "ref",
+            &[(100, 200), (300, 400)],
+            "isoform_anno",
+            "KNOWN",
+        )];
+        let isoforms = [
+            refs[0].clone(),
+            make_tx(
+                "spliced",
+                &[(1000, 1100), (1200, 1300)],
+                "nanopore_read",
+                "NOVEL_1",
+            ),
+            make_tx("unspliced", &[(2000, 2300)], "nanopore_read", "NOVEL_2"),
+            make_tx("known", &[(100, 200), (300, 380)], "nanopore_read", "KNOWN"),
+            // One of its genes has a reference, so it is compared with that one.
+            make_tx(
+                "two_genes",
+                &[(100, 200), (300, 390)],
+                "nanopore_read",
+                "KNOWN||NOVEL_1",
+            ),
+            make_tx("no_gene", &[(5000, 5100)], "nanopore_read", "none"),
+        ];
+        let result = describe(&isoforms, &refs, DescOpts::default());
+
+        for (isoform_id, gene) in [("spliced", "NOVEL_1"), ("unspliced", "NOVEL_2")] {
+            assert_eq!(class_of(&result, isoform_id), Some("novel_gene"));
+            assert_eq!(class4_of(&result, isoform_id), ["no_reference"]);
+            let rows = desc_of(&result, isoform_id);
+            assert_eq!(rows.len(), 1, "{isoform_id}");
+            assert_eq!(rows[0].ref_id, "none");
+            assert_eq!(rows[0].gene, gene);
+            assert_eq!(rows[0].miss, "No reference.");
+            assert_eq!(rows[0].extra, "No reference.");
+            assert_eq!(result.unclassified_reason(isoform_id), None);
+        }
+
+        // Isoforms of an annotated gene are described as before.
+        assert_eq!(desc_of(&result, "known")[0].ref_id, "ref");
+        assert_eq!(desc_of(&result, "two_genes").len(), 1);
+        assert_eq!(desc_of(&result, "two_genes")[0].ref_id, "ref");
+        assert_ne!(class_of(&result, "two_genes"), Some("novel_gene"));
+        assert_eq!(class_of(&result, "ref"), Some("reference"));
+
+        // Without a gene there is nothing to say, as before.
+        assert!(desc_of(&result, "no_gene").is_empty());
+        assert!(class4_of(&result, "no_gene").is_empty());
+        assert_eq!(class_of(&result, "no_gene"), None);
+        assert_eq!(
+            result.unclassified_reason("no_gene"),
+            Some(UnclassifiedReason::NoReferenceAtLocus)
+        );
+    }
+
+    #[test]
+    fn an_annotated_record_of_an_unreferenced_gene_stays_a_reference() {
+        let refs = [make_tx("ref", &[(100, 200)], "isoform_anno", "KNOWN")];
+        let isoforms = [make_tx(
+            "other_annotation",
+            &[(1000, 1100), (1200, 1300)],
+            "isoform_anno",
+            "ELSEWHERE",
+        )];
+        let result = describe(&isoforms, &refs, DescOpts::default());
+        assert_eq!(class_of(&result, "other_annotation"), Some("reference"));
+        assert!(class4_of(&result, "other_annotation").is_empty());
+        assert!(desc_of(&result, "other_annotation").is_empty());
+    }
+
+    #[test]
+    fn a_fusion_outranks_novel_gene() {
+        let refs = [
+            make_tx("ref1", &[(100, 400)], "isoform_anno", "GENE1"),
+            make_tx("ref2", &[(500, 800)], "isoform_anno", "GENE2"),
+        ];
+        // Its own gene has no reference, but it covers both annotated genes.
+        let isoforms = [make_tx(
+            "spanning",
+            &[(100, 400), (500, 800)],
+            "nanopore_read",
+            "NOVEL_1",
+        )];
+        let result = describe(&isoforms, &refs, DescOpts::default());
+        assert_eq!(result.fusion_rows.len(), 1);
+        assert_eq!(class_of(&result, "spanning"), Some("fusion_gene"));
+        assert_eq!(class4_of(&result, "spanning"), ["no_reference"]);
+    }
+
+    /// The reference of the near-site tests, and the same transcript with one splice
+    /// boundary moved by `shift` bases: the acceptor of the second exon or its donor.
+    fn near_site_pair(strand: Strand, shift: u32, donor: bool) -> (Transcript, Transcript) {
+        let reference = make_tx_strand(
+            "ref",
+            strand,
+            &[(100, 200), (300, 400), (500, 600)],
+            "isoform_anno",
+            "GENE1",
+        );
+        let exons = if donor {
+            [(100, 200), (300, 400 - shift), (500, 600)]
+        } else {
+            [(100, 200), (300 + shift, 400), (500, 600)]
+        };
+        let query = make_tx_strand("query", strand, &exons, "nanopore_read", "GENE1");
+        (reference, query)
+    }
+
+    #[test]
+    fn with_settled_junctions_a_nearby_site_is_an_alternative_splice_site() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            for donor in [false, true] {
+                let (reference, query) = near_site_pair(strand, 6, donor);
+                let context = format!("{strand:?} donor={donor}");
+
+                // The fuzzy comparison alone calls it spliced like the reference, and
+                // six bases are under 5% of the exon length, so it has no class.
+                let fuzzy = describe(
+                    std::slice::from_ref(&query),
+                    std::slice::from_ref(&reference),
+                    DescOpts::default(),
+                );
+                assert_eq!(
+                    class4_of(&fuzzy, "query"),
+                    ["all_matched>=_ref"],
+                    "{context}"
+                );
+                assert_eq!(class_of(&fuzzy, "query"), None, "{context}");
+                assert_eq!(desc_of(&fuzzy, "query")[0].miss, "No miss exon.");
+                assert_eq!(
+                    fuzzy.unclassified_reason("query"),
+                    Some(UnclassifiedReason::MatchedWithinUtrThreshold)
+                );
+
+                let settled = describe(
+                    std::slice::from_ref(&query),
+                    std::slice::from_ref(&reference),
+                    DescOpts::for_settled_junctions(),
+                );
+                assert_eq!(class4_of(&settled, "query"), ["new_junction"], "{context}");
+                assert_eq!(
+                    class_of(&settled, "query"),
+                    Some("new_junction"),
+                    "{context}"
+                );
+                let rows = desc_of(&settled, "query");
+                assert_eq!(rows.len(), 1, "{context}");
+                assert_eq!(rows[0].ref_id, "ref", "{context}");
+                assert_ne!(rows[0].miss, "No miss exon.", "{context}");
+                assert_ne!(rows[0].extra, "No extra exon.", "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn settled_junctions_leave_other_isoforms_as_they_were() {
+        let reference = make_tx(
+            "ref",
+            &[(100, 200), (300, 400), (500, 600), (700, 800)],
+            "isoform_anno",
+            "GENE1",
+        );
+        let isoforms = [
+            // The reference's splice chain exactly, with a shorter end.
+            make_tx(
+                "same_chain",
+                &[(100, 200), (300, 400), (500, 600), (700, 790)],
+                "nanopore_read",
+                "GENE1",
+            ),
+            // A nearby site in an isoform that also lacks the first exon.
+            make_tx(
+                "truncated_near_site",
+                &[(306, 400), (500, 600), (700, 800)],
+                "nanopore_read",
+                "GENE1",
+            ),
+            // A site farther away than the offset.
+            make_tx(
+                "far_site",
+                &[(100, 200), (320, 400), (500, 600), (700, 800)],
+                "nanopore_read",
+                "GENE1",
+            ),
+            make_tx(
+                "skips_exon",
+                &[(100, 200), (500, 600), (700, 800)],
+                "nanopore_read",
+                "GENE1",
+            ),
+        ];
+        let references = [reference];
+        let fuzzy = describe(&isoforms, &references, DescOpts::default());
+        let settled = describe(&isoforms, &references, DescOpts::for_settled_junctions());
+        assert_eq!(fuzzy.desc_rows, settled.desc_rows);
+        assert_eq!(fuzzy.class4_rows, settled.class4_rows);
+        assert_eq!(fuzzy.class12_rows, settled.class12_rows);
+    }
+
+    #[test]
+    fn with_settled_junctions_the_reference_with_the_exact_splice_chain_is_the_match() {
+        // Two annotated transcripts differ by six bases at one acceptor. The query has
+        // the splice chain of `second` and ends nearer to those of `first`.
+        let first = make_tx(
+            "first",
+            &[(100, 200), (300, 400), (500, 600)],
+            "isoform_anno",
+            "GENE1",
+        );
+        let second = make_tx(
+            "second",
+            &[(80, 200), (306, 400), (500, 640)],
+            "isoform_anno",
+            "GENE1",
+        );
+        let query = make_tx(
+            "query",
+            &[(100, 200), (306, 400), (500, 600)],
+            "nanopore_read",
+            "GENE1",
+        );
+        let references = [first, second];
+
+        let fuzzy = describe(
+            std::slice::from_ref(&query),
+            &references,
+            DescOpts::default(),
+        );
+        assert_eq!(desc_of(&fuzzy, "query")[0].ref_id, "first");
+
+        let settled = describe(
+            std::slice::from_ref(&query),
+            &references,
+            DescOpts::for_settled_junctions(),
+        );
+        assert_eq!(desc_of(&settled, "query")[0].ref_id, "second");
+        assert_eq!(class4_of(&settled, "query"), ["all_matched_<_second"]);
+        assert_eq!(desc_of(&settled, "query")[0].miss, "No miss exon.");
+        // Its length differs from `second`'s by 60 of 360 bases: a missing UTR.
+        assert_eq!(class_of(&settled, "query"), Some("full_matched<"));
+    }
+
+    #[test]
+    fn unclassified_isoforms_are_listed_with_the_reason() {
+        let refs = [make_tx(
+            "ref",
+            &[(100, 200), (300, 400), (500, 600)],
+            "isoform_anno",
+            "GENE1",
+        )];
+        let isoforms = [
+            refs[0].clone(),
+            // Three bases shorter: the reference's splice chain, under 5% of 300 bases.
+            make_tx(
+                "nearly_ref",
+                &[(100, 200), (300, 400), (500, 597)],
+                "nanopore_read",
+                "GENE1",
+            ),
+            make_tx(
+                "skips_exon",
+                &[(100, 200), (500, 600)],
+                "nanopore_read",
+                "GENE1",
+            ),
+            make_tx("no_gene", &[(100, 200)], "nanopore_read", "none"),
+        ];
+        let result = describe(&isoforms, &refs, DescOpts::default());
+        let ids = isoforms.iter().map(|tx| tx.name.as_str());
+        assert_eq!(
+            result.unclassified(ids),
+            [
+                ("nearly_ref", UnclassifiedReason::MatchedWithinUtrThreshold),
+                ("no_gene", UnclassifiedReason::NoReferenceAtLocus),
+            ]
+        );
+        assert_eq!(
+            UnclassifiedReason::MatchedWithinUtrThreshold.as_str(),
+            "matched_splice_chain_within_5_percent"
+        );
+        assert_eq!(result.unclassified_reason("skips_exon"), None);
+    }
+
+    /// Every exon written as two blocks that meet in its middle.
+    fn cut_in_two(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        exons
+            .iter()
+            .flat_map(|&(start, end)| {
+                let middle = start + (end - start) / 2;
+                [(start, middle), (middle, end)]
+            })
+            .collect()
+    }
+
+    /// One reference of three exons, itself as a catalog record, and five isoforms
+    /// made from reads. `cut_isoforms` and `cut_references` say whose exons are each
+    /// written as two blocks that abut.
+    fn describe_three_exon_gene(
+        strand: Strand,
+        opts: DescOpts,
+        cut_isoforms: bool,
+        cut_references: bool,
+    ) -> DescResult {
+        let written = |exons: &[(u32, u32)], cut: bool| {
+            if cut {
+                cut_in_two(exons)
+            } else {
+                exons.to_vec()
+            }
+        };
+        let annotated = [(1000, 1200), (1400, 1600), (1800, 2200)];
+        let reference = make_tx_strand(
+            "R1",
+            strand,
+            &written(&annotated, cut_references),
+            "isoform_anno",
+            "G",
+        );
+        let mut isoforms = vec![make_tx_strand(
+            "R1",
+            strand,
+            &written(&annotated, cut_isoforms),
+            "isoform_anno",
+            "G",
+        )];
+        for (name, exons) in [
+            ("same", &annotated[..]),
+            ("moved_site", &[(1000, 1200), (1400, 1600), (1850, 2200)]),
+            ("retained", &[(1000, 1200), (1400, 2200)]),
+            ("skipped", &[(1000, 1200), (1800, 2200)]),
+            ("shorter", &[(1450, 1600), (1800, 2200)]),
+        ] {
+            isoforms.push(make_tx_strand(
+                name,
+                strand,
+                &written(exons, cut_isoforms),
+                "nanopore_read",
+                "G",
+            ));
+        }
+        describe(&isoforms, &[reference], opts)
+    }
+
+    #[test]
+    fn blocks_that_abut_are_described_as_one_exon() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            for opts in [DescOpts::default(), DescOpts::for_settled_junctions()] {
+                // Written with one block for each exon, the records are a reference, an
+                // isoform spliced like it, and one Figure 2 event each.
+                let plain = describe_three_exon_gene(strand, opts, false, false);
+                assert_eq!(class4_of(&plain, "R1"), ["all_matched>=_R1"]);
+                assert_eq!(class4_of(&plain, "same"), ["all_matched>=_R1"]);
+                let truncated = if strand == Strand::Plus {
+                    "5'missing"
+                } else {
+                    "3'missing"
+                };
+                for (isoform_id, class) in [
+                    ("R1", Some("reference")),
+                    ("same", None),
+                    ("moved_site", Some("new_junction")),
+                    ("retained", Some("intron_retention")),
+                    ("skipped", Some("inner_miss_exon")),
+                    ("shorter", Some(truncated)),
+                ] {
+                    assert_eq!(
+                        class_of(&plain, isoform_id),
+                        class,
+                        "{isoform_id}, {strand:?}"
+                    );
+                }
+
+                // Written with every exon as two blocks that abut, they are described
+                // the same. The meeting point used to be taken for a splice boundary:
+                // an annotated isoform was `new_junction` against itself, and an exon
+                // across a meeting point retained an intron of no length.
+                for (cut_isoforms, cut_references) in [(true, false), (false, true), (true, true)] {
+                    let cut = describe_three_exon_gene(strand, opts, cut_isoforms, cut_references);
+                    let context = format!(
+                        "{strand:?}, settled junctions {}, isoforms cut {cut_isoforms}, \
+                         references cut {cut_references}",
+                        opts.junctions_settled
+                    );
+                    assert_eq!(cut.desc_rows, plain.desc_rows, "{context}");
+                    assert_eq!(cut.class4_rows, plain.class4_rows, "{context}");
+                    assert_eq!(cut.class12_rows, plain.class12_rows, "{context}");
+                    assert_eq!(cut.fusion_rows, plain.fusion_rows, "{context}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -63,6 +63,7 @@ fn effective_options_json(args: &BatchRunOptions, effective_threads: usize) -> s
         "counting": {
             "assignment_mode": args.counting.assignment_mode.to_string(),
             "unique_assignment_junction_offset": args.counting.unique_assignment.junction_offset,
+            "unique_assignment_three_prime_offset": args.counting.unique_assignment.three_prime_offset,
         },
         "runtime": {
             "requested_threads": args.runtime.threads,
@@ -222,6 +223,11 @@ fn write_summary<W: Write>(
         summary,
         "unique_assignment_junction_offset\t{}",
         args.counting.unique_assignment.junction_offset
+    )?;
+    writeln!(
+        summary,
+        "unique_assignment_three_prime_offset\t{}",
+        args.counting.unique_assignment.three_prime_offset
     )?;
     writeln!(summary, "force\t{}", args.runtime.force)?;
     writeln!(summary, "progress_every\t{}", args.runtime.progress_every)?;

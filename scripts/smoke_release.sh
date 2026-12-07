@@ -37,6 +37,13 @@ grep -F 'polya-aggregate' "$work_dir/trackcluster-help.txt"
   --reference "$asset_root/examples/ref.bed" --output-root "$work_dir/single" \
   --prefix sample --threads 1 --heartbeat-seconds 0
 
+"$trackcluster" flow \
+  --reads "$asset_root/examples/novel.reads.bed" --reference "$asset_root/examples/ref.bed" \
+  --output-root "$work_dir/novel" --prefix sample --find-novel-genes --heartbeat-seconds 0
+"$trackcluster" flow --count-only \
+  --reference "$asset_root/examples/ref.bed" --output-root "$work_dir/novel" \
+  --prefix sample --heartbeat-seconds 0
+
 "$trackcluster" count \
   --reads "$asset_root/examples/reads.bed" --isoform "$asset_root/examples/ref.bed" \
   --assign-against-catalog --out "$work_dir/quant.csv"
@@ -78,6 +85,14 @@ def rows(name, delimiter="\t"):
     with (root / name).open(newline="", encoding="utf-8") as stream:
         return list(csv.DictReader(stream, delimiter=delimiter))
 
+
+novel_counts = rows("novel/sample_isoform_count.csv", ",")
+assert sum(float(row["count"]) for row in novel_counts) == 6
+novel = [row for row in novel_counts if row["gene"] == "NOVEL_chr1_1000_1100_f"]
+assert len(novel) == 1 and float(novel[0]["count"]) == 5
+assert novel[0]["isoform_id"].startswith("tc_novel_v1:")
+assert len((root / "novel/sample_isoform_novel.bed").read_text().splitlines()) == 1
+assert rows("novel/sample_novel_loci.tsv")[0]["status"] == "retained"
 
 assert rows("quant.csv", ",") == [
     {"gene": "GENEA", "isoform_id": "ref_a", "count": "1"},

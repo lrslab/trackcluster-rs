@@ -9,6 +9,7 @@ use anyhow::Context;
 use crate::annotate::addgene::{
     add_gene_no_dedup, dedup_longest_by_name, overlaps_reference, replaces_alignment, AddGeneOpts,
 };
+use crate::annotate::gene_choice::GeneModels;
 use crate::flow::artifact_layout::validate_pipeline_gene_namespace;
 use crate::flow::artifact_manifest::{atomic_copy, atomic_write_with};
 use crate::flow::config::InvalidReadPolicy;
@@ -37,10 +38,40 @@ const GENE_WRITER_CACHE_CAPACITY: usize = 128;
 
 static PREPARE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-struct PrepareTempDir(PathBuf);
+pub(super) struct PrepareTempDir(PathBuf);
 
 impl PrepareTempDir {
-    fn path(&self) -> &Path {
+    pub(super) fn create(output_root: &Path) -> anyhow::Result<Self> {
+        let mut reserved = None;
+        for _ in 0..1_000 {
+            let sequence = PREPARE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            // Gene path keys are capped at 180 bytes. A longer scratch component makes
+            // collision with any valid gene directory impossible.
+            let candidate = output_root.join(format!(
+                ".tc_tmp_{}_{}_{}",
+                "x".repeat(181),
+                std::process::id(),
+                sequence
+            ));
+            ensure_destination_within(output_root, &candidate)?;
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    reserved = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("reserve preparedir temp dir {candidate:?}"));
+                }
+            }
+        }
+        Ok(Self(reserved.context(
+            "could not reserve a unique preparedir temp directory",
+        )?))
+    }
+
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -56,6 +87,11 @@ pub struct PrepareDirResult {
     pub genes: Vec<String>,
     pub dedup_reads: usize,
     pub novel_reads: usize,
+    /// Reads whose span matched several genes and were given to the best-matching one.
+    pub multi_gene_reads: usize,
+    /// Subset of `multi_gene_reads` that matched several genes equally well, so the
+    /// smallest gene ID was taken.
+    pub gene_id_ties: usize,
     /// Number of malformed/identity-invalid input read tracks excluded during preparation.
     pub rejected_read_tracks: usize,
     /// Auditable TSV containing the excluded read-track diagnostics.
@@ -116,6 +152,39 @@ fn genes(field: &str) -> impl Iterator<Item = &str> {
         .filter(|g| !g.is_empty() && *g != "none")
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GeneChoiceCounts {
+    multi_gene_reads: usize,
+    gene_id_ties: usize,
+}
+
+/// Leave `read` with at most one gene. A read whose span matched several genes keeps
+/// the one its structure matches best, so every molecule is clustered and counted in
+/// exactly one gene folder.
+fn keep_best_gene(read: &mut Transcript, models: &GeneModels, counts: &mut GeneChoiceCounts) {
+    let field = assigned_gene_field(read);
+    if !field.contains("||") {
+        return;
+    }
+    let mut candidates: Vec<&str> = genes(field).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let chosen = match candidates.as_slice() {
+        [] => return,
+        [only] if *only == field => return,
+        [only] => (*only).to_owned(),
+        _ => {
+            let Some(choice) = models.choose(read, &candidates) else {
+                return;
+            };
+            counts.multi_gene_reads += 1;
+            counts.gene_id_ties += usize::from(choice.tied);
+            choice.gene.to_owned()
+        }
+    };
+    read.metadata_mut().set_gene_id(chosen);
+}
+
 fn prefixed_output_path(
     output_root: &Path,
     prefix: &SafePathComponent,
@@ -146,7 +215,7 @@ fn validate_pooled_reads_output(
     Ok(())
 }
 
-fn create_gene_directory(output_root: &Path, gene: &GeneId) -> anyhow::Result<PathBuf> {
+pub(super) fn create_gene_directory(output_root: &Path, gene: &GeneId) -> anyhow::Result<PathBuf> {
     let gene_dir = gene_dir_path(output_root, gene)?;
     fs::create_dir_all(&gene_dir).with_context(|| format!("create {gene_dir:?}"))?;
     ensure_destination_within(output_root, &gene_dir)?;
@@ -161,7 +230,7 @@ fn prepared_gene_list_path(
     prefixed_output_path(output_root, prefix, "_gene.txt")
 }
 
-fn invalidate_prepared_gene_list(
+pub(super) fn invalidate_prepared_gene_list(
     output_root: &Path,
     prefix: &SafePathComponent,
 ) -> anyhow::Result<()> {
@@ -170,7 +239,7 @@ fn invalidate_prepared_gene_list(
         .with_context(|| format!("invalidate active prepared gene list {gene_list_path:?}"))
 }
 
-fn publish_prepared_gene_list(
+pub(super) fn publish_prepared_gene_list(
     output_root: &Path,
     prefix: &SafePathComponent,
     genes: &[String],
@@ -189,7 +258,7 @@ fn publish_prepared_gene_list(
     .with_context(|| format!("publish active prepared gene list {gene_list_path:?}"))
 }
 
-fn write_prepared_gene_path_map(
+pub(super) fn write_prepared_gene_path_map(
     output_root: &Path,
     prefix: &SafePathComponent,
     genes: &[String],
@@ -266,7 +335,12 @@ fn prepare_dir(
 
     // Build and validate the complete generation before replacing any active output.
     let reads_dedup = dedup_longest_by_name(reads_raw);
-    let reads_annotated = add_gene_no_dedup(&reads_dedup, refs, addgene_opts);
+    let mut reads_annotated = add_gene_no_dedup(&reads_dedup, refs, addgene_opts);
+    let gene_models = GeneModels::build(refs);
+    let mut gene_choices = GeneChoiceCounts::default();
+    for read in &mut reads_annotated {
+        keep_best_gene(read, &gene_models, &mut gene_choices);
+    }
 
     let mut ref_by_gene: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, tx) in refs.iter().enumerate() {
@@ -350,6 +424,8 @@ fn prepare_dir(
         genes,
         dedup_reads: reads_dedup.len(),
         novel_reads: novel_indices.len(),
+        multi_gene_reads: gene_choices.multi_gene_reads,
+        gene_id_ties: gene_choices.gene_id_ties,
         rejected_read_tracks: 0,
         rejected_reads_path: PathBuf::new(),
     })
@@ -642,32 +718,7 @@ fn create_bucket_paths(
     prefix: &str,
 ) -> anyhow::Result<(PrepareTempDir, Vec<PathBuf>)> {
     let _prefix = SafePathComponent::parse("output prefix", prefix)?;
-    let mut reserved = None;
-    for _ in 0..1_000 {
-        let sequence = PREPARE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        // Gene path keys are capped at 180 bytes. A longer scratch component makes
-        // collision with any valid gene directory impossible.
-        let candidate = output_root.join(format!(
-            ".tc_tmp_{}_{}_{}",
-            "x".repeat(181),
-            std::process::id(),
-            sequence
-        ));
-        ensure_destination_within(output_root, &candidate)?;
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                reserved = Some(candidate);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("reserve preparedir temp dir {candidate:?}"));
-            }
-        }
-    }
-    let dir =
-        PrepareTempDir(reserved.context("could not reserve a unique preparedir temp directory")?);
+    let dir = PrepareTempDir::create(output_root)?;
 
     let mut paths: Vec<PathBuf> = Vec::with_capacity(BUCKET_COUNT);
     for bucket in 0..BUCKET_COUNT {
@@ -828,6 +879,8 @@ fn prepare_dir_from_buckets(
     }
 
     let ref_index = RefOverlapIndex::build(refs);
+    let gene_models = GeneModels::build(refs);
+    let mut gene_choices = GeneChoiceCounts::default();
     let mut overlap_scratch = RefOverlapScratch::new(refs.len());
     let mut gene_name_buf: Vec<&str> = Vec::new();
 
@@ -883,6 +936,7 @@ fn prepare_dir_from_buckets(
             if !gene_name_buf.is_empty() {
                 let joined = gene_name_buf.join("||");
                 tx.metadata_mut().set_gene_id(joined);
+                keep_best_gene(tx, &gene_models, &mut gene_choices);
             }
 
             let field = assigned_gene_field(tx);
@@ -976,6 +1030,8 @@ fn prepare_dir_from_buckets(
         genes,
         dedup_reads: dedup_reads_total,
         novel_reads: novel_reads_total,
+        multi_gene_reads: gene_choices.multi_gene_reads,
+        gene_id_ties: gene_choices.gene_id_ties,
         rejected_read_tracks: 0,
         rejected_reads_path: PathBuf::new(),
     })
@@ -1248,14 +1304,14 @@ struct GeneWriterEntry {
     last_used: u64,
 }
 
-struct GeneWriterCache {
+pub(super) struct GeneWriterCache {
     capacity: usize,
     tick: u64,
     entries: HashMap<String, GeneWriterEntry>,
 }
 
 impl GeneWriterCache {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
             tick: 0,
@@ -1263,7 +1319,7 @@ impl GeneWriterCache {
         }
     }
 
-    fn get_or_open<'a>(
+    pub(super) fn get_or_open<'a>(
         &'a mut self,
         gene: &str,
         path: &Path,
@@ -1322,7 +1378,7 @@ impl GeneWriterCache {
             .writer)
     }
 
-    fn flush_all(&mut self) -> anyhow::Result<()> {
+    pub(super) fn flush_all(&mut self) -> anyhow::Result<()> {
         for (gene, entry) in self.entries.iter_mut() {
             entry
                 .writer
@@ -1855,7 +1911,17 @@ mod tests {
     #[test]
     fn case_collisions_preserve_prepared_files_in_memory_and_bucketed_modes() {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/reads.bed");
+        // A gene only gets a folder when a read is assigned to it, so the collision
+        // needs one read per colliding gene: the fixture read ends closest to `ref_a`,
+        // and the second read uses the upstream intron that only `ref_b` annotates.
+        let input_root = fresh_temp_dir("preparedir_case_collision_input");
+        let reads_path = input_root.join("reads.bed");
+        fs::write(
+            &reads_path,
+            fs::read_to_string(repo_root.join("tests/fixtures/reads.bed")).unwrap()
+                + "chr1\t80\t110\tread_upstream\t1\t+\t0\t0\t0\t2\t10,10,\t0,20,\tnone\tnone\tnone\t-1,-1,\tnanopore_read\tnone\tgroup1\tnone\n",
+        )
+        .unwrap();
         let reads = read_bed12(&reads_path)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
@@ -1905,6 +1971,7 @@ mod tests {
             }
             fs::remove_dir_all(root).unwrap();
         }
+        fs::remove_dir_all(input_root).unwrap();
     }
 
     #[test]
@@ -2055,31 +2122,91 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_per_gene_read_metadata(root: &Path) {
-        for gene in ["GENEA", "GENEB"] {
-            let reads_path = root.join(gene).join(format!("{gene}_nano.bed"));
-            let records = read_bed12(&reads_path)
-                .unwrap()
-                .collect::<Result<Vec<_>, BedError>>()
-                .unwrap();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].name, "multi_gene_read");
-            assert_eq!(records[0].metadata().gene_id(), Some(gene));
-        }
+    fn spliced_transcript(
+        name: &str,
+        exons: &[(u32, u32)],
+        gene: &str,
+        is_reference: bool,
+    ) -> Transcript {
+        let mut extra_fields = vec!["none".to_owned(); 8];
+        extra_fields[4] = if is_reference {
+            "isoform_anno".to_owned()
+        } else {
+            "nanopore_read".to_owned()
+        };
+        extra_fields[5] = gene.to_owned();
+        let exons = exons
+            .iter()
+            .map(|&(start, end)| Interval::new(Coord::new(start), Coord::new(end)).unwrap())
+            .collect::<Vec<_>>();
+        Transcript::new(
+            "chrP".to_owned(),
+            Strand::Plus,
+            exons[0].start,
+            exons[exons.len() - 1].end,
+            name.to_owned(),
+            exons,
+            crate::model::Bed12Attrs {
+                score: 0,
+                thick_start: Coord::new(0),
+                thick_end: Coord::new(0),
+                item_rgb: "0".to_owned(),
+                extra_fields,
+            },
+        )
+        .unwrap()
+    }
 
-        let dedup = read_bed12(root.join("sample_dedup.bed"))
+    /// Run both preparation paths on the same input and return each result with its root.
+    fn prepare_both_ways(
+        label: &str,
+        reads: &[Transcript],
+        references: &[Transcript],
+    ) -> Vec<(PathBuf, PrepareDirResult)> {
+        let in_memory_root = fresh_temp_dir(&format!("{label}_in_memory"));
+        let in_memory = prepare_dir_for_test(
+            reads,
+            references,
+            &in_memory_root,
+            "sample",
+            AddGeneOpts::default(),
+        )
+        .unwrap();
+
+        let bucketed_root = fresh_temp_dir(&format!("{label}_bucketed"));
+        let input_root = fresh_temp_dir(&format!("{label}_input"));
+        let reads_path = input_root.join("reads.bed");
+        crate::io::bed::write_bed12(&reads_path, reads.iter()).unwrap();
+        let bucketed = prepare_dir_from_paths_bucketed(
+            &reads_path,
+            references,
+            &bucketed_root,
+            "sample",
+            AddGeneOpts::default(),
+        )
+        .unwrap();
+        fs::remove_dir_all(input_root).unwrap();
+        vec![(in_memory_root, in_memory), (bucketed_root, bucketed)]
+    }
+
+    fn gene_read_names(root: &Path, gene: &str) -> Vec<String> {
+        let mut names = read_bed12(root.join(gene).join(format!("{gene}_nano.bed")))
             .unwrap()
-            .collect::<Result<Vec<_>, BedError>>()
-            .unwrap();
-        assert_eq!(dedup.len(), 1);
-        assert_eq!(dedup[0].metadata().gene_id_field(), Some("none"));
+            .map(|record| {
+                let record = record.unwrap();
+                assert_eq!(record.metadata().gene_id(), Some(gene));
+                record.name
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 
     #[test]
-    fn preparedir_localizes_multi_gene_reads_in_memory_and_bucketed_outputs() {
+    fn a_read_matching_two_identical_genes_is_prepared_once() {
         let references = vec![
-            property_transcript("ref_a".to_owned(), 100, 200, Strand::Plus, "GENEA", true),
             property_transcript("ref_b".to_owned(), 100, 200, Strand::Plus, "GENEB", true),
+            property_transcript("ref_a".to_owned(), 100, 200, Strand::Plus, "GENEA", true),
         ];
         let read = property_transcript(
             "multi_gene_read".to_owned(),
@@ -2090,34 +2217,81 @@ mod tests {
             false,
         );
 
-        let in_memory_root = fresh_temp_dir("preparedir_multi_gene_in_memory");
-        let in_memory = prepare_dir_for_test(
+        for (root, result) in prepare_both_ways(
+            "preparedir_identical_genes",
             std::slice::from_ref(&read),
             &references,
-            &in_memory_root,
-            "sample",
-            AddGeneOpts::default(),
-        )
-        .unwrap();
-        assert_eq!(in_memory.genes, ["GENEA", "GENEB"]);
-        assert_per_gene_read_metadata(&in_memory_root);
+        ) {
+            // The annotations cannot be told apart, so the smaller gene ID takes the
+            // read and the other gene gets no folder.
+            assert_eq!(result.genes, ["GENEA"]);
+            assert_eq!(result.multi_gene_reads, 1);
+            assert_eq!(result.gene_id_ties, 1);
+            assert_eq!(result.novel_reads, 0);
+            assert_eq!(gene_read_names(&root, "GENEA"), ["multi_gene_read"]);
+            assert!(!root.join("GENEB").exists());
 
-        let bucketed_root = fresh_temp_dir("preparedir_multi_gene_bucketed");
-        let reads_path = bucketed_root.join("reads.bed");
-        crate::io::bed::write_bed12(&reads_path, std::iter::once(&read)).unwrap();
-        let bucketed = prepare_dir_from_paths_bucketed(
-            &reads_path,
-            &references,
-            &bucketed_root,
-            "sample",
-            AddGeneOpts::default(),
-        )
-        .unwrap();
-        assert_eq!(bucketed.genes, ["GENEA", "GENEB"]);
-        assert_per_gene_read_metadata(&bucketed_root);
+            let dedup = read_bed12(root.join("sample_dedup.bed"))
+                .unwrap()
+                .collect::<Result<Vec<_>, BedError>>()
+                .unwrap();
+            assert_eq!(dedup.len(), 1);
+            assert_eq!(dedup[0].metadata().gene_id_field(), Some("none"));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
-        fs::remove_dir_all(in_memory_root).unwrap();
-        fs::remove_dir_all(bucketed_root).unwrap();
+    #[test]
+    fn reads_spanning_a_nested_gene_stay_with_the_gene_they_match() {
+        // NESTED lies inside the HOST intron on the same strand, so the span of every
+        // spliced HOST read also covers NESTED.
+        let references = vec![
+            spliced_transcript("host", &[(1000, 1200), (5000, 5300)], "HOST", true),
+            spliced_transcript("nested", &[(2000, 2600)], "NESTED", true),
+        ];
+        let reads = vec![
+            spliced_transcript("host_full", &[(1000, 1200), (5000, 5300)], "none", false),
+            spliced_transcript("host_noisy", &[(1040, 1203), (4996, 5290)], "none", false),
+            spliced_transcript("nested_full", &[(2000, 2600)], "none", false),
+            spliced_transcript("nested_short", &[(2300, 2590)], "none", false),
+        ];
+
+        for (root, result) in prepare_both_ways("preparedir_nested_gene", &reads, &references) {
+            assert_eq!(result.genes, ["HOST", "NESTED"]);
+            // All four reads have both genes as span candidates.
+            assert_eq!(result.multi_gene_reads, 4);
+            assert_eq!(result.gene_id_ties, 0);
+            assert_eq!(gene_read_names(&root, "HOST"), ["host_full", "host_noisy"]);
+            assert_eq!(
+                gene_read_names(&root, "NESTED"),
+                ["nested_full", "nested_short"]
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reference_annotated_to_two_genes_does_not_duplicate_its_reads() {
+        // `shared` belongs to GENEA and GENEB; `only_a` adds a plain GENEA candidate, so
+        // the joined candidate field names GENEA twice.
+        let references = vec![
+            spliced_transcript("shared", &[(100, 200), (300, 400)], "GENEA||GENEB", true),
+            spliced_transcript("only_a", &[(100, 200), (300, 420)], "GENEA", true),
+        ];
+        let reads = vec![spliced_transcript(
+            "read",
+            &[(100, 200), (300, 400)],
+            "none",
+            false,
+        )];
+
+        for (root, result) in prepare_both_ways("preparedir_shared_reference", &reads, &references)
+        {
+            assert_eq!(result.genes, ["GENEA"]);
+            assert_eq!(gene_read_names(&root, "GENEA"), ["read"]);
+            assert!(!root.join("GENEB").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     fn records_by_name(path: &Path) -> HashMap<String, Transcript> {
@@ -2137,14 +2311,11 @@ mod tests {
         fn in_memory_and_bucketed_preparation_are_equivalent(
             raw_reads in proptest::collection::vec((0u32..280, 1u32..80, 0u8..3), 0..8)
         ) {
-            let reference = property_transcript(
-                "ref".to_owned(),
-                100,
-                200,
-                Strand::Plus,
-                "GENE-P",
-                true,
-            );
+            // Two overlapping same-strand genes, so many reads have both as candidates.
+            let references = [
+                property_transcript("ref".to_owned(), 100, 200, Strand::Plus, "GENE-P", true),
+                property_transcript("ref_q".to_owned(), 150, 260, Strand::Plus, "GENE-Q", true),
+            ];
             let reads: Vec<_> = raw_reads
                 .into_iter()
                 .enumerate()
@@ -2172,14 +2343,14 @@ mod tests {
 
             let in_memory = prepare_dir_for_test(
                 &reads,
-                std::slice::from_ref(&reference),
+                &references,
                 &in_memory_root,
                 "sample",
                 AddGeneOpts::default(),
             ).unwrap();
             let bucketed = prepare_dir_from_paths_bucketed(
                 &reads_path,
-                &[reference],
+                &references,
                 &bucketed_root,
                 "sample",
                 AddGeneOpts::default(),
@@ -2188,6 +2359,8 @@ mod tests {
             prop_assert_eq!(&in_memory.genes, &bucketed.genes);
             prop_assert_eq!(in_memory.dedup_reads, bucketed.dedup_reads);
             prop_assert_eq!(in_memory.novel_reads, bucketed.novel_reads);
+            prop_assert_eq!(in_memory.multi_gene_reads, bucketed.multi_gene_reads);
+            prop_assert_eq!(in_memory.gene_id_ties, bucketed.gene_id_ties);
             for relative in ["sample_dedup.bed", "sample_novel.bed"] {
                 prop_assert_eq!(
                     records_by_name(&in_memory_root.join(relative)),
@@ -2200,6 +2373,7 @@ mod tests {
                     fs::read(bucketed_root.join(relative)).unwrap(),
                 );
             }
+            let mut prepared_reads = 0usize;
             for gene in &in_memory.genes {
                 let gene = GeneId::parse(gene).unwrap();
                 let key = gene.path_key();
@@ -2210,7 +2384,15 @@ mod tests {
                         records_by_name(&bucketed_root.join(key.as_str()).join(&file)),
                     );
                 }
+                prepared_reads += records_by_name(
+                    &in_memory_root
+                        .join(key.as_str())
+                        .join(format!("{}_nano.bed", key.as_str())),
+                )
+                .len();
             }
+            // Every molecule is in exactly one gene folder or in the unmatched set.
+            prop_assert_eq!(prepared_reads + in_memory.novel_reads, in_memory.dedup_reads);
 
             fs::remove_dir_all(in_memory_root).unwrap();
             fs::remove_dir_all(bucketed_root).unwrap();

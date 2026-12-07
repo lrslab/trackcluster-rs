@@ -166,7 +166,7 @@ fn flow_conserves_reads_across_multiple_genes_chromosomes_and_strands() {
 }
 
 #[test]
-fn flow_conserves_overlapping_gene_molecules_and_names_novel_isoforms_per_gene() {
+fn flow_counts_molecules_of_identical_overlapping_genes_once() {
     let fixture = TestDir::new("regression-overlapping-genes");
     let reads = fixture.path().join("reads.bed");
     let references = fixture.path().join("references.bed");
@@ -216,18 +216,19 @@ fn flow_conserves_overlapping_gene_molecules_and_names_novel_isoforms_per_gene()
     ]);
     assert_success(&output, "overlapping-gene flow");
 
-    for gene in ["GENEA", "GENEB"] {
-        let gene_reads = trackcluster_rs::io::bed::read_bed12(
-            output_root.join(gene).join(format!("{gene}_nano.bed")),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-        assert_eq!(gene_reads.len(), 2);
-        assert!(gene_reads
-            .iter()
-            .all(|read| read.metadata().gene_id() == Some(gene)));
-    }
+    // GENEA and GENEB carry the same annotation, so every read matches both equally.
+    // Each molecule is prepared into one gene (the smaller ID) and counted once there;
+    // it is not clustered a second time under GENEB.
+    let gene_reads =
+        trackcluster_rs::io::bed::read_bed12(output_root.join("GENEA").join("GENEA_nano.bed"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert_eq!(gene_reads.len(), 2);
+    assert!(gene_reads
+        .iter()
+        .all(|read| read.metadata().gene_id() == Some("GENEA")));
+    assert!(!output_root.join("GENEB").exists());
 
     let catalog = trackcluster_rs::io::bed::read_bed12(output_root.join("overlap_isoform.bed"))
         .unwrap()
@@ -237,28 +238,24 @@ fn flow_conserves_overlapping_gene_molecules_and_names_novel_isoforms_per_gene()
         .iter()
         .filter(|isoform| isoform.name.starts_with("tc_novel_v1:"))
         .collect::<Vec<_>>();
-    assert_eq!(novel.len(), 2);
-    assert_ne!(novel[0].name, novel[1].name);
+    assert_eq!(novel.len(), 1, "the novel structure is reported once");
+    assert_eq!(novel[0].metadata().gene_id(), Some("GENEA"));
     assert_eq!(
-        novel
+        catalog
             .iter()
-            .filter_map(|isoform| isoform.metadata().gene_id())
-            .collect::<std::collections::BTreeSet<_>>(),
-        std::collections::BTreeSet::from(["GENEA", "GENEB"])
+            .map(|isoform| isoform.name.as_str())
+            .filter(|name| !name.starts_with("tc_novel_v1:"))
+            .collect::<Vec<_>>(),
+        ["ref_a"]
     );
 
-    let mappings = nonempty_lines(&output_root.join("overlap_read_to_isoform.unique.tsv"));
-    let mut targets_by_read =
-        std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
-    for line in &mappings {
-        let (read, isoform) = line.split_once('\t').expect("mapping fields");
-        targets_by_read.entry(read).or_default().insert(isoform);
-    }
-    assert_eq!(targets_by_read["read_known"], ["ref_a", "ref_b"].into());
-    assert_eq!(targets_by_read["read_novel"].len(), 2);
-    assert!(targets_by_read["read_novel"]
-        .iter()
-        .all(|isoform| isoform.starts_with("tc_novel_v1:")));
+    assert_eq!(
+        nonempty_lines(&output_root.join("overlap_read_to_isoform.unique.tsv")),
+        [
+            "read_known\tref_a".to_owned(),
+            format!("read_novel\t{}", novel[0].name),
+        ]
+    );
 
     let count_path = output_root.join("overlap_isoform_count.csv");
     let mut count_reader = csv::Reader::from_path(&count_path).unwrap();
@@ -269,8 +266,8 @@ fn flow_conserves_overlapping_gene_molecules_and_names_novel_isoforms_per_gene()
             (record[1].to_owned(), record[2].parse::<f64>().unwrap())
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    assert_eq!(counts.len(), 4);
-    assert!(counts.values().all(|count| (*count - 0.5).abs() < 1e-9));
+    assert_eq!(counts.len(), 2);
+    assert!(counts.values().all(|count| (*count - 1.0).abs() < 1e-9));
     assert!((count_sum(&count_path) - 2.0).abs() < 1e-9);
 }
 

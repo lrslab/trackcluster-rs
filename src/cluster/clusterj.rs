@@ -1,9 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::cluster::ends::{self, ProtectedEnds, ReadShape};
+use crate::cluster::introns::{introns_of, IntronSupport};
 use crate::cluster::result::ClusterResult;
+use crate::cluster::sites::SiteSupport;
 use crate::interval::{cluster_by_span, StrandMode};
 use crate::model::{Coord, Interval, Strand, Transcript};
 
@@ -15,15 +18,38 @@ struct Track {
     // Support for this representative's original endpoints, frozen before
     // batching. Accumulated membership is not new terminal evidence.
     terminal_support: TerminalClusterSupport,
+    /// An isoform made from spliced reads whose ends are final ([`cluster_locus`]). It
+    /// takes in reads without introns, which are compared with it as it ends, and is
+    /// merged into nothing.
+    settled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TerminalClusterSupport {
-    three_prime: usize,
-    // Bounds of independently supported original endpoints, not the current
-    // representative's coordinates. Membership transfers cannot move them.
+    /// The centre of the 3' site at which this track ends ([`ends::end_sites`]): where
+    /// most of the reads with its splice chain that end around it end. `None` for a
+    /// reference, for a track without introns, and for a read that ends at no site.
+    three_prime_site: Option<u32>,
+    /// The centre of the SL 5' site at which this track starts: where most of the reads
+    /// with SL evidence and its splice chain that start around it start. A read without
+    /// SL evidence can start at such a site too. `None` for a reference, and for every
+    /// track when SL evidence is not used.
+    five_prime_site: Option<u32>,
+    // Bounds of the centres of the sites whose reads this track holds and that keep it
+    // from being merged elsewhere: its own, when it has SL evidence (5') or ends at a
+    // site (3'), and those of the tracks it took in. Membership transfers cannot move
+    // them.
     protected_five_prime: Option<(u32, u32)>,
     protected_three_prime: Option<(u32, u32)>,
+    /// Where the reads that start around this track start: how many reads with its
+    /// splice chain start within the 5' cluster offset of it, whatever their SL score,
+    /// and the middle one of their 5' positions ([`StartCluster`]). `None` for a
+    /// reference and for a track without introns.
+    five_prime_start: Option<StartCluster>,
+    /// Bounds of the supported starts for which this track was kept apart from a
+    /// longer one ([`alternative_start_against`]): its own, and those of the tracks
+    /// with its splice chain that it absorbed.
+    alternative_start: Option<(u32, u32)>,
 }
 
 fn extend_terminal_bounds(target: &mut Option<(u32, u32)>, source: Option<(u32, u32)>) {
@@ -37,6 +63,18 @@ fn extend_terminal_bounds(target: &mut Option<(u32, u32)>, source: Option<(u32, 
 
 fn terminal_bounds_match(bounds: (u32, u32), position: Option<u32>, offset: u32) -> bool {
     position.is_some_and(|pos| bounds.0.abs_diff(pos) <= offset && bounds.1.abs_diff(pos) <= offset)
+}
+
+/// The reads that start around one track, as [`build_five_prime_start_support`] finds
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartCluster {
+    /// Reads starting within the 5' cluster offset of the track, itself included.
+    reads: usize,
+    /// The median of their 5' positions; of two middle ones, the earlier in transcript
+    /// direction. It says where the pile lies. The track's own start does not: a read
+    /// at the edge of a pile has the support of the whole pile.
+    center: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +96,7 @@ impl Track {
             source: TrackSource::Reference,
             subreads: HashSet::new(),
             terminal_support: TerminalClusterSupport::default(),
+            settled: false,
         }
     }
 
@@ -71,6 +110,7 @@ impl Track {
             source: TrackSource::Read,
             subreads,
             terminal_support: TerminalClusterSupport::default(),
+            settled: false,
         }
     }
 
@@ -80,6 +120,12 @@ impl Track {
 
     fn is_read(&self) -> bool {
         self.source == TrackSource::Read
+    }
+
+    /// Whether the track only takes in other tracks and is never merged away: a
+    /// reference, or an isoform whose ends are final.
+    fn is_fixed(&self) -> bool {
+        self.is_reference() || self.settled
     }
 
     fn absorb(&mut self, source: &Self) {
@@ -93,11 +139,16 @@ impl Track {
             source.terminal_support.protected_five_prime,
         );
         // After a compatible merge, equal exon counts mean SameJunction.
-        // Truncated chains must not donate 3' evidence to a different chain.
+        // Truncated chains must not donate 3' evidence to a different chain, nor the
+        // starts they were kept apart for.
         if self.tx.exons.len() == source.tx.exons.len() {
             extend_terminal_bounds(
                 &mut self.terminal_support.protected_three_prime,
                 source.terminal_support.protected_three_prime,
+            );
+            extend_terminal_bounds(
+                &mut self.terminal_support.alternative_start,
+                source.terminal_support.alternative_start,
             );
         }
     }
@@ -412,7 +463,6 @@ enum MergeKind {
     SameJunction,
     FivePrimeTruncation,
     SingleExonContained,
-    SingleExonSameFivePrime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -487,43 +537,52 @@ fn junction_positions(tx: &Transcript) -> Vec<u32> {
     boundaries[1..boundaries.len() - 1].to_vec()
 }
 
-fn rebuild_exons_from_junctions(
+/// The inner exon boundaries of a transcript in genomic order: the end of the first
+/// exon, the start and end of every exon between, and the start of the last. Even
+/// positions are where an intron starts, odd ones where it ends.
+fn inner_boundaries(tx: &Transcript) -> Vec<u32> {
+    let mut boundaries: Vec<u32> = Vec::with_capacity(tx.exons.len() * 2);
+    for exon in &tx.exons {
+        boundaries.push(exon.start.get());
+        boundaries.push(exon.end.get());
+    }
+    if boundaries.len() <= 2 {
+        return Vec::new();
+    }
+    boundaries[1..boundaries.len() - 1].to_vec()
+}
+
+/// Exons for the span `tx_start..tx_end` with the inner boundaries `boundaries`, which
+/// must be in genomic order as [`inner_boundaries`] returns them.
+///
+/// `None` when they do not leave valid exons: a boundary at or outside an end of the
+/// span, or two boundaries that meet or cross. The boundaries are not sorted first,
+/// because that would pair the ends of two crossing introns into an exon no read has.
+fn rebuild_exons_from_boundaries(
     tx_start: Coord,
     tx_end: Coord,
-    junctions: &[u32],
+    boundaries: &[u32],
 ) -> Option<Vec<Interval>> {
     let start = tx_start.get();
     let end = tx_end.get();
 
-    let mut junctions = junctions.to_vec();
-    junctions.sort_unstable();
-
     if start >= end
-        || junctions.is_empty()
-        || !junctions.len().is_multiple_of(2)
-        || junctions.windows(2).any(|pair| pair[0] >= pair[1])
-        || junctions
+        || boundaries.is_empty()
+        || !boundaries.len().is_multiple_of(2)
+        || boundaries.windows(2).any(|pair| pair[0] >= pair[1])
+        || boundaries
             .iter()
             .any(|boundary| *boundary <= start || *boundary >= end)
     {
         return None;
     }
 
-    let mut exons: Vec<Interval> = Vec::new();
-    exons.push(Interval::new(Coord::new(start), Coord::new(junctions[0])).ok()?);
-
-    let mut idx = 1usize;
-    while idx + 1 < junctions.len() {
-        let exon =
-            Interval::new(Coord::new(junctions[idx]), Coord::new(junctions[idx + 1])).ok()?;
-        if exon.is_empty() {
-            return None;
-        }
-        exons.push(exon);
-        idx += 2;
+    let mut exons: Vec<Interval> = Vec::with_capacity(boundaries.len() / 2 + 1);
+    exons.push(Interval::new(Coord::new(start), Coord::new(boundaries[0])).ok()?);
+    for pair in boundaries[1..boundaries.len() - 1].chunks_exact(2) {
+        exons.push(Interval::new(Coord::new(pair[0]), Coord::new(pair[1])).ok()?);
     }
-
-    exons.push(Interval::new(Coord::new(*junctions.last()?), Coord::new(end)).ok()?);
+    exons.push(Interval::new(Coord::new(*boundaries.last()?), Coord::new(end)).ok()?);
 
     exons.iter().all(|exon| !exon.is_empty()).then_some(exons)
 }
@@ -541,88 +600,32 @@ fn group_consecutive_indices(indices: &[usize]) -> Vec<Vec<usize>> {
     groups
 }
 
-fn build_corrected_site_maps(
-    site_cov: &HashMap<u32, u32>,
-    cov_cutoff: u32,
-    pos_cutoff: u32,
-) -> (HashMap<u32, u32>, HashSet<u32>) {
-    let mut keys: Vec<u32> = site_cov.keys().copied().collect();
-    keys.sort_unstable();
-
-    let mut high_by_idx: HashMap<usize, u32> = HashMap::new();
-    let mut low_indices: Vec<usize> = Vec::new();
-    let mut low_by_idx: HashMap<usize, u32> = HashMap::new();
-
-    for (idx, coord) in keys.iter().enumerate() {
-        let cov = site_cov.get(coord).copied().unwrap_or(0);
-        if cov >= cov_cutoff {
-            high_by_idx.insert(idx, *coord);
-        } else {
-            low_indices.push(idx);
-            low_by_idx.insert(idx, *coord);
-        }
-    }
-
-    let low_groups = group_consecutive_indices(&low_indices);
-    let mut w_to_r: HashMap<u32, u32> = HashMap::new();
-    let mut w_to_no: HashSet<u32> = HashSet::new();
-
-    for group in low_groups {
-        let start = *group.first().expect("non-empty group");
-        let end = *group.last().expect("non-empty group");
-        for site_idx in group {
-            let low_coord = low_by_idx.get(&site_idx).copied().unwrap_or(0);
-
-            let corrected = high_by_idx
-                .get(&(end + 1))
-                .copied()
-                .filter(|high_coord| low_coord.abs_diff(*high_coord) <= pos_cutoff)
-                .or_else(|| {
-                    if start == 0 {
-                        return None;
-                    }
-                    high_by_idx
-                        .get(&(start - 1))
-                        .copied()
-                        .filter(|high_coord| low_coord.abs_diff(*high_coord) <= pos_cutoff)
-                });
-
-            if let Some(corrected_coord) = corrected {
-                w_to_r.insert(low_coord, corrected_coord);
-            } else {
-                w_to_no.insert(low_coord);
-            }
-        }
-    }
-
-    (w_to_r, w_to_no)
-}
-
+/// Correct the splice sites of reads that too few reads share.
+///
+/// Returns the tracks with supported sites and the reads set aside as rare: those with
+/// a site that has no supported site within `pos_cutoff`, or whose corrected boundaries
+/// would not leave valid exons. See [`crate::cluster::sites`] for the choice of site.
 fn flow_junction_correct(
     tracks: Vec<Track>,
     cov_cutoff: u32,
     pos_cutoff: u32,
 ) -> (Vec<Track>, Vec<Track>) {
-    let junctions_cache: Vec<Vec<u32>> = tracks
+    let boundaries_cache: Vec<Vec<u32>> = tracks
         .iter()
-        .map(|track| junction_positions(&track.tx))
+        .map(|track| inner_boundaries(&track.tx))
         .collect();
 
-    let mut site_cov: HashMap<u32, u32> = HashMap::new();
-    for (track, junctions) in tracks.iter().zip(junctions_cache.iter()) {
-        let weight = track_weight(track, 5, 1);
-        for &pos in junctions {
-            *site_cov.entry(pos).or_insert(0) += weight;
-        }
+    let mut support = SiteSupport::default();
+    for (track, boundaries) in tracks.iter().zip(boundaries_cache.iter()) {
+        support.add(boundaries, track_weight(track, 5, 1));
     }
-
-    let (w_to_r, w_to_no) = build_corrected_site_maps(&site_cov, cov_cutoff, pos_cutoff);
+    let corrections = support.corrections(cov_cutoff, pos_cutoff);
 
     let mut corrected: Vec<Track> = Vec::new();
     let mut rare: Vec<Track> = Vec::new();
 
     for (idx, mut track) in tracks.into_iter().enumerate() {
-        let junctions = &junctions_cache[idx];
+        let boundaries = &boundaries_cache[idx];
         // References are anchors supplied by the reference input. Their metadata is biological
         // annotation only, so never correct or discard them based on transcript-type fields.
         if track.is_reference() {
@@ -630,39 +633,27 @@ fn flow_junction_correct(
             continue;
         }
 
-        if junctions.iter().any(|pos| w_to_no.contains(pos)) {
+        let Some(corrected_boundaries) = corrections.apply(boundaries) else {
             rare.push(track);
             continue;
-        }
+        };
 
-        if !junctions.is_empty() {
-            let mut corrected_junctions: Vec<u32> = Vec::with_capacity(junctions.len());
-            let mut changed = false;
-            for &pos in junctions {
-                let corrected_pos = w_to_r.get(&pos).copied().unwrap_or(pos);
-                if corrected_pos != pos {
-                    changed = true;
-                }
-                corrected_junctions.push(corrected_pos);
+        if corrected_boundaries != *boundaries {
+            let Some(corrected_exons) = rebuild_exons_from_boundaries(
+                track.tx.tx_start,
+                track.tx.tx_end,
+                &corrected_boundaries,
+            ) else {
+                rare.push(track);
+                continue;
+            };
+            if track.tx.metadata().transcript_type().is_some() {
+                track
+                    .tx
+                    .metadata_mut()
+                    .set_transcript_type("nanopore_read_corrected");
             }
-
-            if changed {
-                let Some(corrected_exons) = rebuild_exons_from_junctions(
-                    track.tx.tx_start,
-                    track.tx.tx_end,
-                    &corrected_junctions,
-                ) else {
-                    rare.push(track);
-                    continue;
-                };
-                if track.tx.metadata().transcript_type().is_some() {
-                    track
-                        .tx
-                        .metadata_mut()
-                        .set_transcript_type("nanopore_read_corrected");
-                }
-                track.tx.exons = corrected_exons;
-            }
+            track.tx.exons = corrected_exons;
         }
 
         corrected.push(track);
@@ -721,13 +712,17 @@ fn junction_merge_kind(
     short_junctions: &[u32],
     long_junctions: &[u32],
     same_junction_offset: u32,
+    introns: &IntronSupport,
 ) -> Option<MergeKind> {
     if short_junctions.is_empty() {
         return None;
     }
 
     if junctions_equal(short_junctions, long_junctions, same_junction_offset) {
-        return Some(MergeKind::SameJunction);
+        // Junctions within the offset are one junction seen imprecisely, unless enough
+        // reads carry the short track's exact intron for it to stand on its own.
+        return (!introns.keeps_apart(short_junctions, long_junctions))
+            .then_some(MergeKind::SameJunction);
     }
 
     let (missed_order, extra_order) = compare_ei_by_boundary(short_junctions, long_junctions, 0);
@@ -738,45 +733,91 @@ fn junction_merge_kind(
         .then_some(MergeKind::FivePrimeTruncation)
 }
 
-fn is_single_exon_in(single: &Transcript, other: &Transcript, other_junctions: &[u32]) -> bool {
-    if other_junctions.is_empty() {
-        if single.tx_start == other.tx_start && single.tx_end == other.tx_end {
-            return true;
-        }
-        match single.strand {
-            Strand::Plus | Strand::Minus => {
-                if single.tx_start.get() <= other.tx_start.get()
-                    || single.tx_end.get() >= other.tx_end.get()
-                {
-                    return false;
-                }
-                true
-            }
-            Strand::Unknown => false,
-        }
-    } else {
-        let last_junction = *other_junctions.last().expect("non-empty");
-        match single.strand {
-            Strand::Plus => {
-                if single.tx_start.get() < last_junction || single.tx_end.get() > other.tx_end.get()
-                {
-                    return false;
-                }
-                true
-            }
-            Strand::Minus => {
-                if single.tx_start.get() < other.tx_start.get()
-                    || single.tx_end.get() > last_junction
-                {
-                    return false;
-                }
-                true
-            }
-            Strand::Unknown => false,
+/// How far a read without introns may reach past the track it is a fragment of.
+///
+/// Read ends are not exact. The tolerances reuse the offsets clustering already has
+/// for "the same end": [`SlMergeOptions::partial_five_prime_end_offset`] for a 5' end,
+/// [`ThreePrimeMergeOptions::same_junction_three_prime_end_offset`] for a 3' end, and
+/// the junction correction offset for a splice junction.
+///
+/// The 3' tolerance is the reach of a [site](ends::end_sites): the spliced reads of an
+/// isoform end up to that far from where the isoform ends, and a read without introns
+/// that ends among them is a read of the same end. Unique counting lets such a read run
+/// as far ([`crate::count::UniqueAssignmentOptions::three_prime_reach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FragmentTolerance {
+    /// Past the 5' end of a track without introns.
+    five_prime: u32,
+    /// Past the 3' end of the track.
+    three_prime: u32,
+    /// Before the last splice junction of a spliced track, into its last intron.
+    junction: u32,
+}
+
+impl FragmentTolerance {
+    fn new(
+        sl_options: SlMergeOptions,
+        three_prime_options: ThreePrimeMergeOptions,
+        same_junction_offset: u32,
+    ) -> Self {
+        Self {
+            five_prime: sl_options.partial_five_prime_end_offset,
+            three_prime: three_prime_options.same_junction_three_prime_end_offset,
+            junction: same_junction_offset,
         }
     }
 }
 
+/// Whether a read without introns is a fragment of `other`.
+///
+/// The rule is the one trackclusterTU uses for bacterial transcript units, stated in
+/// transcript orientation so that both strands behave alike. Most reads are truncated,
+/// so the read may stop anywhere inside the other track. At the 3' end the rule is
+/// one-sided: the read may end short of the other track's 3' end by any amount, but
+/// may run past it only by the 3' tolerance, because a read that runs further ends
+/// somewhere else. The 5' end is treated the same way with its own tolerance.
+///
+/// In a spliced track the read must lie in the 3' terminal exon; its 5' end may reach
+/// the junction tolerance into the last intron, where aligners often leave the first
+/// bases of a truncated read.
+///
+/// The caller has matched chromosome and strand. On an unknown strand the ends cannot
+/// be told apart, so only an identical span counts.
+fn single_exon_is_fragment_of(
+    single: &Transcript,
+    other: &Transcript,
+    other_junctions: &[u32],
+    tolerance: FragmentTolerance,
+) -> bool {
+    let last_junction = other_junctions.last().copied();
+    let (start, end) = (single.tx_start.get(), single.tx_end.get());
+    let (other_start, other_end) = (other.tx_start.get(), other.tx_end.get());
+    match single.strand {
+        Strand::Plus => {
+            let (five_prime_bound, slack) = last_junction
+                .map_or((other_start, tolerance.five_prime), |junction| {
+                    (junction, tolerance.junction)
+                });
+            start.saturating_add(slack) >= five_prime_bound
+                && end <= other_end.saturating_add(tolerance.three_prime)
+                && end > five_prime_bound
+                && start < other_end
+        }
+        Strand::Minus => {
+            let (five_prime_bound, slack) = last_junction
+                .map_or((other_end, tolerance.five_prime), |junction| {
+                    (junction, tolerance.junction)
+                });
+            end <= five_prime_bound.saturating_add(slack)
+                && start.saturating_add(tolerance.three_prime) >= other_start
+                && start < five_prime_bound
+                && end > other_start
+        }
+        Strand::Unknown => last_junction.is_none() && start == other_start && end == other_end,
+    }
+}
+
+#[cfg(test)]
 fn five_prime_end_delta(a: &Transcript, b: &Transcript) -> Option<u32> {
     if a.chrom != b.chrom || a.strand != b.strand {
         return None;
@@ -795,10 +836,6 @@ fn five_prime_position(tx: &Transcript) -> Option<u32> {
         Strand::Minus => Some(tx.tx_end.get()),
         Strand::Unknown => None,
     }
-}
-
-fn five_prime_ends_match(a: &Transcript, b: &Transcript, offset: u32) -> bool {
-    five_prime_end_delta(a, b).is_some_and(|delta| delta <= offset)
 }
 
 #[cfg(test)]
@@ -834,168 +871,162 @@ fn track_read_support(track: &Track) -> usize {
     }
 }
 
-fn build_sl_five_prime_cluster_support(
+/// For every track that `can_lie_at_a_site`, the centre of the site at which it ends.
+///
+/// The sites of a splice chain are found among the ends of its tracks that `mark_sites`
+/// ([`ends::end_sites`]): where most of them end. `position` gives the end in question,
+/// 5' when `five_prime` is set. `None` for a track that ends at no site.
+fn end_sites_by_splice_chain(
     tracks: &[Track],
     junctions_cache: &[Vec<u32>],
-    sw_score: i64,
-    sl_options: SlMergeOptions,
-) -> Vec<usize> {
-    let mut support = vec![0usize; tracks.len()];
-    if sw_score < 0 {
-        return support;
+    mark_sites: impl Fn(usize, &Track) -> bool,
+    can_lie_at_a_site: impl Fn(usize, &Track) -> bool,
+    position: impl Fn(&Transcript) -> Option<u32>,
+    five_prime: bool,
+    rule: ends::SiteRule,
+) -> Vec<Option<u32>> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct ChainKey<'a> {
+        chrom: &'a str,
+        strand: Strand,
+        junctions: &'a [u32],
     }
+    let key_of = |idx: usize| ChainKey {
+        chrom: tracks[idx].tx.chrom.as_str(),
+        strand: tracks[idx].tx.strand,
+        junctions: junctions_cache[idx].as_slice(),
+    };
 
-    #[derive(Clone, Copy, Debug)]
-    struct SlSupportEntry {
+    let mut reads_at: HashMap<ChainKey<'_>, BTreeMap<u32, usize>> = HashMap::new();
+    for (idx, track) in tracks.iter().enumerate() {
+        if !mark_sites(idx, track) {
+            continue;
+        }
+        if let Some(position) = position(&track.tx) {
+            *reads_at
+                .entry(key_of(idx))
+                .or_default()
+                .entry(position)
+                .or_default() += track_read_support(track);
+        }
+    }
+    let sites: HashMap<ChainKey<'_>, ends::EndSites> = reads_at
+        .iter()
+        .map(|(&key, reads_at)| (key, ends::end_sites(reads_at, key.strand, five_prime, rule)))
+        .collect();
+
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(idx, track)| {
+            if !can_lie_at_a_site(idx, track) {
+                return None;
+            }
+            sites.get(&key_of(idx))?.at(position(&track.tx)?)
+        })
+        .collect()
+}
+
+/// For every spliced read track, the reads with its splice chain that start within
+/// `cluster_offset` of it, itself included, and the median of where they start. SL
+/// evidence plays no part.
+///
+/// This is what tells a start from a break: reads of one transcript start pile up
+/// within a few bases, while truncated reads stop anywhere.
+fn build_five_prime_start_support(
+    tracks: &[Track],
+    junctions_cache: &[Vec<u32>],
+    cluster_offset: u32,
+) -> Vec<Option<StartCluster>> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct StartEntry {
         five_prime_pos: u32,
         idx: usize,
         read_support: usize,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    struct SlSupportKey<'a> {
+    struct StartKey<'a> {
         chrom: &'a str,
         strand: Strand,
         junctions: &'a [u32],
     }
 
-    let mut groups: HashMap<SlSupportKey<'_>, Vec<SlSupportEntry>> = HashMap::new();
-    for (i, track_i) in tracks.iter().enumerate() {
-        if !is_sl_supported_read(track_i, sw_score) {
-            continue;
-        }
-        let Some(five_prime_pos) = five_prime_position(&track_i.tx) else {
-            continue;
-        };
-
-        groups
-            .entry(SlSupportKey {
-                chrom: track_i.tx.chrom.as_str(),
-                strand: track_i.tx.strand,
-                junctions: junctions_cache[i].as_slice(),
-            })
-            .or_default()
-            .push(SlSupportEntry {
-                five_prime_pos,
-                idx: i,
-                read_support: track_read_support(track_i),
-            });
-    }
-
-    for entries in groups.values_mut() {
-        entries.sort_by_key(|entry| (entry.five_prime_pos, entry.idx));
-
-        let mut prefix_support = Vec::with_capacity(entries.len() + 1);
-        prefix_support.push(0usize);
-        for entry in entries.iter() {
-            let previous = *prefix_support.last().expect("prefix has initial zero");
-            prefix_support.push(previous + entry.read_support);
-        }
-
-        let mut left = 0usize;
-        let mut right = 0usize;
-        for idx in 0..entries.len() {
-            let center = entries[idx].five_prime_pos;
-            while entries[left]
-                .five_prime_pos
-                .saturating_add(sl_options.five_prime_cluster_offset)
-                < center
-            {
-                left += 1;
-            }
-            while right < entries.len()
-                && entries[right].five_prime_pos
-                    <= center.saturating_add(sl_options.five_prime_cluster_offset)
-            {
-                right += 1;
-            }
-
-            support[entries[idx].idx] = prefix_support[right] - prefix_support[left];
-        }
-    }
-
-    support
-}
-
-fn build_three_prime_cluster_support(
-    tracks: &[Track],
-    junctions_cache: &[Vec<u32>],
-    three_prime_options: ThreePrimeMergeOptions,
-) -> Vec<usize> {
-    let mut support = vec![0usize; tracks.len()];
-
-    #[derive(Clone, Copy, Debug)]
-    struct TerminalSupportEntry {
-        three_prime_pos: u32,
-        idx: usize,
-        read_support: usize,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    struct TerminalSupportKey<'a> {
-        chrom: &'a str,
-        strand: Strand,
-        junctions: &'a [u32],
-    }
-
-    let mut groups: HashMap<TerminalSupportKey<'_>, Vec<TerminalSupportEntry>> = HashMap::new();
+    let mut support = vec![None; tracks.len()];
+    let mut groups: HashMap<StartKey<'_>, Vec<StartEntry>> = HashMap::new();
     for (idx, track) in tracks.iter().enumerate() {
-        if track.is_reference() || junctions_cache[idx].is_empty() {
+        if !track.is_read() || junctions_cache[idx].is_empty() {
             continue;
         }
-        let Some(three_prime_pos) = three_prime_position(&track.tx) else {
+        let Some(five_prime_pos) = five_prime_position(&track.tx) else {
             continue;
         };
-
         groups
-            .entry(TerminalSupportKey {
+            .entry(StartKey {
                 chrom: track.tx.chrom.as_str(),
                 strand: track.tx.strand,
                 junctions: junctions_cache[idx].as_slice(),
             })
             .or_default()
-            .push(TerminalSupportEntry {
-                three_prime_pos,
+            .push(StartEntry {
+                five_prime_pos,
                 idx,
                 read_support: track_read_support(track),
             });
     }
 
-    for entries in groups.values_mut() {
-        entries.sort_by_key(|entry| (entry.three_prime_pos, entry.idx));
-
-        let mut prefix_support = Vec::with_capacity(entries.len() + 1);
-        prefix_support.push(0usize);
-        for entry in entries.iter() {
-            let previous = *prefix_support.last().expect("prefix has initial zero");
-            prefix_support.push(previous + entry.read_support);
-        }
-
-        let mut left = 0usize;
-        let mut right = 0usize;
-        for idx in 0..entries.len() {
-            let center = entries[idx].three_prime_pos;
-            while entries[left]
-                .three_prime_pos
-                .saturating_add(three_prime_options.three_prime_cluster_offset)
-                < center
-            {
+    for (key, entries) in &mut groups {
+        entries.sort_unstable();
+        // `reads_through[k]` reads start at or before the k-th position.
+        let reads_through: Vec<usize> = entries
+            .iter()
+            .scan(0usize, |total, entry| {
+                *total += entry.read_support;
+                Some(*total)
+            })
+            .collect();
+        let reads_before = |k: usize| if k == 0 { 0 } else { reads_through[k - 1] };
+        let (mut left, mut right) = (0usize, 0usize);
+        for &StartEntry {
+            five_prime_pos: position,
+            idx,
+            ..
+        } in entries.iter()
+        {
+            while entries[left].five_prime_pos.saturating_add(cluster_offset) < position {
                 left += 1;
             }
             while right < entries.len()
-                && entries[right].three_prime_pos
-                    <= center.saturating_add(three_prime_options.three_prime_cluster_offset)
+                && entries[right].five_prime_pos <= position.saturating_add(cluster_offset)
             {
                 right += 1;
             }
-
-            support[entries[idx].idx] = prefix_support[right] - prefix_support[left];
+            let reads = reads_before(right) - reads_before(left);
+            // The middle read in genomic order; of two middle ones the lower on the
+            // plus strand and the higher on the minus strand, which is the earlier one
+            // in transcript direction on both.
+            let middle = match key.strand {
+                Strand::Minus => reads / 2 + 1,
+                Strand::Plus | Strand::Unknown => reads.div_ceil(2),
+            };
+            let center = left
+                + reads_through[left..right]
+                    .partition_point(|&through| through - reads_before(left) < middle);
+            support[idx] = Some(StartCluster {
+                reads,
+                center: entries[center].five_prime_pos,
+            });
         }
     }
-
     support
 }
 
+/// Whether the SL 5' site of `short` keeps it from being merged into `long`.
+///
+/// The site is where most of the reads with SL evidence and the splice chain of `short`
+/// start. It is compared with where `long` starts: at the SL site of its own splice
+/// chain when it starts at one, otherwise at its own 5' end, which for a reference is
+/// the annotated one.
 fn sl_protected_from_merge(
     short: &Track,
     long: &Track,
@@ -1008,14 +1039,26 @@ fn sl_protected_from_merge(
 
     let offset = match kind {
         MergeKind::SameJunction => sl_options.same_junction_five_prime_end_offset,
-        MergeKind::FivePrimeTruncation
-        | MergeKind::SingleExonContained
-        | MergeKind::SingleExonSameFivePrime => sl_options.partial_five_prime_end_offset,
+        MergeKind::FivePrimeTruncation | MergeKind::SingleExonContained => {
+            sl_options.partial_five_prime_end_offset
+        }
     };
 
-    !terminal_bounds_match(bounds, five_prime_position(&long.tx), offset)
+    let long_start = long
+        .terminal_support
+        .five_prime_site
+        .or_else(|| five_prime_position(&long.tx));
+    !terminal_bounds_match(bounds, long_start, offset)
 }
 
+/// Whether the 3' site of `short` keeps it from being merged into `long`, which has its
+/// splice junctions.
+///
+/// The site is where most of the reads with the splice chain of `short` that end around
+/// it end. A reference takes in the reads of a site whose centre is within the offset
+/// of its annotated 3' end. A read takes in the reads of the site at which it ends
+/// itself, and none when it ends at no site: one read does not say where an isoform
+/// ends.
 fn three_prime_protected_from_merge(
     short: &Track,
     long: &Track,
@@ -1029,13 +1072,16 @@ fn three_prime_protected_from_merge(
         return false;
     };
 
-    (long.is_read()
-        && long.terminal_support.three_prime < three_prime_options.min_three_prime_cluster_support)
-        || !terminal_bounds_match(
-            bounds,
-            three_prime_position(&long.tx),
-            three_prime_options.same_junction_three_prime_end_offset,
-        )
+    let long_end = if long.is_reference() {
+        three_prime_position(&long.tx)
+    } else {
+        long.terminal_support.three_prime_site
+    };
+    !terminal_bounds_match(
+        bounds,
+        long_end,
+        three_prime_options.same_junction_three_prime_end_offset,
+    )
 }
 
 fn freeze_terminal_cluster_support(
@@ -1048,53 +1094,201 @@ fn freeze_terminal_cluster_support(
         .iter()
         .map(|track| junction_positions(&track.tx))
         .collect::<Vec<_>>();
-    let sl = build_sl_five_prime_cluster_support(tracks, &junctions, sw_score, sl_options);
-    let three_prime = build_three_prime_cluster_support(tracks, &junctions, three_prime_options);
-    for ((track, sl_five_prime), three_prime) in tracks.iter_mut().zip(sl).zip(three_prime) {
+    // Reads with SL evidence say where the SL sites are. A read without it can start at
+    // one of them, but only SL evidence keeps a read from being merged elsewhere.
+    let five_prime_sites = end_sites_by_splice_chain(
+        tracks,
+        &junctions,
+        |_, track| is_sl_supported_read(track, sw_score),
+        |_, track| track.is_read(),
+        five_prime_position,
+        true,
+        ends::SiteRule {
+            cluster_offset: sl_options.five_prime_cluster_offset,
+            min_support: sl_options.min_five_prime_cluster_support,
+            site_offset: sl_options.same_junction_five_prime_end_offset,
+        },
+    );
+    let spliced_read = |idx: usize, track: &Track| track.is_read() && !junctions[idx].is_empty();
+    let three_prime_sites = end_sites_by_splice_chain(
+        tracks,
+        &junctions,
+        spliced_read,
+        spliced_read,
+        three_prime_position,
+        false,
+        ends::SiteRule {
+            cluster_offset: three_prime_options.three_prime_cluster_offset,
+            min_support: three_prime_options.min_three_prime_cluster_support,
+            site_offset: three_prime_options.same_junction_three_prime_end_offset,
+        },
+    );
+    let five_prime_start =
+        build_five_prime_start_support(tracks, &junctions, sl_options.five_prime_cluster_offset);
+    for (((track, five_prime_site), three_prime_site), five_prime_start) in tracks
+        .iter_mut()
+        .zip(five_prime_sites)
+        .zip(three_prime_sites)
+        .zip(five_prime_start)
+    {
+        let sl_evidence = is_sl_supported_read(track, sw_score);
         track.terminal_support = TerminalClusterSupport {
-            three_prime,
-            protected_five_prime: five_prime_position(&track.tx)
-                .filter(|_| sl_five_prime >= sl_options.min_five_prime_cluster_support)
-                .map(|pos| (pos, pos)),
-            protected_three_prime: three_prime_position(&track.tx)
-                .filter(|_| three_prime >= three_prime_options.min_three_prime_cluster_support)
-                .map(|pos| (pos, pos)),
+            three_prime_site,
+            five_prime_site,
+            protected_five_prime: five_prime_site
+                .filter(|_| sl_evidence)
+                .map(|centre| (centre, centre)),
+            protected_three_prime: three_prime_site.map(|centre| (centre, centre)),
+            five_prime_start,
+            alternative_start: None,
         };
     }
 }
 
-fn is_single_exon_same_5prime_in(
-    single: &Transcript,
-    other: &Transcript,
-    other_junctions: &[u32],
-    sl_options: SlMergeOptions,
-) -> bool {
-    if !other_junctions.is_empty()
-        || !five_prime_ends_match(single, other, sl_options.partial_five_prime_end_offset)
-    {
-        return false;
+/// Where the exon of `long` begins in which a 5'-truncated copy with `short_junctions`
+/// starts: the splice boundary of `long` just before the copy's first junction, in
+/// transcript order.
+///
+/// `None` unless the junctions of `short` are those of `long` from an exon end on.
+fn container_exon_start(short_junctions: &[u32], long_junctions: &[u32]) -> Option<u32> {
+    let before = long_junctions.len().checked_sub(short_junctions.len())?;
+    // Boundaries alternate exon end, exon start. A truncated copy begins inside an
+    // exon, so `long` has a whole number of introns before the copy's first exon end.
+    if before == 0 || before % 2 != 0 || long_junctions[before..] != *short_junctions {
+        return None;
     }
+    Some(long_junctions[before - 1])
+}
 
-    match single.strand {
-        Strand::Plus => single.tx_end <= other.tx_end,
-        Strand::Minus => single.tx_start >= other.tx_start,
-        Strand::Unknown => false,
+/// The part of the 5' positions `bounds` that lies more than `tolerance` bases before
+/// `exon_start` in transcript direction, where the transcript of that exon has an
+/// intron or an earlier exon.
+fn positions_before_exon(
+    bounds: (u32, u32),
+    exon_start: u32,
+    strand: Strand,
+    tolerance: u32,
+) -> Option<(u32, u32)> {
+    match strand {
+        Strand::Plus => {
+            let last_before = exon_start.checked_sub(tolerance)?.checked_sub(1)?;
+            (bounds.0 <= last_before).then(|| (bounds.0, bounds.1.min(last_before)))
+        }
+        Strand::Minus => {
+            let first_before = exon_start.checked_add(tolerance)?.checked_add(1)?;
+            (bounds.1 >= first_before).then(|| (bounds.0.max(first_before), bounds.1))
+        }
+        Strand::Unknown => None,
     }
+}
+
+/// The supported starts of `short` that keep it apart from `long`, of which its splice
+/// chain is the 3' part.
+///
+/// A read is a 5'-truncated copy of a longer track only when it starts inside the exon
+/// of that track which holds its first splice junction. The first bases of a truncated
+/// read are often left in the intron before that exon, so a start up to `tolerance`
+/// bases before the exon still counts as inside. A read that starts further out starts
+/// where the longer track has an intron, or runs through that intron into the exon
+/// before it. One such read may be an unspliced or broken molecule, and it is merged
+/// as before. When at least `min_support` reads with the same splice chain start
+/// within the 5' cluster offset of one another there, they show a start of their own,
+/// or a retained intron, and the track is not merged into the longer one.
+///
+/// Where the reads start is judged by the middle of their pile, not by the track's own
+/// start: a read at the edge of a pile that lies inside the exon is not a start
+/// outside it.
+///
+/// Returns the bounds of those starts: the middle of the track's own pile when it has
+/// the support, and the starts the track took over from tracks with its splice chain.
+fn alternative_start_against(
+    short: &Track,
+    short_junctions: &[u32],
+    long_junctions: &[u32],
+    min_support: usize,
+    tolerance: u32,
+) -> Option<(u32, u32)> {
+    let exon_start = container_exon_start(short_junctions, long_junctions)?;
+    let strand = short.tx.strand;
+    let mut found = None;
+    if let Some(cluster) = short
+        .terminal_support
+        .five_prime_start
+        .filter(|cluster| cluster.reads >= min_support)
+    {
+        extend_terminal_bounds(
+            &mut found,
+            positions_before_exon(
+                (cluster.center, cluster.center),
+                exon_start,
+                strand,
+                tolerance,
+            ),
+        );
+    }
+    if let Some(bounds) = short.terminal_support.alternative_start {
+        extend_terminal_bounds(
+            &mut found,
+            positions_before_exon(bounds, exon_start, strand, tolerance),
+        );
+    }
+    found
 }
 
 fn single_exon_merge_kind(
     single: &Transcript,
     other: &Transcript,
     other_junctions: &[u32],
-    sl_options: SlMergeOptions,
+    tolerance: FragmentTolerance,
 ) -> Option<MergeKind> {
-    if is_single_exon_in(single, other, other_junctions) {
-        return Some(MergeKind::SingleExonContained);
+    single_exon_is_fragment_of(single, other, other_junctions, tolerance)
+        .then_some(MergeKind::SingleExonContained)
+}
+
+/// Order of tracks without introns as containers of one another: `Greater` is the
+/// better container.
+///
+/// The longer track wins. With tolerances at both ends, two tracks of the same length
+/// can each be a fragment of the other; then the one reaching further 3' wins, which
+/// is the same read on either strand, and the remaining keys only make the order total.
+fn single_exon_container_order(left: &Track, right: &Track) -> std::cmp::Ordering {
+    let span = |track: &Track| track.tx.tx_end.get() - track.tx.tx_start.get();
+    span(left)
+        .cmp(&span(right))
+        .then(reaches_further_three_prime(left, right))
+        .then_with(|| preferred_read_order(left, right))
+}
+
+/// `Greater` when `left` ends further 3' than `right`, whichever strand they are on.
+fn reaches_further_three_prime(left: &Track, right: &Track) -> std::cmp::Ordering {
+    match left.tx.strand {
+        Strand::Plus => left.tx.tx_end.cmp(&right.tx.tx_end),
+        Strand::Minus => right.tx.tx_start.cmp(&left.tx.tx_start),
+        Strand::Unknown => std::cmp::Ordering::Equal,
     }
-    if is_single_exon_same_5prime_in(single, other, other_junctions, sl_options) {
-        return Some(MergeKind::SingleExonSameFivePrime);
-    }
-    None
+}
+
+/// Order of two tracks with the same splice junctions as containers of one another:
+/// `Greater` is the better container.
+///
+/// A track that ends at a 3' site wins over one that ends at none, whatever their
+/// lengths: where enough reads end together, one longer read whose end no other read
+/// shares does not show another isoform. Of two that end at a site, or two that end at
+/// none, the track with more exon bases wins; of two with as many, the one reaching
+/// further 3', which is the same read on either strand; the remaining keys only make
+/// the order total.
+fn same_junction_container_order(
+    left: &Track,
+    right: &Track,
+    left_exon_len: u32,
+    right_exon_len: u32,
+) -> std::cmp::Ordering {
+    let ends_at_a_site = |track: &Track| track.terminal_support.three_prime_site.is_some();
+    ends_at_a_site(left)
+        .cmp(&ends_at_a_site(right))
+        .then(left_exon_len.cmp(&right_exon_len))
+        .then(reaches_further_three_prime(left, right))
+        .then_with(|| preferred_read_order(left, right))
 }
 
 fn target_is_preferred_container(
@@ -1103,6 +1297,7 @@ fn target_is_preferred_container(
     kind: MergeKind,
     source_exon_len: u32,
     target_exon_len: u32,
+    target_is_spliced: bool,
     tracks: &[Track],
 ) -> bool {
     if tracks[source_idx].is_reference() {
@@ -1113,29 +1308,55 @@ fn target_is_preferred_container(
     }
 
     match kind {
-        MergeKind::SameJunction => {
-            target_exon_len > source_exon_len
-                || (target_exon_len == source_exon_len
-                    && preferred_read_order(&tracks[target_idx], &tracks[source_idx]).is_gt())
+        MergeKind::SameJunction => same_junction_container_order(
+            &tracks[target_idx],
+            &tracks[source_idx],
+            target_exon_len,
+            source_exon_len,
+        )
+        .is_gt(),
+        MergeKind::FivePrimeTruncation => true,
+        MergeKind::SingleExonContained => {
+            target_is_spliced
+                || single_exon_container_order(&tracks[target_idx], &tracks[source_idx]).is_gt()
         }
-        MergeKind::FivePrimeTruncation
-        | MergeKind::SingleExonContained
-        | MergeKind::SingleExonSameFivePrime => true,
     }
 }
 
-// A total order over output-relevant metadata; input position is not evidence.
+// A total order over output-relevant metadata; input position is not evidence, and
+// neither is the strand. Two reads whose junctions lie within the offset of each other
+// can have as many exon bases and the same 3' end, and then this order names the one
+// that is kept, junctions and all. While it went by genomic start, a locus and its
+// mirror image kept different reads.
 fn preferred_read_order(left: &Track, right: &Track) -> std::cmp::Ordering {
     left.terminal_support
         .protected_five_prime
         .is_some()
         .cmp(&right.terminal_support.protected_five_prime.is_some())
         .then_with(|| left.tx.score.cmp(&right.tx.score))
+        .then_with(|| span_order_along_transcript(left, right))
         .then_with(|| crate::identity::transcript_order(&left.tx, &right.tx))
         .then_with(|| left.tx.thick_start.cmp(&right.tx.thick_start))
         .then_with(|| left.tx.thick_end.cmp(&right.tx.thick_end))
         .then_with(|| left.tx.item_rgb.cmp(&right.tx.item_rgb))
         .then_with(|| left.tx.extra_fields.cmp(&right.tx.extra_fields))
+}
+
+/// `Greater` when `left` starts further 3' than `right`, then when it ends further 3':
+/// the genomic order of two plus-strand spans, read along the transcript on either
+/// strand. An unknown strand is ordered like the plus strand.
+fn span_order_along_transcript(left: &Track, right: &Track) -> std::cmp::Ordering {
+    let (left, right) = (&left.tx, &right.tx);
+    match left.strand {
+        Strand::Plus | Strand::Unknown => left
+            .tx_start
+            .cmp(&right.tx_start)
+            .then(left.tx_end.cmp(&right.tx_end)),
+        Strand::Minus => right
+            .tx_end
+            .cmp(&left.tx_end)
+            .then(right.tx_start.cmp(&left.tx_start)),
+    }
 }
 
 struct MergeContext<'a> {
@@ -1145,9 +1366,55 @@ struct MergeContext<'a> {
     sl_options: SlMergeOptions,
     three_prime_options: ThreePrimeMergeOptions,
     same_junction_offset: u32,
+    introns: &'a IntronSupport,
 }
 
 impl MergeContext<'_> {
+    fn fragment_tolerance(&self) -> FragmentTolerance {
+        FragmentTolerance::new(
+            self.sl_options,
+            self.three_prime_options,
+            self.same_junction_offset,
+        )
+    }
+
+    /// The supported starts that keep `source_idx` from being merged into `target_idx`
+    /// as its 5'-truncated copy ([`alternative_start_against`]).
+    ///
+    /// A start needs the reads a splice site needs to stand on its own, and counts as
+    /// inside an exon up to the junction tolerance before it.
+    fn alternative_start_against(
+        &self,
+        source_idx: usize,
+        target_idx: usize,
+    ) -> Option<(u32, u32)> {
+        alternative_start_against(
+            &self.tracks[source_idx],
+            &self.junctions_cache[source_idx],
+            &self.junctions_cache[target_idx],
+            self.introns.independent_support() as usize,
+            self.fragment_tolerance().junction,
+        )
+    }
+
+    /// The starts for which `source_idx` is kept apart from any of `targets`.
+    fn alternative_start_among(
+        &self,
+        source_idx: usize,
+        targets: impl IntoIterator<Item = usize>,
+    ) -> Option<(u32, u32)> {
+        let mut found = None;
+        for target_idx in targets {
+            if target_idx != source_idx {
+                extend_terminal_bounds(
+                    &mut found,
+                    self.alternative_start_against(source_idx, target_idx),
+                );
+            }
+        }
+        found
+    }
+
     fn should_merge_into(&self, source_idx: usize, target_idx: usize) -> bool {
         if source_idx == target_idx {
             return false;
@@ -1160,7 +1427,7 @@ impl MergeContext<'_> {
                 &self.tracks[source_idx].tx,
                 &self.tracks[target_idx].tx,
                 target_junctions,
-                self.sl_options,
+                self.fragment_tolerance(),
             ) else {
                 return false;
             };
@@ -1170,11 +1437,20 @@ impl MergeContext<'_> {
                 source_junctions,
                 &self.junctions_cache[target_idx],
                 self.same_junction_offset,
+                self.introns,
             ) else {
                 return false;
             };
             kind
         };
+
+        if kind == MergeKind::FivePrimeTruncation
+            && self
+                .alternative_start_against(source_idx, target_idx)
+                .is_some()
+        {
+            return false;
+        }
 
         target_is_preferred_container(
             source_idx,
@@ -1182,6 +1458,7 @@ impl MergeContext<'_> {
             kind,
             self.exon_lens[source_idx],
             self.exon_lens[target_idx],
+            !self.junctions_cache[target_idx].is_empty(),
             self.tracks,
         ) && !sl_protected_from_merge(
             &self.tracks[source_idx],
@@ -1285,19 +1562,19 @@ fn same_length_window_candidates(
     out
 }
 
+/// Finds, for a read without introns, the tracks it could be a fragment of.
 struct SingleExonTargetIndex {
-    exact_span: HashMap<(u32, u32), Vec<usize>>,
+    /// Tracks without introns as (start, end), ordered by start.
     single_by_start: Vec<(u32, u32, usize)>,
-    five_prime: Vec<(u32, usize)>,
+    /// Spliced plus-strand tracks as (last junction, 3' end), ordered by last junction.
     spliced_plus: Vec<(u32, u32, usize)>,
+    /// Spliced minus-strand tracks as (3' end, last junction), ordered by 3' end.
     spliced_minus: Vec<(u32, u32, usize)>,
 }
 
 impl SingleExonTargetIndex {
     fn new(tracks: &[Track], junctions_cache: &[Vec<u32>], target_eligible: &[bool]) -> Self {
-        let mut exact_span: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
         let mut single_by_start = Vec::new();
-        let mut five_prime = Vec::new();
         let mut spliced_plus = Vec::new();
         let mut spliced_minus = Vec::new();
 
@@ -1307,97 +1584,74 @@ impl SingleExonTargetIndex {
             }
             let start = track.tx.tx_start.get();
             let end = track.tx.tx_end.get();
-            if junctions_cache[idx].is_empty() {
-                exact_span.entry((start, end)).or_default().push(idx);
-                single_by_start.push((start, end, idx));
-                if let Some(pos) = five_prime_position(&track.tx) {
-                    five_prime.push((pos, idx));
+            match (junctions_cache[idx].last(), track.tx.strand) {
+                (None, _) => single_by_start.push((start, end, idx)),
+                (Some(&last_junction), Strand::Plus) => {
+                    spliced_plus.push((last_junction, end, idx))
                 }
-            } else {
-                let last_junction = *junctions_cache[idx].last().expect("non-empty");
-                match track.tx.strand {
-                    Strand::Plus => spliced_plus.push((last_junction, end, idx)),
-                    Strand::Minus => spliced_minus.push((start, last_junction, idx)),
-                    Strand::Unknown => {}
+                (Some(&last_junction), Strand::Minus) => {
+                    spliced_minus.push((start, last_junction, idx));
                 }
+                (Some(_), Strand::Unknown) => {}
             }
         }
 
-        single_by_start.sort_unstable_by_key(|(start, end, idx)| (*start, *end, *idx));
-        five_prime.sort_unstable_by_key(|(pos, idx)| (*pos, *idx));
-        spliced_plus.sort_unstable_by_key(|(last, end, idx)| (*last, *end, *idx));
-        spliced_minus.sort_unstable_by_key(|(start, last, idx)| (*start, *last, *idx));
+        single_by_start.sort_unstable();
+        spliced_plus.sort_unstable();
+        spliced_minus.sort_unstable();
 
         Self {
-            exact_span,
             single_by_start,
-            five_prime,
             spliced_plus,
             spliced_minus,
         }
     }
 
+    /// Every track `source` could be a fragment of under `tolerance`. This is a
+    /// superset by position only; the caller confirms each candidate.
     fn candidates(
         &self,
         source_idx: usize,
         source: &Transcript,
-        sl_options: SlMergeOptions,
+        tolerance: FragmentTolerance,
     ) -> Vec<usize> {
         let start = source.tx_start.get();
         let end = source.tx_end.get();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut push = |idx: usize| {
-            if idx != source_idx && seen.insert(idx) {
-                out.push(idx);
-            }
+        // Slack at the left and right genomic ends of a track without introns.
+        let (left, right) = match source.strand {
+            Strand::Plus => (tolerance.five_prime, tolerance.three_prime),
+            Strand::Minus => (tolerance.three_prime, tolerance.five_prime),
+            Strand::Unknown => (0, 0),
         };
-
-        if let Some(ids) = self.exact_span.get(&(start, end)) {
-            for &idx in ids {
-                push(idx);
-            }
-        }
+        let mut out = Vec::new();
 
         let prefix = self
             .single_by_start
-            .partition_point(|(other_start, _, _)| *other_start < start);
+            .partition_point(|(other_start, _, _)| *other_start <= start.saturating_add(left));
         for &(_, other_end, idx) in &self.single_by_start[..prefix] {
-            if other_end > end {
-                push(idx);
-            }
-        }
-
-        if let Some(five_prime_pos) = five_prime_position(source) {
-            let lo = five_prime_pos.saturating_sub(sl_options.partial_five_prime_end_offset);
-            let hi = five_prime_pos.saturating_add(sl_options.partial_five_prime_end_offset);
-            let window_start = self.five_prime.partition_point(|(pos, _)| *pos < lo);
-            for &(pos, idx) in &self.five_prime[window_start..] {
-                if pos > hi {
-                    break;
-                }
-                push(idx);
+            if idx != source_idx && end <= other_end.saturating_add(right) {
+                out.push(idx);
             }
         }
 
         match source.strand {
             Strand::Plus => {
-                let prefix = self
-                    .spliced_plus
-                    .partition_point(|(last_junction, _, _)| *last_junction <= start);
+                let prefix = self.spliced_plus.partition_point(|(last_junction, _, _)| {
+                    *last_junction <= start.saturating_add(tolerance.junction)
+                });
                 for &(_, tx_end, idx) in &self.spliced_plus[..prefix] {
-                    if end <= tx_end {
-                        push(idx);
+                    if end <= tx_end.saturating_add(tolerance.three_prime) {
+                        out.push(idx);
                     }
                 }
             }
             Strand::Minus => {
-                let prefix = self
-                    .spliced_minus
-                    .partition_point(|(tx_start, _, _)| *tx_start <= start);
+                let prefix = self.spliced_minus.partition_point(|(tx_start, _, _)| {
+                    *tx_start <= start.saturating_add(tolerance.three_prime)
+                });
                 for &(_, last_junction, idx) in &self.spliced_minus[..prefix] {
-                    if end <= last_junction {
-                        push(idx);
+                    if end <= last_junction.saturating_add(tolerance.junction) {
+                        out.push(idx);
                     }
                 }
             }
@@ -1408,10 +1662,69 @@ impl SingleExonTargetIndex {
     }
 }
 
+/// The order in which tracks are examined as the source of a merge: every track after
+/// the tracks that could take it in.
+///
+/// A merge goes from a 5'-truncated splice chain to a longer one, between two tracks
+/// with the same junctions to the better container
+/// ([`same_junction_container_order`]), and from a track without introns to a spliced
+/// one or to a better container ([`single_exon_container_order`]). So tracks with more
+/// splice junctions come first; among those with as many, the ones that end at a 3'
+/// site, then the ones with more exon bases; and tracks without introns last. With
+/// the best containers first, a track meets only tracks whose fate is settled: it
+/// merges into reference isoforms and into the tracks that were kept, never into one
+/// that was itself merged away, and it has taken in nothing yet. A read without
+/// introns therefore joins an isoform only when it is a fragment of that isoform
+/// itself. Every decision rests on the sites at which the two tracks end themselves,
+/// found before any merging.
+///
+/// The order must not follow genomic position. When it did, a read could take in reads
+/// whose supported 3' end lies beyond the reach of a reference isoform before it was
+/// examined itself, and was then kept from that isoform by the ends it carried. Which
+/// read came first depended on the strand: the same reads gave the annotated isoform
+/// all of them on one strand and none on the other, and a different catalog for every
+/// batch size.
+fn merge_source_order(
+    tracks: &[Track],
+    junctions_cache: &[Vec<u32>],
+    exon_lens: &[u32],
+) -> Vec<usize> {
+    let (mut order, mut without_introns): (Vec<usize>, Vec<usize>) =
+        (0..tracks.len()).partition(|&idx| !junctions_cache[idx].is_empty());
+    order.sort_by(|&a, &b| {
+        junctions_cache[b]
+            .len()
+            .cmp(&junctions_cache[a].len())
+            .then_with(|| {
+                same_junction_container_order(&tracks[b], &tracks[a], exon_lens[b], exon_lens[a])
+            })
+            .then(a.cmp(&b))
+    });
+    without_introns
+        .sort_by(|&a, &b| single_exon_container_order(&tracks[b], &tracks[a]).then(a.cmp(&b)));
+    order.extend(without_introns);
+    order
+}
+
+/// `tracks` in the order in which they are examined as sources ([`merge_source_order`]).
+fn in_merge_order(tracks: Vec<Track>) -> Vec<Track> {
+    let junctions: Vec<Vec<u32>> = tracks
+        .iter()
+        .map(|track| junction_positions(&track.tx))
+        .collect();
+    let exon_lens: Vec<u32> = tracks.iter().map(|track| exon_len(&track.tx)).collect();
+    let order = merge_source_order(&tracks, &junctions, &exon_lens);
+    let mut slots: Vec<Option<Track>> = tracks.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|idx| slots[idx].take().expect("an order names every track once"))
+        .collect()
+}
+
 fn build_exact_duplicate_representatives<'a>(
     tracks: &'a [Track],
     junctions_cache: &'a [Vec<u32>],
-    is_reference: &[bool],
+    is_fixed: &[bool],
 ) -> Vec<Option<usize>> {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct ExactDuplicateKey<'a> {
@@ -1425,7 +1738,7 @@ fn build_exact_duplicate_representatives<'a>(
 
     let mut groups: HashMap<ExactDuplicateKey<'_>, Vec<usize>> = HashMap::new();
     for (idx, track) in tracks.iter().enumerate() {
-        if is_reference[idx] {
+        if is_fixed[idx] {
             continue;
         }
 
@@ -1467,9 +1780,9 @@ fn build_exact_duplicate_representatives<'a>(
 fn coalesce_exact_duplicate_reads(
     tracks: &mut [Track],
     junctions: &[Vec<u32>],
-    is_reference: &[bool],
+    is_fixed: &[bool],
 ) -> Vec<bool> {
-    let representatives = build_exact_duplicate_representatives(tracks, junctions, is_reference);
+    let representatives = build_exact_duplicate_representatives(tracks, junctions, is_fixed);
     for (source, target) in representatives.iter().enumerate() {
         if let Some(target) = target {
             let (source, target) = get_two_mut(tracks, source, *target);
@@ -1490,6 +1803,9 @@ fn junction_simple_merge(tracks: &mut [Track], sw_score: i64) -> Vec<usize> {
     )
 }
 
+/// Merge `tracks` as one whole locus, with terminal and intron support taken from them
+/// and the default minimum support.
+#[cfg(test)]
 fn junction_simple_merge_with_options(
     tracks: &mut [Track],
     sw_score: i64,
@@ -1498,12 +1814,89 @@ fn junction_simple_merge_with_options(
     same_junction_offset: u32,
 ) -> Vec<usize> {
     freeze_terminal_cluster_support(tracks, sw_score, sl_options, three_prime_options);
+    let introns = intron_support(tracks, DEFAULT_JUNCTION_CORRECTION_MIN_SUPPORT);
     junction_simple_merge_with_frozen_support(
         tracks,
         sl_options,
         three_prime_options,
         same_junction_offset,
+        &introns,
     )
+}
+
+/// Read support of every exact intron among `tracks`, weighted as in junction
+/// correction: one per read track, five per reference.
+fn intron_support(tracks: &[Track], min_support: u32) -> IntronSupport {
+    let mut introns = IntronSupport::new(min_support);
+    for track in tracks {
+        introns.add(
+            &junction_positions(&track.tx),
+            track_weight(track, 5, 1),
+            track.is_reference(),
+        );
+    }
+    introns
+}
+
+/// Rewrite each weak intron of a read to the better-supported nearby intron it is a
+/// misplaced copy of (see [`crate::cluster::introns`]), and return the intron support
+/// of the corrected tracks for merging.
+///
+/// Runs after [`flow_junction_correct`], which works on single splice sites. A read is
+/// left as it is when the rewritten introns would not leave valid exons.
+fn correct_weak_introns(
+    tracks: &mut [Track],
+    correction: JunctionCorrectionOptions,
+) -> IntronSupport {
+    // A locus lies on one strand (see `split_tracks_into_loci`).
+    let strand = tracks
+        .first()
+        .map_or(Strand::Unknown, |track| track.tx.strand);
+    let corrections =
+        intron_support(tracks, correction.min_support).corrections(correction.offset, strand);
+    if corrections.is_empty() {
+        return intron_support(tracks, correction.min_support);
+    }
+
+    for track in tracks.iter_mut().filter(|track| track.is_read()) {
+        let junctions = junction_positions(&track.tx);
+        let mut changed = false;
+        let mut corrected: Vec<(u32, u32)> = introns_of(&junctions)
+            .map(|intron| match corrections.get(&intron) {
+                Some(&better) => {
+                    changed = true;
+                    better
+                }
+                None => intron,
+            })
+            .collect();
+        if !changed {
+            continue;
+        }
+        // Each intron must still end before the next begins: sorting the boundaries
+        // alone would pair the ends of two crossing introns into a wrong exon.
+        corrected.sort_unstable();
+        if corrected.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+            continue;
+        }
+        let boundaries: Vec<u32> = corrected
+            .iter()
+            .flat_map(|intron| [intron.0, intron.1])
+            .collect();
+        let Some(exons) =
+            rebuild_exons_from_boundaries(track.tx.tx_start, track.tx.tx_end, &boundaries)
+        else {
+            continue;
+        };
+        if track.tx.metadata().transcript_type().is_some() {
+            track
+                .tx
+                .metadata_mut()
+                .set_transcript_type("nanopore_read_corrected");
+        }
+        track.tx.exons = exons;
+    }
+    intron_support(tracks, correction.min_support)
 }
 
 // Every batch, including the final merge, must use support from the complete
@@ -1513,14 +1906,15 @@ fn junction_simple_merge_with_frozen_support(
     sl_options: SlMergeOptions,
     three_prime_options: ThreePrimeMergeOptions,
     same_junction_offset: u32,
+    introns: &IntronSupport,
 ) -> Vec<usize> {
     let junctions_cache: Vec<Vec<u32>> = tracks
         .iter()
         .map(|track| junction_positions(&track.tx))
         .collect();
     let exon_lens: Vec<u32> = tracks.iter().map(|track| exon_len(&track.tx)).collect();
-    let is_reference: Vec<bool> = tracks.iter().map(Track::is_reference).collect();
-    let mut dropped = coalesce_exact_duplicate_reads(tracks, &junctions_cache, &is_reference);
+    let is_fixed: Vec<bool> = tracks.iter().map(Track::is_fixed).collect();
+    let mut dropped = coalesce_exact_duplicate_reads(tracks, &junctions_cache, &is_fixed);
     let target_eligible: Vec<bool> = dropped.iter().map(|dropped| !dropped).collect();
 
     let suffix_index = build_junction_suffix_index(&junctions_cache, &target_eligible);
@@ -1532,16 +1926,20 @@ fn junction_simple_merge_with_frozen_support(
     // ponytail: O(E) edge storage per batch; compress ancestry only if dense
     // unbatched loci make this measured memory cost a bottleneck.
     let mut membership_sources = vec![Vec::new(); tracks.len()];
+    let fragment_tolerance =
+        FragmentTolerance::new(sl_options, three_prime_options, same_junction_offset);
 
-    for i in 0..tracks.len() {
-        if dropped[i] {
+    for i in merge_source_order(tracks, &junctions_cache, &exon_lens) {
+        // A fixed track is merged into nothing: a reference, or an isoform whose ends
+        // are final.
+        if dropped[i] || is_fixed[i] {
             continue;
         }
 
         let junctions_i = &junctions_cache[i];
         if junctions_i.is_empty() {
-            for j in single_exon_index.candidates(i, &tracks[i].tx, sl_options) {
-                if dropped[j] && !is_reference[j] {
+            for j in single_exon_index.candidates(i, &tracks[i].tx, fragment_tolerance) {
+                if dropped[j] && !is_fixed[j] {
                     continue;
                 }
 
@@ -1553,6 +1951,7 @@ fn junction_simple_merge_with_frozen_support(
                         sl_options,
                         three_prime_options,
                         same_junction_offset,
+                        introns,
                     };
                     ctx.should_merge_into(i, j)
                 };
@@ -1574,6 +1973,33 @@ fn junction_simple_merge_with_frozen_support(
             continue;
         }
 
+        // Which starts keep this track apart from longer ones is settled before it
+        // merges anywhere, so that a track with its splice chain that takes it in
+        // learns of them whatever the order of the candidates.
+        let alternative_start = {
+            let ctx = MergeContext {
+                tracks,
+                junctions_cache: &junctions_cache,
+                exon_lens: &exon_lens,
+                sl_options,
+                three_prime_options,
+                same_junction_offset,
+                introns,
+            };
+            ctx.alternative_start_among(
+                i,
+                exact_candidates
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&j| !dropped[j] || is_fixed[j]),
+            )
+        };
+        extend_terminal_bounds(
+            &mut tracks[i].terminal_support.alternative_start,
+            alternative_start,
+        );
+
         let mut seen_candidates: HashSet<usize> = HashSet::new();
         for &j in exact_candidates
             .into_iter()
@@ -1586,7 +2012,7 @@ fn junction_simple_merge_with_frozen_support(
             if i == j {
                 continue;
             }
-            if dropped[j] && !is_reference[j] {
+            if dropped[j] && !is_fixed[j] {
                 continue;
             }
             debug_assert!(target_eligible[j]);
@@ -1599,6 +2025,7 @@ fn junction_simple_merge_with_frozen_support(
                     sl_options,
                     three_prime_options,
                     same_junction_offset,
+                    introns,
                 };
                 ctx.should_merge_into(i, j)
             };
@@ -1614,7 +2041,7 @@ fn junction_simple_merge_with_frozen_support(
 
     let mut keep_vec: Vec<usize> = Vec::with_capacity(tracks.len());
     for (idx, _track) in tracks.iter().enumerate() {
-        if !dropped[idx] || is_reference[idx] {
+        if !dropped[idx] || is_fixed[idx] {
             keep_vec.push(idx);
         }
     }
@@ -1633,7 +2060,7 @@ fn junction_simple_merge_with_frozen_support(
             if std::mem::replace(&mut visited[source], target) == target {
                 continue;
             }
-            debug_assert!(dropped[source] && !is_reference[source]);
+            debug_assert!(dropped[source] && !is_fixed[source]);
             pending.extend(membership_sources[source].iter().copied());
             let (source, target) = get_two_mut(tracks, source, target);
             target.subreads.extend(source.subreads.iter().cloned());
@@ -1656,6 +2083,7 @@ fn junction_simple_merge_naive_with_options(
 ) -> Vec<usize> {
     let three_prime_options = ThreePrimeMergeOptions::default();
     freeze_terminal_cluster_support(tracks, sw_score, sl_options, three_prime_options);
+    let introns = &intron_support(tracks, DEFAULT_JUNCTION_CORRECTION_MIN_SUPPORT);
     let junctions_cache: Vec<Vec<u32>> = tracks
         .iter()
         .map(|track| junction_positions(&track.tx))
@@ -1663,10 +2091,30 @@ fn junction_simple_merge_naive_with_options(
     let exon_lens: Vec<u32> = tracks.iter().map(|track| exon_len(&track.tx)).collect();
     let is_reference: Vec<bool> = tracks.iter().map(Track::is_reference).collect();
     let mut dropped = coalesce_exact_duplicate_reads(tracks, &junctions_cache, &is_reference);
-    for i in 0..tracks.len() {
+    for i in merge_source_order(tracks, &junctions_cache, &exon_lens) {
         if dropped[i] {
             continue;
         }
+
+        let alternative_start = {
+            let ctx = MergeContext {
+                tracks,
+                junctions_cache: &junctions_cache,
+                exon_lens: &exon_lens,
+                sl_options,
+                three_prime_options,
+                same_junction_offset,
+                introns,
+            };
+            ctx.alternative_start_among(
+                i,
+                (0..tracks.len()).filter(|&j| !dropped[j] || is_reference[j]),
+            )
+        };
+        extend_terminal_bounds(
+            &mut tracks[i].terminal_support.alternative_start,
+            alternative_start,
+        );
 
         for j in 0..tracks.len() {
             if i == j {
@@ -1684,6 +2132,7 @@ fn junction_simple_merge_naive_with_options(
                     sl_options,
                     three_prime_options,
                     same_junction_offset,
+                    introns,
                 };
                 ctx.should_merge_into(i, j)
             };
@@ -1749,17 +2198,9 @@ fn merge_tracks_by_name(tracks: Vec<Track>) -> Vec<Track> {
     out
 }
 
-fn split_reference_and_read_tracks(tracks: Vec<Track>) -> (Vec<Track>, Vec<Track>) {
-    let mut refs: Vec<Track> = Vec::new();
-    let mut reads: Vec<Track> = Vec::new();
-    for track in tracks {
-        if track.is_reference() {
-            refs.push(track);
-        } else {
-            reads.push(track);
-        }
-    }
-    (refs, reads)
+/// The fixed tracks ([`Track::is_fixed`]) and the reads that can still be merged.
+fn split_fixed_tracks_and_reads(tracks: Vec<Track>) -> (Vec<Track>, Vec<Track>) {
+    tracks.into_iter().partition(Track::is_fixed)
 }
 
 fn merge_one_batch(
@@ -1767,12 +2208,14 @@ fn merge_one_batch(
     sl_options: SlMergeOptions,
     three_prime_options: ThreePrimeMergeOptions,
     same_junction_offset: u32,
+    introns: &IntronSupport,
 ) -> Vec<Track> {
     let keep_indices = junction_simple_merge_with_frozen_support(
         &mut tracks,
         sl_options,
         three_prime_options,
         same_junction_offset,
+        introns,
     );
     select_tracks_by_keep_indices(tracks, keep_indices)
 }
@@ -1784,6 +2227,7 @@ fn merge_read_batches(
     sl_options: SlMergeOptions,
     three_prime_options: ThreePrimeMergeOptions,
     same_junction_offset: u32,
+    introns: &IntronSupport,
 ) -> (Vec<Track>, bool) {
     let mut anchors: Vec<Track> = ref_tracks.to_vec();
     let mut changed = false;
@@ -1794,7 +2238,13 @@ fn merge_read_batches(
         batch.extend(chunk.iter().cloned());
 
         let before_len = batch.len();
-        let merged = merge_one_batch(batch, sl_options, three_prime_options, same_junction_offset);
+        let merged = merge_one_batch(
+            batch,
+            sl_options,
+            three_prime_options,
+            same_junction_offset,
+            introns,
+        );
         if merged.len() < before_len {
             changed = true;
         }
@@ -1805,40 +2255,46 @@ fn merge_read_batches(
     (anchors, changed)
 }
 
+/// Merge `tracks` in batches of `batch_size` reads.
+///
+/// The tracks carry the terminal support frozen for the complete corrected locus
+/// ([`freeze_terminal_cluster_support`]), and `introns` is the intron support of that
+/// locus: no batch may judge an end or an intron by the reads it happens to hold.
 fn batch_junction_simple_merge(
     tracks: Vec<Track>,
-    sw_score: i64,
     batch_size: usize,
     max_rounds: usize,
     sl_options: SlMergeOptions,
     three_prime_options: ThreePrimeMergeOptions,
     same_junction_offset: u32,
+    introns: &IntronSupport,
 ) -> Vec<Track> {
     let batch_size = batch_size.max(1);
     let max_rounds = max_rounds.max(1);
 
     let mut tracks = tracks;
-    freeze_terminal_cluster_support(&mut tracks, sw_score, sl_options, three_prime_options);
     let junctions = tracks
         .iter()
         .map(|track| junction_positions(&track.tx))
         .collect::<Vec<_>>();
-    let is_reference = tracks.iter().map(Track::is_reference).collect::<Vec<_>>();
-    let duplicates = coalesce_exact_duplicate_reads(&mut tracks, &junctions, &is_reference);
+    let is_fixed = tracks.iter().map(Track::is_fixed).collect::<Vec<_>>();
+    let duplicates = coalesce_exact_duplicate_reads(&mut tracks, &junctions, &is_fixed);
     let keep = duplicates
         .iter()
         .enumerate()
         .filter_map(|(i, dropped)| (!dropped).then_some(i))
         .collect();
-    let mut tracks = select_tracks_by_keep_indices(tracks, keep);
+    // Batches are cut in the order of merging, best containers first. A read then finds
+    // every track it could merge into in its own batch or among those kept from earlier
+    // ones, and the result is that of one merge over all reads, whatever the batch size.
+    let mut tracks = in_merge_order(select_tracks_by_keep_indices(tracks, keep));
     let mut rounds = 0usize;
     let mut previous_len = tracks.len();
 
-    // Read batching always keeps references available as potential containers.
-    // Use the caller's SW cutoff for every round so negative cutoffs disable only
-    // SW/SL 5' protection, not ordinary truncation merging.
+    // Read batching always keeps the fixed tracks available as potential containers:
+    // references, and isoforms whose ends are final.
     while rounds < max_rounds {
-        let (refs, reads) = split_reference_and_read_tracks(tracks);
+        let (refs, reads) = split_fixed_tracks_and_reads(tracks);
         if reads.len() <= batch_size {
             let mut combined: Vec<Track> = Vec::with_capacity(refs.len() + reads.len());
             combined.extend(refs);
@@ -1848,6 +2304,7 @@ fn batch_junction_simple_merge(
                 sl_options,
                 three_prime_options,
                 same_junction_offset,
+                introns,
             );
         }
 
@@ -1858,6 +2315,7 @@ fn batch_junction_simple_merge(
             sl_options,
             three_prime_options,
             same_junction_offset,
+            introns,
         );
         tracks = merged;
 
@@ -1868,7 +2326,7 @@ fn batch_junction_simple_merge(
         rounds += 1;
     }
 
-    let (refs, reads) = split_reference_and_read_tracks(tracks);
+    let (refs, reads) = split_fixed_tracks_and_reads(tracks);
     let mut combined: Vec<Track> = Vec::with_capacity(refs.len() + reads.len());
     combined.extend(refs);
     combined.extend(reads);
@@ -1877,7 +2335,380 @@ fn batch_junction_simple_merge(
         sl_options,
         three_prime_options,
         same_junction_offset,
+        introns,
     )
+}
+
+fn read_shape(tx: &Transcript) -> ReadShape {
+    ReadShape {
+        start: tx.tx_start.get(),
+        end: tx.tx_end.get(),
+        junctions: junction_positions(tx),
+    }
+}
+
+/// The junction-corrected shape of every read among `tracks`, by read index.
+fn read_shapes(tracks: &[Track]) -> HashMap<usize, ReadShape> {
+    tracks
+        .iter()
+        .filter(|track| track.is_read())
+        .flat_map(|track| {
+            let shape = read_shape(&track.tx);
+            track
+                .subreads
+                .iter()
+                .map(move |read| (read.index, shape.clone()))
+        })
+        .collect()
+}
+
+/// Set the ends of every isoform made from reads by vote of its full-length member
+/// reads, as trackclusterTU does (see [`crate::cluster::ends`]). Reference isoforms keep
+/// their annotated ends, and an end that the track was kept for is not voted: it is put
+/// on the centre of its site ([`ends_at_own_sites`]). `junction_offset` is the largest
+/// distance between matching splice junctions.
+///
+/// Runs once, after the last merge, so merging still compares the reads themselves.
+fn vote_isoform_ends(
+    tracks: &mut [Track],
+    shapes: &HashMap<usize, ReadShape>,
+    junction_offset: u32,
+    five_prime_cluster_offset: u32,
+) {
+    for track in tracks.iter_mut().filter(|track| track.is_read()) {
+        vote_track_ends(
+            track,
+            shapes,
+            junction_offset,
+            five_prime_cluster_offset,
+            None,
+        );
+    }
+}
+
+/// `five_prime_cluster_offset` is the distance within which reads start at one start
+/// ([`SlMergeOptions::five_prime_cluster_offset`]). The reads listed in `held_elsewhere`
+/// do not vote ([`cluster_locus`]).
+fn vote_track_ends(
+    track: &mut Track,
+    shapes: &HashMap<usize, ReadShape>,
+    junction_offset: u32,
+    five_prime_cluster_offset: u32,
+    held_elsewhere: Option<&HashSet<usize>>,
+) {
+    let isoform = read_shape(&track.tx);
+    let protected = ProtectedEnds {
+        five_prime: track.terminal_support.protected_five_prime.is_some(),
+        three_prime: track.terminal_support.protected_three_prime.is_some(),
+    };
+    let members = track
+        .subreads
+        .iter()
+        .filter(|read| held_elsewhere.is_none_or(|held| !held.contains(&read.index)))
+        .filter_map(|read| shapes.get(&read.index));
+    // An isoform kept apart for where its reads start begins there: the truncated
+    // reads of the same splice chain that were pooled with them do not vote on it.
+    // The reads of a start are those that start within the cluster offset of the
+    // middle of its pile. The middle itself is one coordinate: taken as the range,
+    // only reads that start exactly on the median voted, and with none of them the
+    // isoform kept the start of its longest read.
+    let alternative_start = track.terminal_support.alternative_start.map(|(low, high)| {
+        (
+            low.saturating_sub(five_prime_cluster_offset),
+            high.saturating_add(five_prime_cluster_offset),
+        )
+    });
+    let voted = ends::vote_ends(
+        &isoform,
+        track.tx.strand,
+        members,
+        protected,
+        alternative_start,
+        junction_offset,
+    );
+    let (start, end) = ends_at_own_sites(track, voted);
+    if (start, end) != (isoform.start, isoform.end) {
+        ends::set_transcript_ends(&mut track.tx, start, end);
+    }
+}
+
+/// The span `(start, end)` of `track` with each end that it was kept for put on the
+/// centre of its site: where most of the reads end, not where this one read does.
+///
+/// That is its 3' end when it ends at a 3' site, and its 5' end when it starts at an SL
+/// site and holds reads with SL evidence. A site is found among the reads with the
+/// splice chain of the track, so its centre lies in the terminal exon; a centre that
+/// would leave an exon empty is not used.
+fn ends_at_own_sites(track: &Track, (start, end): (u32, u32)) -> (u32, u32) {
+    let support = &track.terminal_support;
+    let five_prime = support
+        .five_prime_site
+        .filter(|_| support.protected_five_prime.is_some());
+    let three_prime = support.three_prime_site;
+    let moved = match track.tx.strand {
+        Strand::Plus | Strand::Unknown => (five_prime.unwrap_or(start), three_prime.unwrap_or(end)),
+        Strand::Minus => (three_prime.unwrap_or(start), five_prime.unwrap_or(end)),
+    };
+    let (Some(first), Some(last)) = (track.tx.exons.first(), track.tx.exons.last()) else {
+        return (start, end);
+    };
+    let fits = if track.tx.exons.len() == 1 {
+        moved.0 < moved.1
+    } else {
+        moved.0 < first.end.get() && moved.1 > last.start.get()
+    };
+    if fits {
+        moved
+    } else {
+        (start, end)
+    }
+}
+
+/// Whether neither end tells two isoforms with the same splice junctions apart.
+///
+/// Merging keeps two such tracks apart only for their ends: 3' ends further apart than
+/// the same-junction 3' offset, or, with SL evidence, protected 5' ends further apart
+/// than the same-junction 5' offset.
+fn ends_are_the_same(
+    left: &Track,
+    right: &Track,
+    sl_options: SlMergeOptions,
+    three_prime_options: ThreePrimeMergeOptions,
+) -> bool {
+    let (Some(left_three), Some(right_three)) = (
+        three_prime_position(&left.tx),
+        three_prime_position(&right.tx),
+    ) else {
+        return false;
+    };
+    if left_three.abs_diff(right_three) > three_prime_options.same_junction_three_prime_end_offset {
+        return false;
+    }
+    let sl_protected = left.terminal_support.protected_five_prime.is_some()
+        || right.terminal_support.protected_five_prime.is_some();
+    !sl_protected
+        || match (
+            five_prime_position(&left.tx),
+            five_prime_position(&right.tx),
+        ) {
+            (Some(left_five), Some(right_five)) => {
+                left_five.abs_diff(right_five) <= sl_options.same_junction_five_prime_end_offset
+            }
+            _ => false,
+        }
+}
+
+/// Make one isoform of the isoforms that have the same splice junctions and that
+/// neither end tells apart, after their ends were voted.
+///
+/// Merging can leave two tracks with one splice chain: a read that ends at no site
+/// takes in no read that ends at one, so the longest read of a chain, ending off the
+/// site, stays a track of its own. Its end was the reason to keep it apart, and when
+/// the vote puts that end beside the site, the two are one isoform: unique counting
+/// could not tell them apart either.
+///
+/// The track with a protected 3' end is kept, then the one with more reads; it takes
+/// the reads of the other, and its unprotected ends are voted again by all of them.
+/// Repeated until no two are left, since a new vote can move an end.
+fn merge_isoforms_no_end_tells_apart(
+    mut tracks: Vec<Track>,
+    shapes: &HashMap<usize, ReadShape>,
+    junction_offset: u32,
+    sl_options: SlMergeOptions,
+    three_prime_options: ThreePrimeMergeOptions,
+) -> Vec<Track> {
+    loop {
+        let mut by_chain: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
+        for (idx, track) in tracks.iter().enumerate() {
+            let junctions = junction_positions(&track.tx);
+            if track.is_read() && !junctions.is_empty() {
+                by_chain.entry(junctions).or_default().push(idx);
+            }
+        }
+
+        let mut absorbed_into: Vec<Option<usize>> = vec![None; tracks.len()];
+        for group in by_chain.values_mut().filter(|group| group.len() > 1) {
+            // Best first: a supported 3' end, then more reads, then the usual order.
+            group.sort_by(|&a, &b| {
+                let (a, b) = (&tracks[a], &tracks[b]);
+                b.terminal_support
+                    .protected_three_prime
+                    .is_some()
+                    .cmp(&a.terminal_support.protected_three_prime.is_some())
+                    .then_with(|| b.subreads.len().cmp(&a.subreads.len()))
+                    .then_with(|| exon_len(&b.tx).cmp(&exon_len(&a.tx)))
+                    .then_with(|| preferred_read_order(b, a))
+            });
+            let mut kept: Vec<usize> = Vec::new();
+            for &idx in group.iter() {
+                let same = kept.iter().copied().find(|&survivor| {
+                    ends_are_the_same(
+                        &tracks[survivor],
+                        &tracks[idx],
+                        sl_options,
+                        three_prime_options,
+                    )
+                });
+                match same {
+                    Some(survivor) => absorbed_into[idx] = Some(survivor),
+                    None => kept.push(idx),
+                }
+            }
+        }
+        if absorbed_into.iter().all(Option::is_none) {
+            return tracks;
+        }
+
+        let mut grown: HashSet<usize> = HashSet::new();
+        for (idx, survivor) in absorbed_into.iter().enumerate() {
+            if let Some(survivor) = *survivor {
+                let (source, target) = get_two_mut(&mut tracks, idx, survivor);
+                target.absorb(source);
+                grown.insert(survivor);
+            }
+        }
+        for &survivor in &grown {
+            vote_track_ends(
+                &mut tracks[survivor],
+                shapes,
+                junction_offset,
+                sl_options.five_prime_cluster_offset,
+                None,
+            );
+        }
+        tracks = tracks
+            .into_iter()
+            .zip(absorbed_into)
+            .filter_map(|(track, absorbed)| absorbed.is_none().then_some(track))
+            .collect();
+    }
+}
+
+/// Merge the tracks of `tracks`, which carry frozen terminal support, as one batch
+/// when `batch_size` is zero and in batches of that many reads otherwise.
+fn merge_frozen_tracks(
+    mut tracks: Vec<Track>,
+    batch_size: usize,
+    batch_rounds: usize,
+    sl_options: SlMergeOptions,
+    three_prime_options: ThreePrimeMergeOptions,
+    junction_offset: u32,
+    introns: &IntronSupport,
+) -> Vec<Track> {
+    if batch_size == 0 {
+        let keep_indices = junction_simple_merge_with_frozen_support(
+            &mut tracks,
+            sl_options,
+            three_prime_options,
+            junction_offset,
+            introns,
+        );
+        select_tracks_by_keep_indices(tracks, keep_indices)
+    } else {
+        batch_junction_simple_merge(
+            tracks,
+            batch_size,
+            batch_rounds,
+            sl_options,
+            three_prime_options,
+            junction_offset,
+            introns,
+        )
+    }
+}
+
+/// Make isoforms of the tracks of one corrected locus.
+///
+/// Spliced reads are merged first, and the isoforms they make are given their ends
+/// ([`vote_isoform_ends`], [`merge_isoforms_no_end_tells_apart`]). Reads without introns
+/// are merged only then. A read without introns has no splice junction to compare: it
+/// is a fragment of an isoform by where it lies, so it is compared with the isoform as
+/// it ends, which is how unique counting places it, and not with the one read the
+/// isoform was kept as. That read can end tens of bases from where its isoform ends: a
+/// read without introns that ran past the isoform was clustered with it and then fitted
+/// no isoform in counting, and one that ended within reach of the isoform, but past
+/// that read, was kept as an isoform of its own.
+///
+/// Terminal support is frozen once, over every read of the locus, before either merge.
+#[allow(clippy::too_many_arguments)]
+fn cluster_locus(
+    mut tracks: Vec<Track>,
+    shapes: &HashMap<usize, ReadShape>,
+    sw_score: i64,
+    batch_size: usize,
+    batch_rounds: usize,
+    sl_options: SlMergeOptions,
+    three_prime_options: ThreePrimeMergeOptions,
+    junction_offset: u32,
+    introns: &IntronSupport,
+) -> Vec<Track> {
+    freeze_terminal_cluster_support(&mut tracks, sw_score, sl_options, three_prime_options);
+    let merge = |tracks: Vec<Track>| {
+        merge_frozen_tracks(
+            tracks,
+            batch_size,
+            batch_rounds,
+            sl_options,
+            three_prime_options,
+            junction_offset,
+            introns,
+        )
+    };
+
+    let (without_introns, spliced): (Vec<Track>, Vec<Track>) = tracks
+        .into_iter()
+        .partition(|track| track.is_read() && track.tx.exons.len() == 1);
+    let mut isoforms = merge(spliced);
+    vote_isoform_ends(
+        &mut isoforms,
+        shapes,
+        junction_offset,
+        sl_options.five_prime_cluster_offset,
+    );
+    let mut isoforms = merge_isoforms_no_end_tells_apart(
+        isoforms,
+        shapes,
+        junction_offset,
+        sl_options,
+        three_prime_options,
+    );
+    if without_introns.is_empty() {
+        return isoforms;
+    }
+
+    for isoform in isoforms.iter_mut().filter(|track| track.is_read()) {
+        isoform.settled = true;
+    }
+    isoforms.extend(without_introns);
+    let mut isoforms = merge(isoforms);
+    // A read left over stands alone because it is a fragment of no finished isoform,
+    // but it takes in the shorter reads that lie in it, and those can be fragments of
+    // a finished isoform as well. They say where that isoform ends, not where this one
+    // does. When they voted, one read that began 30 bases before an annotated isoform
+    // without introns was moved onto the pile of that isoform's reads: a second
+    // isoform inside the annotated one, which then took every read from it in
+    // counting.
+    let held_by_finished: HashSet<usize> = isoforms
+        .iter()
+        .filter(|track| track.is_reference() || track.settled)
+        .flat_map(|track| track.subreads.iter().map(|read| read.index))
+        .collect();
+    for isoform in isoforms.iter_mut().filter(|track| track.is_read()) {
+        if isoform.settled {
+            isoform.settled = false;
+        } else {
+            // What is left of the reads without introns: isoforms of their own, with
+            // ends voted by the reads that no finished isoform holds.
+            vote_track_ends(
+                isoform,
+                shapes,
+                junction_offset,
+                sl_options.five_prime_cluster_offset,
+                Some(&held_by_finished),
+            );
+        }
+    }
+    isoforms
 }
 
 fn build_read_to_isoform(isoforms: &[Track]) -> Vec<(String, String)> {
@@ -2039,7 +2870,7 @@ fn downsample_locus_tracks(
         return tracks;
     }
 
-    let (refs, reads) = split_reference_and_read_tracks(tracks);
+    let (refs, mut reads) = split_fixed_tracks_and_reads(tracks);
     let original_reads = reads.len();
     if original_reads <= runtime.max_reads_per_locus {
         let mut combined = refs;
@@ -2047,6 +2878,10 @@ fn downsample_locus_tracks(
         return combined;
     }
 
+    // The sample names positions in this list, so the list must not follow the input.
+    // Reads with the same span come out of the locus split in the order of the input
+    // rows, and the same reads in another order used to give another sample.
+    reads.sort_by(|left, right| crate::identity::transcript_order(&left.tx, &right.tx));
     let seed = seed_for_locus(runtime.downsample_seed, &reads);
     let keep =
         crate::rng::reservoir_sample_indices(original_reads, runtime.max_reads_per_locus, seed);
@@ -2099,12 +2934,24 @@ fn process_partition(
     junction_correction: JunctionCorrectionOptions,
     runtime: ClusterjRuntimeOptions,
 ) -> PartitionResult {
+    // Blocks that abut are one exon: nothing was spliced out where they meet. Every track
+    // is compared with such blocks joined, so that the meeting point is neither a splice
+    // junction of the track nor a splice site that other reads are corrected to. A
+    // reference isoform is still written out with the blocks the annotation gives it.
+    let mut annotated_exons: HashMap<&str, &[Interval]> = HashMap::new();
     let mut tracks: Vec<Track> = Vec::with_capacity(ref_indices.len() + read_indices.len());
     for &idx in ref_indices {
-        tracks.push(Track::reference(references[idx].clone()));
+        let mut tx = references[idx].clone();
+        if let Some(joined) = tx.exons_joined_where_they_abut() {
+            annotated_exons.insert(references[idx].name.as_str(), &references[idx].exons);
+            tx.exons = joined;
+        }
+        tracks.push(Track::reference(tx));
     }
     for &idx in read_indices {
-        tracks.push(Track::read(reads[idx].clone(), idx));
+        let mut tx = reads[idx].clone();
+        tx.join_exons_that_abut();
+        tracks.push(Track::read(tx, idx));
     }
 
     let mut kept: Vec<Track> = Vec::new();
@@ -2115,7 +2962,7 @@ fn process_partition(
     // Split before junction correction so a read at a disjoint locus cannot borrow junction
     // support from an unrelated reference on the same chromosome and strand. This matches the
     // overlap-mode contract: loci with no reference anchor are returned as unused.
-    for locus_tracks in split_tracks_into_loci(tracks) {
+    for mut locus_tracks in split_tracks_into_loci(tracks) {
         if !locus_tracks.iter().any(Track::is_reference) {
             unmatched_read_indices.extend(
                 locus_tracks
@@ -2125,39 +2972,38 @@ fn process_partition(
             continue;
         }
 
+        // TrackCluster region marks establish a locus, but are not transcript
+        // evidence: remove them before junction correction, support and merging.
+        locus_tracks.retain(|track| {
+            !track.is_reference() || track.tx.metadata().transcript_type() != Some("region_mark")
+        });
+
         let locus_tracks =
             downsample_locus_tracks(locus_tracks, runtime, &mut downsampled_read_indices);
-        let (corrected, rare) = flow_junction_correct(
+        let (mut corrected, rare) = flow_junction_correct(
             locus_tracks,
             junction_correction.min_support,
             junction_correction.offset,
         );
+        let introns = correct_weak_introns(&mut corrected, junction_correction);
         rare_read_indices.extend(
             rare.iter()
                 .flat_map(|track| track.subreads.iter().map(|subread| subread.index)),
         );
+        let shapes = read_shapes(&corrected);
 
-        for mut corrected_locus in split_tracks_into_loci(corrected) {
-            let mut locus_kept = if batch_size == 0 {
-                let keep_indices = junction_simple_merge_with_options(
-                    &mut corrected_locus,
-                    sw_score,
-                    sl_options,
-                    three_prime_options,
-                    junction_correction.offset,
-                );
-                select_tracks_by_keep_indices(corrected_locus, keep_indices)
-            } else {
-                batch_junction_simple_merge(
-                    corrected_locus,
-                    sw_score,
-                    batch_size,
-                    batch_rounds,
-                    sl_options,
-                    three_prime_options,
-                    junction_correction.offset,
-                )
-            };
+        for corrected_locus in split_tracks_into_loci(corrected) {
+            let mut locus_kept = cluster_locus(
+                corrected_locus,
+                &shapes,
+                sw_score,
+                batch_size,
+                batch_rounds,
+                sl_options,
+                three_prime_options,
+                junction_correction.offset,
+                &introns,
+            );
             kept.append(&mut locus_kept);
         }
     }
@@ -2169,6 +3015,8 @@ fn process_partition(
     for track in &mut kept {
         if track.is_read() {
             track.tx.name = crate::identity::novel_isoform_id(&track.tx);
+        } else if let Some(exons) = annotated_exons.get(track.tx.name.as_str()) {
+            track.tx.exons = exons.to_vec();
         }
     }
     // Two independently retained representatives with the same gene and exact
@@ -3336,7 +4184,7 @@ mod tests {
 
     #[test]
     fn corrected_junction_rebuild_rejects_duplicate_boundaries() {
-        assert!(rebuild_exons_from_junctions(
+        assert!(rebuild_exons_from_boundaries(
             Coord::new(100),
             Coord::new(210),
             &[110, 110, 200, 200],
@@ -4215,15 +5063,17 @@ mod tests {
             ThreePrimeMergeOptions::default(),
         );
         assert!(tracks[0].terminal_support.protected_three_prime.is_some());
+        let introns = intron_support(&tracks, DEFAULT_JUNCTION_CORRECTION_MIN_SUPPORT);
         let keep = junction_simple_merge_with_frozen_support(
             &mut tracks,
             SlMergeOptions::default(),
             ThreePrimeMergeOptions::default(),
             0,
+            &introns,
         );
         assert_eq!(keep, vec![5]);
         assert_eq!(tracks[5].subreads.len(), 6);
-        assert_eq!(tracks[5].terminal_support.three_prime, 1);
+        assert!(tracks[5].terminal_support.three_prime_site.is_none());
         assert!(tracks[5].terminal_support.protected_three_prime.is_none());
     }
 
@@ -5112,7 +5962,11 @@ mod tests {
 
     #[test]
     fn single_exon_index_candidates_cover_naive_merges_and_stay_sparse() {
-        let sl = SlMergeOptions::default();
+        let sl = FragmentTolerance::new(
+            SlMergeOptions::default(),
+            ThreePrimeMergeOptions::default(),
+            DEFAULT_JUNCTION_CORRECTION_OFFSET,
+        );
         let mut tracks = vec![make_track(
             "long",
             Strand::Plus,
@@ -5197,14 +6051,21 @@ mod tests {
                 1,
             ));
         }
+        let introns = intron_support(&tracks, DEFAULT_JUNCTION_CORRECTION_MIN_SUPPORT);
+        freeze_terminal_cluster_support(
+            &mut tracks,
+            DEFAULT_SW_SCORE,
+            SlMergeOptions::default(),
+            ThreePrimeMergeOptions::default(),
+        );
         let merged = batch_junction_simple_merge(
             tracks,
-            DEFAULT_SW_SCORE,
             2,
             100,
             SlMergeOptions::default(),
             ThreePrimeMergeOptions::default(),
             10,
+            &introns,
         );
         let isoform = merged
             .iter()
@@ -5260,5 +6121,1940 @@ mod tests {
         assert_eq!(summary.unused_reads, 7);
         assert_eq!(result.unused.len(), 7);
         assert_eq!(result.read_to_isoform.len(), 3);
+    }
+
+    // ---- Reads without introns ------------------------------------------------------
+
+    /// A track given in plus-strand layout; on the minus strand it is mirrored, so one
+    /// description covers the same transcript on either strand.
+    fn oriented(name: &str, strand: Strand, exons: &[(u32, u32)], ttype: &str) -> Track {
+        let placed: Vec<(u32, u32)> = if strand == Strand::Minus {
+            exons
+                .iter()
+                .rev()
+                .map(|&(start, end)| (10_000 - end, 10_000 - start))
+                .collect()
+        } else {
+            exons.to_vec()
+        };
+        make_track(name, strand, &placed, ttype, 0)
+    }
+
+    fn fragment(name: &str, strand: Strand, start: u32, end: u32) -> Track {
+        oriented(name, strand, &[(start, end)], "nanopore_read")
+    }
+
+    /// The kept tracks by name, each with the names of the reads it holds.
+    fn merged(
+        tracks: &mut [Track],
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let keep = junction_simple_merge_with_options(
+            tracks,
+            DEFAULT_SW_SCORE,
+            SlMergeOptions::default(),
+            ThreePrimeMergeOptions::default(),
+            DEFAULT_JUNCTION_CORRECTION_OFFSET,
+        );
+        keep.into_iter()
+            .map(|idx| {
+                (
+                    tracks[idx].tx.name.clone(),
+                    tracks[idx]
+                        .subreads
+                        .iter()
+                        .map(|read| read.name.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn kept(tracks: &mut [Track]) -> Vec<String> {
+        merged(tracks).into_keys().collect()
+    }
+
+    const BOTH_STRANDS: [Strand; 2] = [Strand::Plus, Strand::Minus];
+
+    #[test]
+    fn the_better_of_two_equal_same_junction_reads_is_the_same_read_on_either_strand() {
+        for strand in BOTH_STRANDS {
+            // The donors lie four bases apart, within the junction offset. Both reads
+            // have 600 exon bases and the same 3' end. The one that is kept gives the
+            // isoform its donor, so it must be the same read on both strands.
+            let early = oriented(
+                "early",
+                strand,
+                &[(1000, 1200), (2000, 2400)],
+                "nanopore_read",
+            );
+            let late = oriented(
+                "late",
+                strand,
+                &[(1004, 1204), (2000, 2400)],
+                "nanopore_read",
+            );
+            assert_eq!(
+                same_junction_container_order(&late, &early, 600, 600),
+                std::cmp::Ordering::Greater,
+                "{strand:?}"
+            );
+            assert_eq!(
+                same_junction_container_order(&early, &late, 600, 600),
+                std::cmp::Ordering::Less,
+                "{strand:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_locus_cap_keeps_the_same_reads_in_any_input_order() {
+        let runtime = ClusterjRuntimeOptions {
+            max_reads_per_locus: 6,
+            ..ClusterjRuntimeOptions::default()
+        };
+        // Twelve reads with one span and two structures, and a reference.
+        let kept_of = |order: &[u32]| -> Vec<String> {
+            let mut tracks = vec![make_track(
+                "ref",
+                Strand::Plus,
+                &[(1000, 1100), (1200, 1300), (1400, 1600)],
+                "isoform_anno",
+                0,
+            )];
+            for &index in order {
+                let exons: &[(u32, u32)] = if index % 2 == 0 {
+                    &[(1010, 1100), (1200, 1300), (1400, 1590)]
+                } else {
+                    &[(1010, 1100), (1400, 1590)]
+                };
+                tracks.push(make_track(
+                    &format!("r{index:02}"),
+                    Strand::Plus,
+                    exons,
+                    "nanopore_read",
+                    0,
+                ));
+            }
+            let mut dropped = Vec::new();
+            let mut kept: Vec<String> = downsample_locus_tracks(tracks, runtime, &mut dropped)
+                .into_iter()
+                .filter(Track::is_read)
+                .map(|track| track.tx.name)
+                .collect();
+            assert_eq!(dropped.len(), 6);
+            kept.sort();
+            kept
+        };
+
+        let forward: Vec<u32> = (0..12).collect();
+        let backward: Vec<u32> = (0..12).rev().collect();
+        let mixed = [6, 0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5];
+        let kept = kept_of(&forward);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept_of(&backward), kept);
+        assert_eq!(kept_of(&mixed), kept);
+    }
+
+    #[test]
+    fn truncated_reads_without_introns_collapse_onto_the_longest_on_either_strand() {
+        for strand in BOTH_STRANDS {
+            // One 3' end, 5' ends every 10 bp. Neighbours are within the 5' tolerance of
+            // each other, which used to merge them in input order: the plus strand kept
+            // the shortest read and the minus strand the longest.
+            let mut tracks: Vec<Track> = (0..=50)
+                .map(|step| fragment(&format!("r{step:02}"), strand, 1000 + step * 10, 2000))
+                .collect();
+            let merged = merged(&mut tracks);
+            assert_eq!(
+                merged.keys().collect::<Vec<_>>(),
+                ["r00"],
+                "{strand:?}: the longest read represents them"
+            );
+            assert_eq!(merged["r00"].len(), 51, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_read_with_the_same_three_prime_end_is_a_fragment() {
+        for strand in BOTH_STRANDS {
+            // Containment was strict at both ends, so this pair stayed two isoforms
+            // while a read ending one base earlier was merged.
+            let mut tracks = [
+                fragment("long", strand, 1000, 2000),
+                fragment("same_end", strand, 1100, 2000),
+                fragment("one_short", strand, 1200, 1999),
+            ];
+            assert_eq!(kept(&mut tracks), ["long"], "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_may_run_past_the_three_prime_end_only_by_the_tolerance() {
+        // Ends within `--same-junction-3prime-offset` (50 bp) are one end, as they are
+        // for the spliced reads of an isoform.
+        for strand in BOTH_STRANDS {
+            for (name, end) in [("past_by_8", 2008), ("past_by_45", 2045)] {
+                let mut within = [
+                    fragment("long", strand, 1000, 2000),
+                    fragment(name, strand, 1500, end),
+                ];
+                assert_eq!(kept(&mut within), ["long"], "{strand:?} {name}");
+            }
+
+            let mut beyond = [
+                fragment("long", strand, 1000, 2000),
+                fragment("past_by_55", strand, 1500, 2055),
+            ];
+            assert_eq!(kept(&mut beyond), ["long", "past_by_55"], "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_may_start_before_the_five_prime_end_only_by_the_tolerance() {
+        // 5' ends within `--sl-partial-5prime-offset` (15 bp) are one end.
+        for strand in BOTH_STRANDS {
+            let mut within = [
+                fragment("long", strand, 1000, 2000),
+                fragment("before_by_10", strand, 990, 1800),
+            ];
+            assert_eq!(kept(&mut within), ["long"], "{strand:?}");
+
+            let mut beyond = [
+                fragment("long", strand, 1000, 2000),
+                fragment("before_by_20", strand, 980, 1800),
+            ];
+            assert_eq!(kept(&mut beyond), ["before_by_20", "long"], "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_without_introns_is_a_fragment_of_the_last_exon_of_a_spliced_isoform() {
+        let spliced: &[(u32, u32)] = &[(100, 200), (300, 400), (500, 600)];
+        for strand in BOTH_STRANDS {
+            let isoform = || oriented("ref", strand, spliced, "isoform_anno");
+            // 5 bp into the last intron and 3 bp past the 3' end.
+            let mut within = [isoform(), fragment("near", strand, 495, 603)];
+            let merged = merged(&mut within);
+            assert_eq!(merged.keys().collect::<Vec<_>>(), ["ref"], "{strand:?}");
+            assert!(merged["ref"].contains("near"), "{strand:?}");
+
+            // 20 bp into the intron: the read holds part of the intron.
+            let mut in_intron = [isoform(), fragment("intronic", strand, 480, 600)];
+            assert_eq!(kept(&mut in_intron), ["intronic", "ref"], "{strand:?}");
+            // 40 bp past the 3' end: the same end, as for a spliced read.
+            let mut same_end = [isoform(), fragment("reaching", strand, 510, 640)];
+            assert_eq!(kept(&mut same_end), ["ref"], "{strand:?}");
+            // 55 bp past the 3' end: a different end.
+            let mut past_end = [isoform(), fragment("longer", strand, 510, 655)];
+            assert_eq!(kept(&mut past_end), ["longer", "ref"], "{strand:?}");
+            // In an internal exon: not a fragment of the last one.
+            let mut internal = [isoform(), fragment("internal", strand, 310, 390)];
+            assert_eq!(kept(&mut internal), ["internal", "ref"], "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn two_reads_of_equal_length_merge_one_way() {
+        for strand in BOTH_STRANDS {
+            // Each is a fragment of the other within the tolerances. The one reaching
+            // further 3' is kept, on either strand and in either input order.
+            let mut tracks = [
+                fragment("upstream", strand, 1000, 2000),
+                fragment("downstream", strand, 1005, 2005),
+            ];
+            assert_eq!(kept(&mut tracks), ["downstream"], "{strand:?}");
+            tracks.reverse();
+            assert_eq!(kept(&mut tracks), ["downstream"], "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_joins_an_isoform_only_as_its_own_fragment() {
+        for strand in BOTH_STRANDS {
+            // `step` is a fragment of `long`, and `far` is a fragment of `step`, but
+            // `far` starts 24 bp before `long`: more than the 5' tolerance.
+            let mut tracks = [
+                fragment("far", strand, 988, 1500),
+                fragment("step", strand, 1000, 2000),
+                fragment("long", strand, 1012, 2020),
+            ];
+            let merged = merged(&mut tracks);
+            assert_eq!(
+                merged.keys().collect::<Vec<_>>(),
+                ["far", "long"],
+                "{strand:?}"
+            );
+            // Membership is never passed on through `step`.
+            assert!(!merged["long"].contains("far"), "{strand:?}");
+            assert!(merged["long"].contains("step"), "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn reads_on_an_unknown_strand_merge_only_when_identical() {
+        // Without a strand the ends cannot be told apart.
+        let mut tracks = [
+            make_track("long", Strand::Unknown, &[(1000, 2000)], "nanopore_read", 0),
+            make_track(
+                "inside",
+                Strand::Unknown,
+                &[(1100, 1900)],
+                "nanopore_read",
+                0,
+            ),
+            make_track("copy", Strand::Unknown, &[(1000, 2000)], "nanopore_read", 0),
+        ];
+        let merged = merged(&mut tracks);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.contains_key("inside"));
+    }
+
+    /// Small deterministic generator, so the test needs no seed file.
+    fn next_random(state: &mut u64) -> u32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 33) as u32
+    }
+
+    #[test]
+    fn merging_reads_without_introns_ignores_strand_and_input_order() {
+        let mut state = 7u64;
+        for round in 0..40 {
+            // Reads scattered over a spliced reference's last exon and beyond it.
+            let reads: Vec<(String, u32, u32)> = (0..30)
+                .map(|idx| {
+                    let start = 1400 + next_random(&mut state) % 700;
+                    let length = 60 + next_random(&mut state) % 900;
+                    (format!("r{idx:02}"), start, start + length)
+                })
+                .collect();
+            let build = |strand: Strand, order: &[usize]| -> Vec<Track> {
+                let mut tracks = vec![oriented(
+                    "ref",
+                    strand,
+                    &[(500, 800), (1500, 2600)],
+                    "isoform_anno",
+                )];
+                tracks.extend(order.iter().map(|&idx| {
+                    let (name, start, end) = &reads[idx];
+                    fragment(name, strand, *start, *end)
+                }));
+                tracks
+            };
+            let forward: Vec<usize> = (0..reads.len()).collect();
+            let mut shuffled = forward.clone();
+            for idx in (1..shuffled.len()).rev() {
+                shuffled.swap(idx, next_random(&mut state) as usize % (idx + 1));
+            }
+
+            let expected = merged(&mut build(Strand::Plus, &forward));
+            assert_eq!(
+                merged(&mut build(Strand::Minus, &forward)),
+                expected,
+                "round {round}: minus strand"
+            );
+            // The candidate index must not miss a merge that comparing every pair finds.
+            for strand in BOTH_STRANDS {
+                let mut every_pair = build(strand, &forward);
+                let keep = junction_simple_merge_naive_with_options(
+                    &mut every_pair,
+                    DEFAULT_SW_SCORE,
+                    SlMergeOptions::default(),
+                    DEFAULT_JUNCTION_CORRECTION_OFFSET,
+                );
+                let naive: std::collections::BTreeMap<_, std::collections::BTreeSet<_>> = keep
+                    .into_iter()
+                    .map(|idx| {
+                        (
+                            every_pair[idx].tx.name.clone(),
+                            every_pair[idx]
+                                .subreads
+                                .iter()
+                                .map(|read| read.name.clone())
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(naive, expected, "round {round}: every pair, {strand:?}");
+            }
+            assert_eq!(
+                merged(&mut build(Strand::Plus, &shuffled)),
+                expected,
+                "round {round}: shuffled input"
+            );
+            assert_eq!(
+                merged(&mut build(Strand::Minus, &shuffled)),
+                expected,
+                "round {round}: shuffled minus strand"
+            );
+        }
+    }
+
+    // ---- Introns a few bases apart ---------------------------------------------------
+
+    fn exons_of(track: &Track) -> Vec<(u32, u32)> {
+        track
+            .tx
+            .exons
+            .iter()
+            .map(|exon| (exon.start.get(), exon.end.get()))
+            .collect()
+    }
+
+    const CORRECTION: JunctionCorrectionOptions = JunctionCorrectionOptions {
+        min_support: 5,
+        offset: 10,
+    };
+
+    #[test]
+    fn a_rare_copy_of_an_intron_is_rewritten_in_the_read() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let mut tracks: Vec<Track> = (0..60)
+                .map(|index| {
+                    make_track(
+                        &format!("exact{index}"),
+                        strand,
+                        &[(100, 200), (300, 400), (500, 600)],
+                        "nanopore_read",
+                        0,
+                    )
+                })
+                .collect();
+            for index in 0..5 {
+                tracks.push(make_track(
+                    &format!("off{index}"),
+                    strand,
+                    &[(90, 200), (304, 400), (500, 610)],
+                    "nanopore_read",
+                    0,
+                ));
+            }
+            let introns = correct_weak_introns(&mut tracks, CORRECTION);
+
+            // Five reads place one junction 4 bases off: a twelfth of the sixty.
+            let off = tracks.last().unwrap();
+            assert_eq!(exons_of(off), [(90, 200), (300, 400), (500, 610)]);
+            assert_eq!(
+                off.tx.metadata().transcript_type(),
+                Some("nanopore_read_corrected")
+            );
+            assert_eq!(
+                tracks[0].tx.metadata().transcript_type(),
+                Some("nanopore_read")
+            );
+            // All sixty-five now carry the same introns, so they merge as one chain.
+            let exact = junction_positions(&tracks[0].tx);
+            assert!(!introns.keeps_apart(&junction_positions(&off.tx), &exact));
+            assert_eq!(junction_positions(&off.tx), exact);
+        }
+    }
+
+    #[test]
+    fn a_read_is_left_alone_when_the_correction_would_empty_an_exon() {
+        // The read's second exon is 3 bases long. Moving the intron before it to the
+        // better-supported one, 4 bases on, would leave nothing of that exon.
+        let mut tracks: Vec<Track> = (0..60)
+            .map(|index| {
+                make_track(
+                    &format!("exact{index}"),
+                    Strand::Plus,
+                    &[(100, 200), (304, 400), (500, 600)],
+                    "nanopore_read",
+                    0,
+                )
+            })
+            .collect();
+        tracks.push(make_track(
+            "microexon",
+            Strand::Plus,
+            &[(100, 200), (300, 303), (500, 600)],
+            "nanopore_read",
+            0,
+        ));
+        correct_weak_introns(&mut tracks, CORRECTION);
+        assert_eq!(
+            exons_of(tracks.last().unwrap()),
+            [(100, 200), (300, 303), (500, 600)]
+        );
+    }
+
+    #[test]
+    fn a_supported_intron_is_not_merged_into_the_reference_a_few_bases_away() {
+        // Item 5 of the review: eight reads with an acceptor 6 bases from the annotated
+        // one, three reads with the annotated one.
+        let mut tracks = vec![make_track(
+            "ref",
+            Strand::Plus,
+            &[(100, 200), (300, 400)],
+            "isoform_anno",
+            0,
+        )];
+        for index in 0..8 {
+            tracks.push(make_track(
+                &format!("alt{index}"),
+                Strand::Plus,
+                &[(100, 200), (306, 400)],
+                "nanopore_read",
+                0,
+            ));
+        }
+        for index in 0..3 {
+            tracks.push(make_track(
+                &format!("canonical{index}"),
+                Strand::Plus,
+                &[(100, 200), (300, 400)],
+                "nanopore_read",
+                0,
+            ));
+        }
+        let keep = junction_simple_merge_with_options(
+            &mut tracks,
+            DEFAULT_SW_SCORE,
+            SlMergeOptions::default(),
+            ThreePrimeMergeOptions::default(),
+            10,
+        );
+        let kept: Vec<&Track> = keep.iter().map(|&idx| &tracks[idx]).collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept[0].is_reference());
+        assert_eq!(kept[0].subreads.len(), 3);
+        assert_eq!(exons_of(kept[1]), [(100, 200), (306, 400)]);
+        assert_eq!(kept[1].subreads.len(), 8);
+
+        // Four reads are below the minimum support, and are merged as before.
+        let mut tracks = vec![make_track(
+            "ref",
+            Strand::Plus,
+            &[(100, 200), (300, 400)],
+            "isoform_anno",
+            0,
+        )];
+        for index in 0..4 {
+            tracks.push(make_track(
+                &format!("alt{index}"),
+                Strand::Plus,
+                &[(100, 200), (306, 400)],
+                "nanopore_read",
+                0,
+            ));
+        }
+        let keep = junction_simple_merge_with_options(
+            &mut tracks,
+            DEFAULT_SW_SCORE,
+            SlMergeOptions::default(),
+            ThreePrimeMergeOptions::default(),
+            10,
+        );
+        assert_eq!(keep, vec![0]);
+        assert_eq!(tracks[0].subreads.len(), 4);
+    }
+
+    // ---- Splice-site correction ------------------------------------------------------
+
+    /// A locus as given on the plus strand, or its mirror image on the minus strand.
+    fn on_strand(strand: Strand, exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        const AXIS: u32 = 3000;
+        match strand {
+            Strand::Minus => exons
+                .iter()
+                .rev()
+                .map(|&(start, end)| (AXIS - end, AXIS - start))
+                .collect(),
+            _ => exons.to_vec(),
+        }
+    }
+
+    /// Correct the sites of `reads` against `references` and return, per read name, its
+    /// exons, or `None` when it was set aside as rare.
+    fn site_corrected(
+        strand: Strand,
+        references: &[&[(u32, u32)]],
+        reads: &[(&str, &[(u32, u32)])],
+    ) -> HashMap<String, Option<Vec<(u32, u32)>>> {
+        let mut tracks: Vec<Track> = references
+            .iter()
+            .enumerate()
+            .map(|(index, exons)| {
+                make_track(
+                    &format!("ref{index}"),
+                    strand,
+                    &on_strand(strand, exons),
+                    "isoform_anno",
+                    0,
+                )
+            })
+            .collect();
+        for (name, exons) in reads {
+            tracks.push(make_track(
+                name,
+                strand,
+                &on_strand(strand, exons),
+                "nanopore_read",
+                0,
+            ));
+        }
+        let (corrected, rare) = flow_junction_correct(tracks, 5, 10);
+        // Compare in plus-strand terms, whichever strand the locus was placed on.
+        let mut result: HashMap<String, Option<Vec<(u32, u32)>>> = corrected
+            .iter()
+            .filter(|track| track.is_read())
+            .map(|track| {
+                (
+                    track.tx.name.clone(),
+                    Some(on_strand(strand, &exons_of(track))),
+                )
+            })
+            .collect();
+        result.extend(rare.iter().map(|track| (track.tx.name.clone(), None)));
+        result
+    }
+
+    #[test]
+    fn a_site_between_two_annotated_ones_goes_to_the_nearer_on_both_strands() {
+        // Annotated intron starts at 200 and 212, intron ends at 500 and 512.
+        let references: [&[(u32, u32)]; 3] = [
+            &[(100, 200), (500, 600)],
+            &[(100, 212), (500, 600)],
+            &[(100, 200), (512, 600)],
+        ];
+        for strand in [Strand::Plus, Strand::Minus] {
+            let corrected = site_corrected(
+                strand,
+                &references,
+                &[
+                    ("start_203", &[(100, 203), (500, 600)]),
+                    ("start_209", &[(100, 209), (500, 600)]),
+                    ("end_503", &[(100, 200), (503, 600)]),
+                    ("end_509", &[(100, 200), (509, 600)]),
+                ],
+            );
+            let expected: [(&str, [(u32, u32); 2]); 4] = [
+                ("start_203", [(100, 200), (500, 600)]),
+                ("start_209", [(100, 212), (500, 600)]),
+                ("end_503", [(100, 200), (500, 600)]),
+                ("end_509", [(100, 200), (512, 600)]),
+            ];
+            for (name, exons) in expected {
+                assert_eq!(
+                    corrected[name].as_deref(),
+                    Some(exons.as_slice()),
+                    "{name} on {strand:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_short_exon_is_not_moved_onto_its_end() {
+        // A nine-base exon. The read sees it start six bases late: three bases from the
+        // exon's end, which is no place for an exon to start.
+        for strand in [Strand::Plus, Strand::Minus] {
+            let corrected = site_corrected(
+                strand,
+                &[&[(100, 200), (400, 409), (600, 700)]],
+                &[
+                    ("late_start", &[(100, 200), (406, 409), (600, 700)]),
+                    ("early_end", &[(100, 200), (400, 403), (600, 700)]),
+                ],
+            );
+            for name in ["late_start", "early_end"] {
+                assert_eq!(
+                    corrected[name].as_deref(),
+                    Some([(100, 200), (400, 409), (600, 700)].as_slice()),
+                    "{name} on {strand:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_whose_corrected_boundaries_cross_is_set_aside() {
+        // The read has an eight-base exon 300..308. The nearest supported exon start is
+        // 309 and the nearest supported exon end is 299, each in another transcript.
+        // Sorted into place they would make an exon 299..309 that nothing shows.
+        for strand in [Strand::Plus, Strand::Minus] {
+            let corrected = site_corrected(
+                strand,
+                &[&[(100, 200), (309, 400)], &[(100, 299), (500, 600)]],
+                &[("crossing", &[(100, 200), (300, 308), (500, 600)])],
+            );
+            assert_eq!(corrected["crossing"], None, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_boundary_supported_only_as_the_other_kind_is_not_supported() {
+        // Five reads end an exon at 300 and one read starts an exon there. The one read
+        // has no supported exon start within the offset.
+        for strand in [Strand::Plus, Strand::Minus] {
+            let ending: Vec<String> = (0..5).map(|index| format!("ending{index}")).collect();
+            let mut reads: Vec<(&str, &[(u32, u32)])> = ending
+                .iter()
+                .map(|name| {
+                    let exons: &[(u32, u32)] = &[(100, 300), (500, 600)];
+                    (name.as_str(), exons)
+                })
+                .collect();
+            reads.push(("starting", &[(100, 200), (300, 450), (500, 600)]));
+            let corrected = site_corrected(strand, &[&[(100, 200), (500, 600)]], &reads);
+            assert_eq!(corrected["starting"], None, "{strand:?}");
+            assert_eq!(
+                corrected["ending0"].as_deref(),
+                Some([(100, 300), (500, 600)].as_slice()),
+                "{strand:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn boundaries_out_of_order_are_not_sorted_into_exons() {
+        let rebuild = |boundaries: &[u32]| {
+            rebuild_exons_from_boundaries(Coord::new(100), Coord::new(600), boundaries)
+        };
+        assert_eq!(
+            rebuild(&[200, 300, 308, 500]).map(|exons| exons.len()),
+            Some(3)
+        );
+        assert!(rebuild(&[200, 309, 299, 500]).is_none());
+        assert!(rebuild(&[500, 308, 300, 200]).is_none());
+        assert!(rebuild(&[200, 300, 300, 500]).is_none());
+    }
+
+    // ---- Alternative starts ------------------------------------------------------------
+
+    const START_REFERENCE: &[(u32, u32)] = &[(1000, 1200), (1400, 1600), (1800, 2600)];
+
+    /// A read of the last two exons of [`START_REFERENCE`] whose first exon begins at
+    /// `start`: inside the second exon from 1400 on, inside the first intron before it.
+    fn starting_at(start: u32) -> Vec<(u32, u32)> {
+        vec![(start, 1600), (1800, 2600)]
+    }
+
+    /// An isoform after clustering, in plus-strand terms.
+    struct ClusteredIsoform {
+        exons: Vec<(u32, u32)>,
+        annotated: bool,
+        reads: HashSet<String>,
+    }
+
+    /// Cluster reads given on the plus strand with [`START_REFERENCE`], on `strand`.
+    fn cluster_starts(
+        strand: Strand,
+        reads: &[(String, Vec<(u32, u32)>)],
+    ) -> Vec<ClusteredIsoform> {
+        let references = [make_tx(
+            "ref",
+            strand,
+            &on_strand(strand, START_REFERENCE),
+            "isoform_anno",
+            0,
+        )];
+        let reads: Vec<Transcript> = reads
+            .iter()
+            .map(|(name, exons)| {
+                make_tx(name, strand, &on_strand(strand, exons), "nanopore_read", 0)
+            })
+            .collect();
+        let (result, _) = cluster_with_summary(&reads, Some(&references));
+        assert!(result.unused.is_empty(), "{strand:?}");
+        result
+            .isoforms
+            .iter()
+            .map(|isoform| ClusteredIsoform {
+                exons: on_strand(
+                    strand,
+                    &isoform
+                        .exons
+                        .iter()
+                        .map(|exon| (exon.start.get(), exon.end.get()))
+                        .collect::<Vec<_>>(),
+                ),
+                annotated: isoform.name == "ref",
+                reads: result
+                    .read_to_isoform
+                    .iter()
+                    .filter(|(_, isoform_id)| *isoform_id == isoform.name)
+                    .map(|(read, _)| read.clone())
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn named(prefix: &str, starts: &[u32]) -> Vec<(String, Vec<(u32, u32)>)> {
+        starts
+            .iter()
+            .enumerate()
+            .map(|(index, &start)| (format!("{prefix}{index}"), starting_at(start)))
+            .collect()
+    }
+
+    fn full_reads(count: usize) -> Vec<(String, Vec<(u32, u32)>)> {
+        (0..count)
+            .map(|index| (format!("full{index}"), START_REFERENCE.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn reads_that_start_inside_an_intron_are_an_isoform_of_their_own() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            // Six reads start about 100 bases inside the first intron, four are
+            // truncated inside the second exon, and one starts 50 bases further out.
+            let mut reads = full_reads(3);
+            reads.extend(named("start", &[1300, 1302, 1298, 1305, 1300, 1296]));
+            reads.extend(named("truncated", &[1450, 1450, 1450, 1450]));
+            reads.extend(named("lone", &[1250]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 2, "{strand:?}");
+
+            let reference = isoforms.iter().find(|isoform| isoform.annotated).unwrap();
+            let started = isoforms.iter().find(|isoform| !isoform.annotated).unwrap();
+            // It begins where most of its reads begin: not at the read that starts
+            // furthest out, and not where the four truncated reads start.
+            assert_eq!(started.exons, [(1300, 1600), (1800, 2600)], "{strand:?}");
+            for index in 0..6 {
+                let read = format!("start{index}");
+                assert!(started.reads.contains(&read), "{strand:?} {read}");
+                assert!(!reference.reads.contains(&read), "{strand:?} {read}");
+            }
+            // A read truncated inside the exon is a copy of either.
+            for index in 0..4 {
+                let read = format!("truncated{index}");
+                assert!(reference.reads.contains(&read), "{strand:?} {read}");
+                assert!(started.reads.contains(&read), "{strand:?} {read}");
+            }
+            for index in 0..3 {
+                assert!(reference.reads.contains(&format!("full{index}")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_reads_starting_inside_an_intron_are_merged_as_before() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let mut reads = full_reads(3);
+            reads.extend(named("start", &[1300, 1302, 1298, 1305]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 1, "{strand:?}");
+            assert!(isoforms[0].annotated);
+            assert_eq!(isoforms[0].reads.len(), 7, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_counts_as_inside_the_exon_up_to_the_junction_tolerance() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            // Ten bases before the exon is where an aligner leaves a read's first bases.
+            let mut reads = full_reads(3);
+            reads.extend(named("near", &[1390; 6]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 1, "{strand:?}");
+            assert_eq!(isoforms[0].reads.len(), 9, "{strand:?}");
+
+            // Eleven bases before it is outside.
+            let mut reads = full_reads(3);
+            reads.extend(named("out", &[1389; 6]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 2, "{strand:?}");
+            let started = isoforms.iter().find(|isoform| !isoform.annotated).unwrap();
+            assert_eq!(started.exons, [(1389, 1600), (1800, 2600)], "{strand:?}");
+            assert_eq!(started.reads.len(), 6, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_at_the_edge_of_a_pile_inside_the_exon_does_not_split_the_pile_off() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            // Twenty reads start six bases before the exon, inside the tolerance. Two
+            // more start eleven and thirteen bases before it. They have the support of
+            // the pile, but the pile lies inside the exon.
+            let mut reads = full_reads(3);
+            reads.extend(named("pile", &[1394; 20]));
+            reads.extend(named("edge", &[1389, 1387]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 1, "{strand:?}");
+            assert!(isoforms[0].annotated);
+            assert_eq!(isoforms[0].reads.len(), 25, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn reads_that_run_through_an_intron_into_the_exon_before_it_are_kept_apart() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            // The first exon of these reads covers the whole first intron.
+            let mut reads = full_reads(3);
+            reads.extend(named("through", &[1100, 1101, 1099, 1100, 1102, 1100]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 2, "{strand:?}");
+            let retained = isoforms.iter().find(|isoform| !isoform.annotated).unwrap();
+            assert_eq!(retained.exons, [(1100, 1600), (1800, 2600)], "{strand:?}");
+            assert_eq!(retained.reads.len(), 6, "{strand:?}");
+            let reference = isoforms.iter().find(|isoform| isoform.annotated).unwrap();
+            assert_eq!(reference.reads.len(), 3, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_pile_of_truncated_reads_inside_the_exon_stays_with_the_longer_isoform() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let mut reads = full_reads(3);
+            reads.extend(named("truncated", &[1450, 1451, 1449, 1450, 1452, 1450]));
+            let isoforms = cluster_starts(strand, &reads);
+            assert_eq!(isoforms.len(), 1, "{strand:?}");
+            assert_eq!(isoforms[0].reads.len(), 9, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn start_support_is_the_reads_of_the_pile_and_its_middle_on_both_strands() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            // Starts in plus-strand terms. The first six are one pile; 1250 is alone.
+            let starts = [1296u32, 1298, 1300, 1300, 1302, 1305, 1250];
+            let tracks: Vec<Track> = starts
+                .iter()
+                .enumerate()
+                .map(|(index, &start)| {
+                    make_track(
+                        &format!("read{index}"),
+                        strand,
+                        &on_strand(strand, &starting_at(start)),
+                        "nanopore_read",
+                        0,
+                    )
+                })
+                .collect();
+            let junctions: Vec<Vec<u32>> = tracks
+                .iter()
+                .map(|track| junction_positions(&track.tx))
+                .collect();
+            let support = build_five_prime_start_support(&tracks, &junctions, 15);
+            // A position in plus-strand terms, as the tracks have it.
+            let placed = |position: u32| match strand {
+                Strand::Minus => 3000 - position,
+                _ => position,
+            };
+            for cluster in &support[..6] {
+                // Of the two middle starts, 1300 and 1300, either is 1300; with the
+                // pile 1296..1305 the earlier middle one in transcript direction.
+                assert_eq!(
+                    *cluster,
+                    Some(StartCluster {
+                        reads: 6,
+                        center: placed(1300)
+                    }),
+                    "{strand:?}"
+                );
+            }
+            assert_eq!(
+                support[6],
+                Some(StartCluster {
+                    reads: 1,
+                    center: placed(1250)
+                }),
+                "{strand:?}"
+            );
+
+            // Four starts, two on either side: the middle is the earlier of the two in
+            // transcript direction, which is the mirror image on the other strand.
+            let even: Vec<Track> = [1300u32, 1302, 1306, 1308]
+                .iter()
+                .enumerate()
+                .map(|(index, &start)| {
+                    make_track(
+                        &format!("even{index}"),
+                        strand,
+                        &on_strand(strand, &starting_at(start)),
+                        "nanopore_read",
+                        0,
+                    )
+                })
+                .collect();
+            let junctions: Vec<Vec<u32>> = even
+                .iter()
+                .map(|track| junction_positions(&track.tx))
+                .collect();
+            let support = build_five_prime_start_support(&even, &junctions, 15);
+            assert!(
+                support.iter().all(|cluster| *cluster
+                    == Some(StartCluster {
+                        reads: 4,
+                        center: placed(1302)
+                    })),
+                "{strand:?} {support:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_exon_a_truncated_copy_starts_in_and_the_positions_before_it() {
+        // Boundaries in transcript order: exon end, exon start, exon end, exon start.
+        let long = [1200u32, 1400, 1600, 1800];
+        assert_eq!(container_exon_start(&[1600, 1800], &long), Some(1400));
+        // The same chain, a chain that is not its 3' part, and one that would begin
+        // with an exon start are not truncated copies.
+        assert_eq!(container_exon_start(&long, &long), None);
+        assert_eq!(container_exon_start(&[1610, 1800], &long), None);
+        assert_eq!(container_exon_start(&[1400, 1600, 1800], &long), None);
+
+        // On the plus strand positions before the exon are lower.
+        assert_eq!(
+            positions_before_exon((1290, 1305), 1400, Strand::Plus, 10),
+            Some((1290, 1305))
+        );
+        assert_eq!(
+            positions_before_exon((1380, 1450), 1400, Strand::Plus, 10),
+            Some((1380, 1389))
+        );
+        assert_eq!(
+            positions_before_exon((1390, 1450), 1400, Strand::Plus, 10),
+            None
+        );
+        // On the minus strand they are higher.
+        assert_eq!(
+            positions_before_exon((1550, 1620), 1600, Strand::Minus, 10),
+            Some((1611, 1620))
+        );
+        assert_eq!(
+            positions_before_exon((1550, 1610), 1600, Strand::Minus, 10),
+            None
+        );
+        assert_eq!(
+            positions_before_exon((1, 5), 1600, Strand::Unknown, 10),
+            None
+        );
+    }
+
+    // ---- Merge order -------------------------------------------------------------------
+
+    /// One splice chain; the annotated isoform ends at 2060.
+    const END_REFERENCE: &[(u32, u32)] = &[(1000, 1100), (1500, 1600), (1800, 2060)];
+
+    /// A read with the splice chain of [`END_REFERENCE`] from `start` to `end`.
+    fn ending_at(start: u32, end: u32) -> Vec<(u32, u32)> {
+        vec![(start, 1100), (1500, 1600), (1800, end)]
+    }
+
+    /// An isoform in plus-strand terms, as `(exons, annotated, member reads)`.
+    type CatalogIsoform = (Vec<(u32, u32)>, bool, Vec<String>);
+
+    /// The isoforms and the reads left unused.
+    type Catalog = (Vec<CatalogIsoform>, Vec<String>);
+
+    /// A read as `(name, exons, score)`.
+    type ScoredRead = (String, Vec<(u32, u32)>, u32);
+
+    /// Cluster `reads`, given on the plus strand, with `reference` on `strand`, in
+    /// batches of `batch_size`.
+    fn catalog(
+        strand: Strand,
+        reference: &[(u32, u32)],
+        reads: &[(String, Vec<(u32, u32)>)],
+        batch_size: usize,
+    ) -> Catalog {
+        let reads: Vec<ScoredRead> = reads
+            .iter()
+            .map(|(name, exons)| (name.clone(), exons.clone(), 0))
+            .collect();
+        catalog_with_sl(strand, reference, &reads, -1, batch_size)
+    }
+
+    /// Like [`catalog`], for reads given as `(name, exons, score)`: a score above
+    /// `sw_score` is SL evidence.
+    fn catalog_with_sl(
+        strand: Strand,
+        reference: &[(u32, u32)],
+        reads: &[ScoredRead],
+        sw_score: i64,
+        batch_size: usize,
+    ) -> Catalog {
+        let references = [make_tx(
+            "ref",
+            strand,
+            &on_strand(strand, reference),
+            "isoform_anno",
+            0,
+        )];
+        let reads: Vec<Transcript> = reads
+            .iter()
+            .map(|(name, exons, score)| {
+                make_tx(
+                    name,
+                    strand,
+                    &on_strand(strand, exons),
+                    "nanopore_read",
+                    *score,
+                )
+            })
+            .collect();
+        let result = clusterj(&reads, Some(&references), 1, sw_score, batch_size, 100);
+        let mut isoforms: Vec<CatalogIsoform> = result
+            .isoforms
+            .iter()
+            .map(|isoform| {
+                let exons: Vec<(u32, u32)> = isoform
+                    .exons
+                    .iter()
+                    .map(|exon| (exon.start.get(), exon.end.get()))
+                    .collect();
+                let mut members: Vec<String> = result
+                    .read_to_isoform
+                    .iter()
+                    .filter(|(_, isoform_id)| *isoform_id == isoform.name)
+                    .map(|(read, _)| read.clone())
+                    .collect();
+                members.sort();
+                (on_strand(strand, &exons), isoform.name == "ref", members)
+            })
+            .collect();
+        isoforms.sort();
+        let mut unused: Vec<String> = result.unused.iter().map(|tx| tx.name.clone()).collect();
+        unused.sort();
+        (isoforms, unused)
+    }
+
+    #[test]
+    fn reads_that_end_at_the_annotated_end_join_the_annotated_isoform() {
+        // Six reads end 10 bases before the annotated 3' end. Five more end 52 to 55
+        // bases before it, 42 to 45 from where the six end: the edge of the same pile.
+        let mut reads: Vec<(String, Vec<(u32, u32)>)> = [1010, 1004, 1020, 1012, 1008, 1015]
+            .into_iter()
+            .enumerate()
+            .map(|(index, start)| (format!("main{index}"), ending_at(start, 2050)))
+            .collect();
+        reads.extend(
+            [
+                (1006, 2005),
+                (1018, 2005),
+                (1011, 2006),
+                (1002, 2007),
+                (1016, 2008),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start, end))| (format!("short{index}"), ending_at(start, end))),
+        );
+        let mut all: Vec<String> = reads.iter().map(|(name, _)| name.clone()).collect();
+        all.sort();
+        let mut reversed = reads.clone();
+        reversed.reverse();
+
+        for strand in [Strand::Plus, Strand::Minus] {
+            for batch_size in [0, 1, 2, 3, 500] {
+                for reads in [&reads, &reversed] {
+                    let (isoforms, unused) = catalog(strand, END_REFERENCE, reads, batch_size);
+                    // When reads were merged in the order of their position, the five
+                    // were merged into the six first on the plus strand, and the six
+                    // were then kept from the annotated isoform: it was left without a
+                    // read, beside a copy of it holding all eleven. When each read was
+                    // judged by its own end, the five stood alone, 52 bases or more
+                    // from the annotated end. The pile is now one end, 10 bases from
+                    // the annotated one.
+                    assert_eq!(
+                        isoforms,
+                        [(END_REFERENCE.to_vec(), true, all.clone())],
+                        "{strand:?} batch={batch_size}"
+                    );
+                    assert!(unused.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tracks_are_examined_from_the_best_container_down() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let track = |name: &str, exons: &[(u32, u32)]| {
+                make_track(name, strand, &on_strand(strand, exons), "nanopore_read", 0)
+            };
+            // Given in the reverse of the expected order. The truncated read runs far
+            // past the others and has the most exon bases of all. One read ends at a
+            // site, and has the fewest exon bases of those with its junctions.
+            let mut at_a_site = track("at_a_site", &ending_at(1040, 2000));
+            at_a_site.terminal_support.three_prime_site = three_prime_position(&at_a_site.tx);
+            let tracks = [
+                track("short_fragment", &[(1850, 1990)]),
+                track("long_fragment", &[(1820, 2000)]),
+                track("truncated", &[(1550, 1600), (1800, 2600)]),
+                track("fewer_bases", &ending_at(1020, 2000)),
+                track("as_many_bases_ends_earlier", &ending_at(1000, 2040)),
+                track("as_many_bases_ends_later", &ending_at(1010, 2050)),
+                track("most_bases", &ending_at(990, 2050)),
+                at_a_site,
+            ];
+            let junctions: Vec<Vec<u32>> = tracks
+                .iter()
+                .map(|track| junction_positions(&track.tx))
+                .collect();
+            let exon_lens: Vec<u32> = tracks.iter().map(|track| exon_len(&track.tx)).collect();
+            let order: Vec<&str> = merge_source_order(&tracks, &junctions, &exon_lens)
+                .into_iter()
+                .map(|idx| tracks[idx].tx.name.as_str())
+                .collect();
+            // More splice junctions first, then the track that ends at a site, then
+            // more exon bases, then the track that reaches further 3'; tracks without
+            // introns last, the longest first.
+            assert_eq!(
+                order,
+                [
+                    "at_a_site",
+                    "most_bases",
+                    "as_many_bases_ends_later",
+                    "as_many_bases_ends_earlier",
+                    "fewer_bases",
+                    "truncated",
+                    "long_fragment",
+                    "short_fragment",
+                ],
+                "{strand:?}"
+            );
+            let in_order: Vec<String> = in_merge_order(tracks.to_vec())
+                .into_iter()
+                .map(|track| track.tx.name)
+                .collect();
+            assert_eq!(in_order, order, "{strand:?}");
+        }
+    }
+
+    #[test]
+    fn a_track_merges_only_into_tracks_that_are_kept() {
+        // Seven reads each open a gap at a different place, 3 bases apart: no two have
+        // the same intron, and each is within the offset of 10 of its neighbours only.
+        // They have as many exon bases and the same ends, so the last name is examined
+        // first.
+        for strand in [Strand::Plus, Strand::Minus] {
+            let gap = |step: u32| -> Vec<(u32, u32)> {
+                vec![(100, 200), (300, 500 + 3 * step), (560 + 3 * step, 900)]
+            };
+            let mut tracks: Vec<Track> = (0..7)
+                .map(|step| {
+                    make_track(
+                        &format!("gap{step}"),
+                        strand,
+                        &on_strand(strand, &gap(step)),
+                        "nanopore_read",
+                        0,
+                    )
+                })
+                .collect();
+            let kept = junction_simple_merge_with_options(
+                &mut tracks,
+                DEFAULT_SW_SCORE,
+                SlMergeOptions::default(),
+                ThreePrimeMergeOptions::default(),
+                DEFAULT_JUNCTION_CORRECTION_OFFSET,
+            );
+            // `gap6` is kept and takes the three within its reach. `gap2` is 12 bases
+            // from it. `gap3` is within reach of `gap2`, but it was merged away, and a
+            // track is not reached through one that is no longer there: `gap2` is kept
+            // and takes the two that are left. The seven used to be chained into one.
+            let members = |idx: usize| -> Vec<String> {
+                let mut names: Vec<String> = tracks[idx]
+                    .subreads
+                    .iter()
+                    .map(|read| read.name.clone())
+                    .collect();
+                names.sort();
+                names
+            };
+            assert_eq!(kept, [2, 6], "{strand:?}");
+            assert_eq!(members(6), ["gap3", "gap4", "gap5", "gap6"], "{strand:?}");
+            assert_eq!(members(2), ["gap0", "gap1", "gap2"], "{strand:?}");
+        }
+    }
+
+    /// Reads of a made-up gene with four exons: full copies whose 3' ends pile up at the
+    /// annotated end and 20, 55 and 110 bases before it or lie anywhere in the last
+    /// exon, 5'-truncated copies, copies that skip the third exon, a pile of reads
+    /// starting inside the first intron, and reads without introns in the last exon.
+    fn made_up_reads(seed: u64) -> Vec<(String, Vec<(u32, u32)>)> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut below = move |bound: u32| -> u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % u64::from(bound)) as u32
+        };
+        const PILES: [u32; 4] = [1500, 1480, 1445, 1390];
+        let mut reads: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
+        let mut add = |kind: &str, exons: Vec<(u32, u32)>| {
+            reads.push((format!("{kind}{:03}", reads.len()), exons));
+        };
+        for _ in 0..40 + below(30) {
+            let end = PILES[below(4) as usize] - below(8);
+            add(
+                "full",
+                vec![(190 + below(40), 300), (500, 600), (800, 900), (1100, end)],
+            );
+        }
+        for _ in 0..6 {
+            let end = 1300 + below(200);
+            add(
+                "scattered",
+                vec![(190 + below(40), 300), (500, 600), (800, 900), (1100, end)],
+            );
+        }
+        for _ in 0..10 {
+            let end = PILES[below(4) as usize] - below(8);
+            if below(2) == 0 {
+                add(
+                    "truncated",
+                    vec![(510 + below(80), 600), (800, 900), (1100, end)],
+                );
+            } else {
+                add("truncated", vec![(810 + below(80), 900), (1100, end)]);
+            }
+        }
+        for _ in 0..8 {
+            let end = PILES[below(2) as usize] - below(8);
+            add(
+                "skipping",
+                vec![(190 + below(40), 300), (500, 600), (1100, end)],
+            );
+        }
+        for _ in 0..6 {
+            let end = PILES[below(2) as usize] - below(8);
+            add(
+                "inner_start",
+                vec![(417 + below(7), 600), (800, 900), (1100, end)],
+            );
+        }
+        for _ in 0..5 {
+            let end = PILES[below(4) as usize] - below(8);
+            add("fragment", vec![(1150 + below(100), end)]);
+        }
+        reads
+    }
+
+    #[test]
+    fn clustering_does_not_depend_on_strand_batch_size_or_input_order() {
+        const REFERENCE: &[(u32, u32)] = &[(200, 300), (500, 600), (800, 900), (1100, 1500)];
+        for seed in 0..12 {
+            let reads = made_up_reads(seed);
+            let mut reversed = reads.clone();
+            reversed.reverse();
+            let expected = catalog(Strand::Plus, REFERENCE, &reads, 0);
+            assert!(
+                expected.0.len() > 3,
+                "seed={seed}: {} isoforms",
+                expected.0.len()
+            );
+            for strand in [Strand::Plus, Strand::Minus] {
+                for batch_size in [0, 7, 500] {
+                    for reads in [&reads, &reversed] {
+                        assert_eq!(
+                            catalog(strand, REFERENCE, reads, batch_size),
+                            expected,
+                            "seed={seed} {strand:?} batch={batch_size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // ---- End sites -----------------------------------------------------------------
+
+    /// An annotated isoform that splices differently, so the reads of [`ending_at`]
+    /// make isoforms of their own.
+    const OTHER_REFERENCE: &[(u32, u32)] = &[(800, 1050), (1700, 2100)];
+
+    /// `count` reads named `<name>0`, `<name>1`, ... from `start` to `end`.
+    fn pile(name: &str, count: usize, start: u32, end: u32) -> Vec<(String, Vec<(u32, u32)>)> {
+        (0..count)
+            .map(|index| (format!("{name}{index}"), ending_at(start, end)))
+            .collect()
+    }
+
+    fn names(reads: &[(String, Vec<(u32, u32)>)]) -> Vec<String> {
+        let mut names: Vec<String> = reads.iter().map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// The catalog of `reads` with `reference`, which must be the same on either
+    /// strand, for every batch size and in both input orders.
+    fn catalog_on_both_strands(
+        reference: &[(u32, u32)],
+        reads: &[(String, Vec<(u32, u32)>)],
+    ) -> Vec<CatalogIsoform> {
+        let mut reversed = reads.to_vec();
+        reversed.reverse();
+        let (expected, unused) = catalog(Strand::Plus, reference, reads, 0);
+        assert!(unused.is_empty());
+        for strand in [Strand::Plus, Strand::Minus] {
+            for batch_size in [0, 1, 3, 500] {
+                for reads in [reads, reversed.as_slice()] {
+                    assert_eq!(
+                        catalog(strand, reference, reads, batch_size),
+                        (expected.clone(), Vec::new()),
+                        "{strand:?} batch={batch_size}"
+                    );
+                }
+            }
+        }
+        expected
+    }
+
+    #[test]
+    fn a_pile_centred_beyond_the_reach_of_the_annotated_end_stays_apart_whole() {
+        // Eight reads end 60 bases before the annotated 3' end, and three at the edge
+        // of that pile end 35 to 40 bases before it. Judged one by one, the three were
+        // merged into the annotated isoform. They end where the eight end.
+        let mut reads = pile("core", 8, 1010, 2000);
+        reads.extend([
+            ("edge0".to_owned(), ending_at(1010, 2020)),
+            ("edge1".to_owned(), ending_at(1016, 2022)),
+            ("edge2".to_owned(), ending_at(1004, 2025)),
+        ]);
+        assert_eq!(
+            catalog_on_both_strands(END_REFERENCE, &reads),
+            [
+                (END_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, names(&reads)),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_read_that_reaches_further_does_not_split_a_pile() {
+        // Twelve reads end at 2000. Five run 27 bases on and five stop 30 bases short:
+        // all within 50 bases of where most reads end. Measured from the read that
+        // reaches furthest, at 2027, the five at 1970 were 57 bases away, and the pile
+        // made two isoforms, neither of which ended at 2000.
+        let mut reads = pile("mode", 12, 1010, 2000);
+        reads.extend(pile("past", 5, 1005, 2027));
+        reads.extend(pile("short", 5, 1010, 1970));
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, names(&reads)),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_piles_are_two_isoforms_that_end_where_most_of_their_reads_end() {
+        let mut near = pile("near", 5, 1010, 2000);
+        near.push(("near5".to_owned(), ending_at(1010, 1996)));
+        near.push(("near6".to_owned(), ending_at(1010, 2004)));
+        let mut far = pile("far", 4, 1010, 2300);
+        far.push(("far4".to_owned(), ending_at(1010, 2303)));
+        far.push(("far5".to_owned(), ending_at(1010, 2303)));
+        // The read that reaches furthest, at both ends.
+        far.push(("far6".to_owned(), ending_at(995, 2306)));
+        let reads: Vec<_> = near.iter().chain(&far).cloned().collect();
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, names(&near)),
+                (ending_at(1010, 2300), false, names(&far)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_thinning_edge_of_a_pile_makes_no_isoform() {
+        // Forty reads end at 2000. Five end 52 to 59 bases before that, within 10
+        // bases of one another.
+        let core = pile("core", 40, 1010, 2000);
+        let beyond: Vec<_> = [1948, 1948, 1946, 1944, 1941]
+            .into_iter()
+            .enumerate()
+            .map(|(index, end)| (format!("beyond{index}"), ending_at(1010, end)))
+            .collect();
+        // With nothing between them and the forty they are a pile of their own.
+        let apart: Vec<_> = core.iter().chain(&beyond).cloned().collect();
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &apart),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 1948), false, names(&beyond)),
+                (ending_at(1010, 2000), false, names(&core)),
+            ]
+        );
+
+        // When the reads thin out from the forty down to them, they are the edge of
+        // that pile, and its reads.
+        let mut thinning = apart.clone();
+        for (end, count) in [
+            (1975, 6),
+            (1970, 5),
+            (1966, 4),
+            (1962, 4),
+            (1958, 3),
+            (1955, 3),
+            (1952, 2),
+            (1950, 2),
+        ] {
+            thinning.extend(pile(&format!("edge{end}_"), count, 1010, end));
+        }
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &thinning),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, names(&thinning)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reads_of_a_site_take_in_a_longer_read_that_ends_at_no_site() {
+        // Two reads are a site here. The longest read ends 30 bases past them.
+        let three_prime_options = ThreePrimeMergeOptions {
+            min_three_prime_cluster_support: 2,
+            ..ThreePrimeMergeOptions::default()
+        };
+        let merge = |lone: &[(u32, u32)]| {
+            let mut tracks = vec![
+                make_track(
+                    "pile0",
+                    Strand::Plus,
+                    &ending_at(1000, 2000),
+                    "nanopore_read",
+                    0,
+                ),
+                make_track(
+                    "pile1",
+                    Strand::Plus,
+                    &ending_at(1000, 2000),
+                    "nanopore_read",
+                    0,
+                ),
+                make_track("lone", Strand::Plus, lone, "nanopore_read", 0),
+            ];
+            let keep = junction_simple_merge_with_options(
+                &mut tracks,
+                -1,
+                SlMergeOptions::default(),
+                three_prime_options,
+                10,
+            );
+            let mut kept: Vec<(String, usize)> = keep
+                .into_iter()
+                .map(|idx| (tracks[idx].tx.name.clone(), tracks[idx].subreads.len()))
+                .collect();
+            kept.sort();
+            kept
+        };
+        // With one splice site 4 bases off, in an intron too weak to stand by itself,
+        // it has the same junctions seen imprecisely, but another splice chain, with
+        // no site. One read does not say where an isoform ends: it takes in no read
+        // of the site, and the read of the site takes it in although it is shorter.
+        assert_eq!(
+            merge(&[(1000, 1100), (1504, 1600), (1800, 2030)]),
+            [("pile1".to_owned(), 3)]
+        );
+        // With their splice chain it ends at their site, 30 bases from its centre, and
+        // takes them in as the longest read of the site.
+        assert_eq!(merge(&ending_at(1000, 2030)), [("lone".to_owned(), 3)]);
+    }
+
+    #[test]
+    fn a_pile_takes_in_a_lone_longer_read() {
+        // Eight reads end at 2000. One read with their splice junctions runs 228 bases
+        // further and starts 110 bases earlier; no other read ends near it. It used to
+        // be an isoform of its own, since it holds more exon bases than any read of
+        // the pile. It does not show another isoform, and is a read of theirs.
+        let mut reads = pile("core", 8, 1010, 2000);
+        reads.push(("lone".to_owned(), ending_at(900, 2228)));
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, names(&reads)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_longer_read_between_two_piles_is_a_read_of_both() {
+        let near = pile("near", 7, 1010, 2000);
+        let far = pile("far", 7, 1010, 2300);
+        let lone = ("lone".to_owned(), ending_at(1000, 2150));
+        let reads: Vec<_> = near
+            .iter()
+            .chain(&far)
+            .chain(std::iter::once(&lone))
+            .cloned()
+            .collect();
+        let with_lone = |pile: &[(String, Vec<(u32, u32)>)]| {
+            let mut members = names(pile);
+            members.push("lone".to_owned());
+            members.sort();
+            members
+        };
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, with_lone(&near)),
+                (ending_at(1010, 2300), false, with_lone(&far)),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_pile_the_longest_read_is_still_the_container() {
+        // Five reads with one splice chain end 50 bases or more apart: no pile. The
+        // longest takes in the others, and the ends are voted by the five.
+        let reads: Vec<(String, Vec<(u32, u32)>)> = [
+            (1010, 2000),
+            (1010, 2050),
+            (1010, 2100),
+            (1010, 2160),
+            (1000, 2228),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, end))| (format!("read{index}"), ending_at(start, end)))
+        .collect();
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2100), false, names(&reads)),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_of_two_sites_are_not_merged_through_a_read_that_ends_between_them() {
+        // Eight reads end at 2000 and five at 2060: two sites 60 bases apart. A read
+        // of the first site ends at 2040, 20 bases from the second, and holds the most
+        // exon bases. The reads of the second site are compared with the site at which
+        // it ends, not with its own end, and are not merged into it.
+        let first = pile("first", 8, 1010, 2000);
+        let second = pile("second", 5, 1010, 2060);
+        let mut reads: Vec<_> = first.iter().chain(&second).cloned().collect();
+        reads.push(("between".to_owned(), ending_at(980, 2040)));
+        let mut at_first = names(&first);
+        at_first.push("between".to_owned());
+        at_first.sort();
+        assert_eq!(
+            catalog_on_both_strands(OTHER_REFERENCE, &reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, at_first),
+                (ending_at(1010, 2060), false, names(&second)),
+            ]
+        );
+    }
+
+    #[test]
+    fn sl_reads_of_two_sites_are_not_merged_through_a_read_that_starts_between_them() {
+        // Six reads with SL evidence start at 1040 and three at 1000: two SL sites 40
+        // bases apart. A seventh read starts at 1020, between them, and holds the most
+        // exon bases. It starts at the stronger site, so the reads of that site are
+        // merged into it and the three at 1000 are not, although it starts within the
+        // SL offset of them.
+        let far = pile("far", 6, 1040, 2000);
+        let near = pile("near", 3, 1000, 2000);
+        let mut reads: Vec<_> = far.iter().chain(&near).cloned().collect();
+        reads.push(("between".to_owned(), ending_at(1020, 2030)));
+        let mut at_far = names(&far);
+        at_far.push("between".to_owned());
+        at_far.sort();
+        assert_eq!(
+            sl_catalog_on_both_strands(&scored(reads, 12)),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1000, 2000), false, names(&near)),
+                (ending_at(1040, 2000), false, at_far),
+            ]
+        );
+    }
+
+    /// An annotated isoform that splices differently and ends before the last exon of
+    /// the reads of [`ending_at`], so that a read without introns in that exon is not a
+    /// fragment of it.
+    const SHORT_OTHER_REFERENCE: &[(u32, u32)] = &[(800, 1050), (1700, 1790)];
+
+    #[test]
+    fn a_read_without_introns_is_compared_with_the_isoform_as_it_ends() {
+        let without_introns =
+            |name: &str, start: u32, end: u32| (name.to_owned(), vec![(start, end)]);
+
+        // Eight reads end at 2000, and the read with the most exon bases ends 40 bases
+        // past them: it is the read that is kept, and the isoform ends at 2000. A read
+        // without introns that ends 8 bases past 2000 is a fragment of the isoform. One
+        // that ends 65 bases past it is not, although it ends 25 bases past the read
+        // that was kept, within the 50 a read may run on: compared with that read it
+        // was clustered with the isoform, and then fitted no isoform in unique
+        // counting. It is kept, and the shorter read is a fragment of it as well.
+        let mut spliced = pile("core", 8, 1010, 2000);
+        spliced.push(("reach".to_owned(), ending_at(1000, 2040)));
+        let mut reads = spliced.clone();
+        reads.push(without_introns("inside", 1850, 2008));
+        reads.push(without_introns("past", 1850, 2065));
+        let mut members = names(&spliced);
+        members.push("inside".to_owned());
+        members.sort();
+        assert_eq!(
+            catalog_on_both_strands(SHORT_OTHER_REFERENCE, &reads),
+            [
+                (SHORT_OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, members),
+                (
+                    vec![(1850, 2065)],
+                    false,
+                    vec!["inside".to_owned(), "past".to_owned()]
+                ),
+            ]
+        );
+
+        // The read that is kept can also end before the others, here by 25 bases. A read
+        // without introns that ends 40 bases past the isoform's end, 65 past that read,
+        // is a fragment of the isoform; compared with that read it was an isoform of
+        // its own.
+        let mut reads = pile("core", 8, 1010, 2000);
+        reads.push(("early".to_owned(), ending_at(900, 1975)));
+        reads.push(without_introns("near_end", 1850, 2040));
+        assert_eq!(
+            catalog_on_both_strands(SHORT_OTHER_REFERENCE, &reads),
+            [
+                (SHORT_OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2000), false, names(&reads)),
+            ]
+        );
+
+        // Without a pile the isoform ends where the vote of its reads puts it, here at
+        // 2100, 128 bases before the end of the longest read.
+        let spliced: Vec<(String, Vec<(u32, u32)>)> = [
+            (1010, 2000),
+            (1010, 2050),
+            (1010, 2100),
+            (1010, 2160),
+            (1000, 2228),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, end))| (format!("read{index}"), ending_at(start, end)))
+        .collect();
+        let mut reads = spliced.clone();
+        reads.push(without_introns("within", 1850, 2105));
+        reads.push(without_introns("beyond", 1850, 2200));
+        let mut members = names(&spliced);
+        members.push("within".to_owned());
+        members.sort();
+        assert_eq!(
+            catalog_on_both_strands(SHORT_OTHER_REFERENCE, &reads),
+            [
+                (SHORT_OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1010, 2100), false, members),
+                (
+                    vec![(1850, 2200)],
+                    false,
+                    vec!["beyond".to_owned(), "within".to_owned()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_settled_isoform_takes_in_reads_and_is_merged_into_nothing() {
+        // Two reads with one splice chain, and a third that is an exact copy of the
+        // shorter one. The shorter is merged into the longer, unless it is an isoform
+        // whose ends are final: then it stays, and its copy is merged into the longer
+        // read and not coalesced with it.
+        let merge = |settled: bool| {
+            let mut tracks = vec![
+                make_track(
+                    "short",
+                    Strand::Plus,
+                    &ending_at(1010, 2000),
+                    "nanopore_read",
+                    0,
+                ),
+                make_track(
+                    "long",
+                    Strand::Plus,
+                    &ending_at(1000, 2000),
+                    "nanopore_read",
+                    0,
+                ),
+                make_track(
+                    "copy",
+                    Strand::Plus,
+                    &ending_at(1010, 2000),
+                    "nanopore_read",
+                    0,
+                ),
+            ];
+            freeze_terminal_cluster_support(
+                &mut tracks,
+                -1,
+                SlMergeOptions::default(),
+                ThreePrimeMergeOptions::default(),
+            );
+            tracks[0].settled = settled;
+            let introns = intron_support(&tracks, DEFAULT_JUNCTION_CORRECTION_MIN_SUPPORT);
+            let keep = junction_simple_merge_with_frozen_support(
+                &mut tracks,
+                SlMergeOptions::default(),
+                ThreePrimeMergeOptions::default(),
+                10,
+                &introns,
+            );
+            let mut kept: Vec<(String, usize)> = keep
+                .into_iter()
+                .map(|idx| (tracks[idx].tx.name.clone(), tracks[idx].subreads.len()))
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(merge(false).len(), 1);
+        assert_eq!(merge(false)[0].1, 3);
+        // The copy is a fragment of both; the settled isoform keeps its own read.
+        assert_eq!(
+            merge(true),
+            [("long".to_owned(), 2), ("short".to_owned(), 2)]
+        );
+    }
+
+    /// Like [`catalog_on_both_strands`], for reads with a score: 12 is SL evidence.
+    fn sl_catalog_on_both_strands(reads: &[ScoredRead]) -> Vec<CatalogIsoform> {
+        let mut reversed = reads.to_vec();
+        reversed.reverse();
+        let (expected, unused) = catalog_with_sl(Strand::Plus, OTHER_REFERENCE, reads, 11, 0);
+        assert!(unused.is_empty());
+        for strand in [Strand::Plus, Strand::Minus] {
+            for batch_size in [0, 1, 3, 500] {
+                for reads in [reads, reversed.as_slice()] {
+                    assert_eq!(
+                        catalog_with_sl(strand, OTHER_REFERENCE, reads, 11, batch_size),
+                        (expected.clone(), Vec::new()),
+                        "{strand:?} batch={batch_size}"
+                    );
+                }
+            }
+        }
+        expected
+    }
+
+    fn scored(reads: Vec<(String, Vec<(u32, u32)>)>, score: u32) -> Vec<ScoredRead> {
+        reads
+            .into_iter()
+            .map(|(name, exons)| (name, exons, score))
+            .collect()
+    }
+
+    #[test]
+    fn an_sl_isoform_starts_where_most_reads_with_sl_evidence_start() {
+        // Eight reads with SL evidence start at 1000, three 11 bases before it and
+        // three 15 bases after it. Measured from the read that starts first, at 989,
+        // the three at 1015 were 26 bases away, one more than the SL offset, and the
+        // pile made two isoforms.
+        let mut reads = pile("mode", 8, 1000, 2000);
+        reads.extend(pile("early", 3, 989, 2000));
+        reads.extend(pile("late", 3, 1015, 2000));
+        let all = names(&reads);
+        assert_eq!(
+            sl_catalog_on_both_strands(&scored(reads, 12)),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1000, 2000), false, all),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_without_sl_evidence_takes_in_sl_reads_only_when_it_starts_at_their_site() {
+        let sl = pile("sl", 4, 1000, 2000);
+
+        // The longest read has no SL evidence and starts 15 bases before the SL site:
+        // at the site. It takes in the SL reads, and the isoform starts where they do.
+        let mut reads = scored(sl.clone(), 12);
+        reads.push(("plain".to_owned(), ending_at(985, 2000), 0));
+        let mut all = names(&sl);
+        all.push("plain".to_owned());
+        all.sort();
+        assert_eq!(
+            sl_catalog_on_both_strands(&reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(1000, 2000), false, all),
+            ]
+        );
+
+        // Starting 40 bases before the site it does not start there: the SL reads are
+        // an isoform of their own.
+        let mut reads = scored(sl.clone(), 12);
+        reads.push(("plain".to_owned(), ending_at(960, 2000), 0));
+        assert_eq!(
+            sl_catalog_on_both_strands(&reads),
+            [
+                (OTHER_REFERENCE.to_vec(), true, Vec::new()),
+                (ending_at(960, 2000), false, vec!["plain".to_owned()]),
+                (ending_at(1000, 2000), false, names(&sl)),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_sl_evidence_keeps_a_read_from_the_annotated_isoform() {
+        // The annotated isoform starts 100 bases before the SL site and ends where the
+        // reads end. The reads with SL evidence do not start where it starts and make
+        // an isoform of their own. The read without it starts at their site, five
+        // bases in, and is still an ordinary read: it is merged into the annotated
+        // isoform, and into the SL read that holds more exon bases.
+        const ANNOTATED: &[(u32, u32)] = &[(900, 1100), (1500, 1600), (1800, 2000)];
+        let sl = pile("sl", 4, 1000, 2000);
+        let mut reads = scored(sl.clone(), 12);
+        reads.push(("plain".to_owned(), ending_at(1005, 2000), 0));
+        let mut all = names(&sl);
+        all.push("plain".to_owned());
+        all.sort();
+        let mut reversed = reads.clone();
+        reversed.reverse();
+        for strand in [Strand::Plus, Strand::Minus] {
+            for batch_size in [0, 1, 3, 500] {
+                for reads in [&reads, &reversed] {
+                    assert_eq!(
+                        catalog_with_sl(strand, ANNOTATED, reads, 11, batch_size),
+                        (
+                            vec![
+                                (ANNOTATED.to_vec(), true, vec!["plain".to_owned()]),
+                                (ending_at(1000, 2000), false, all.clone()),
+                            ],
+                            Vec::new()
+                        ),
+                        "{strand:?} batch={batch_size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clustering_with_sl_evidence_does_not_depend_on_strand_batch_size_or_input_order() {
+        const REFERENCE: &[(u32, u32)] = &[(200, 300), (500, 600), (800, 900), (1100, 1500)];
+        for seed in 0..12 {
+            // Two reads in three carry SL evidence, whatever kind of read they are.
+            let reads: Vec<ScoredRead> = made_up_reads(seed)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, exons))| (name, exons, if index % 3 == 0 { 0 } else { 12 }))
+                .collect();
+            let mut reversed = reads.clone();
+            reversed.reverse();
+            let expected = catalog_with_sl(Strand::Plus, REFERENCE, &reads, 11, 0);
+            assert!(
+                expected.0.len() > 3,
+                "seed={seed}: {} isoforms",
+                expected.0.len()
+            );
+            for strand in [Strand::Plus, Strand::Minus] {
+                for batch_size in [0, 7, 500] {
+                    for reads in [&reads, &reversed] {
+                        assert_eq!(
+                            catalog_with_sl(strand, REFERENCE, reads, 11, batch_size),
+                            expected,
+                            "seed={seed} {strand:?} batch={batch_size}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

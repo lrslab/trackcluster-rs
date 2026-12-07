@@ -7,6 +7,9 @@ commands in the top-level README can be run immediately after extraction.
 - `annotation.gff3`: one two-exon GFF3 transcript for `gff2bigg`.
 - `reads.bed` and `ref.bed`: one small read/reference pair for clustering,
   flow, counting, and description examples.
+- `novel.reads.bed`: the same annotated-gene read plus five spliced reads at
+  an unannotated locus. With `ref.bed` and `flow --find-novel-genes`, the final
+  catalog contains gene `NOVEL_chr1_1000_1100_f` with count 5 and total count 6.
 - `samples.tsv`, `S1.reads.bed`, and `S2.reads.bed`: a two-sample manifest for
   pooled discovery and `count-multi` examples. Manifest paths are relative to
   the directory containing `samples.tsv`.

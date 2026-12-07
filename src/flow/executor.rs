@@ -34,6 +34,29 @@ pub(super) struct ExecutionReport {
 }
 
 impl ExecutionReport {
+    /// Combine disjoint annotated- and novel-gene executions for one flow report.
+    pub(super) fn append(&mut self, other: Self) {
+        self.processed += other.processed;
+        self.skipped += other.skipped;
+        self.skipped_completed_outputs += other.skipped_completed_outputs;
+        self.skipped_empty_reads += other.skipped_empty_reads;
+        self.skipped_no_usable_reads += other.skipped_no_usable_reads;
+        self.rejected_read_tracks += other.rejected_read_tracks;
+        self.genes_with_rejected_reads += other.genes_with_rejected_reads;
+        self.prepare_rejected_read_tracks += other.prepare_rejected_read_tracks;
+        self.errors += other.errors;
+        self.failed_missing_inputs += other.failed_missing_inputs;
+        self.failed_processing += other.failed_processing;
+        self.failed_panics += other.failed_panics;
+        self.elapsed += other.elapsed;
+        self.worker_count = self.worker_count.max(other.worker_count);
+        self.error_lines.extend(other.error_lines);
+        self.downsample_records.extend(other.downsample_records);
+        self.resume_decisions.extend(other.resume_decisions);
+        self.mergeable_genes.extend(other.mergeable_genes);
+        self.mergeable_genes.sort();
+    }
+
     pub(super) fn failed_gene_count(&self) -> usize {
         self.resume_decisions
             .iter()

@@ -268,6 +268,60 @@ impl Transcript {
         introns
     }
 
+    /// The exons with every run of exons that abut joined into one, or `None` when no
+    /// two exons abut.
+    ///
+    /// BED blocks can be written with no gap between them. Nothing was spliced out
+    /// there, so such blocks are one exon, and [`Self::introns`] lists no intron
+    /// between them.
+    pub(crate) fn exons_joined_where_they_abut(&self) -> Option<Vec<Interval>> {
+        if !self
+            .exons
+            .windows(2)
+            .any(|pair| pair[0].end == pair[1].start)
+        {
+            return None;
+        }
+        let mut joined: Vec<Interval> = Vec::with_capacity(self.exons.len());
+        for &exon in &self.exons {
+            match joined.last_mut() {
+                Some(last) if last.end == exon.start => last.end = exon.end,
+                _ => joined.push(exon),
+            }
+        }
+        Some(joined)
+    }
+
+    /// Join the exons that abut into one ([`Self::exons_joined_where_they_abut`]).
+    /// An exon-frame column that lists one frame per exon keeps the frame of the first
+    /// block of each exon. Returns whether any exons were joined.
+    pub(crate) fn join_exons_that_abut(&mut self) -> bool {
+        let Some(joined) = self.exons_joined_where_they_abut() else {
+            return false;
+        };
+        if let Some(frames) = self.metadata().exon_frames() {
+            let listed: Vec<&str> = frames
+                .split(',')
+                .filter(|frame| !frame.is_empty())
+                .collect();
+            if listed.len() == self.exons.len() {
+                let mut kept: Vec<&str> = vec![listed[0]];
+                for (pair, frame) in self.exons.windows(2).zip(&listed[1..]) {
+                    if pair[0].end != pair[1].start {
+                        kept.push(frame);
+                    }
+                }
+                let mut frames_kept = kept.join(",");
+                if frames.ends_with(',') {
+                    frames_kept.push(',');
+                }
+                self.metadata_mut().set_exon_frames(frames_kept);
+            }
+        }
+        self.exons = joined;
+        true
+    }
+
     /// Build an exact intron-chain signature.
     pub fn junction_signature(&self) -> JunctionSignature {
         JunctionSignature {
@@ -367,6 +421,73 @@ mod tests {
             item_rgb: "0".to_owned(),
             extra_fields: Vec::new(),
         }
+    }
+
+    fn interval(start: u32, end: u32) -> Interval {
+        Interval::new(Coord::new(start), Coord::new(end)).unwrap()
+    }
+
+    fn with_blocks(blocks: &[(u32, u32)], extra_fields: &[&str]) -> Transcript {
+        let (start, end) = (blocks[0].0, blocks[blocks.len() - 1].1);
+        Transcript::new(
+            "chr1".to_owned(),
+            Strand::Plus,
+            Coord::new(start),
+            Coord::new(end),
+            "tx".to_owned(),
+            blocks
+                .iter()
+                .map(|&(start, end)| interval(start, end))
+                .collect(),
+            Bed12Attrs {
+                extra_fields: extra_fields
+                    .iter()
+                    .map(|field| (*field).to_owned())
+                    .collect(),
+                ..attrs(start, end)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exons_that_abut_are_joined_into_one() {
+        // Two blocks with no gap between them, an intron, then three more that abut.
+        let mut tx = with_blocks(
+            &[(100, 150), (150, 200), (300, 310), (310, 320), (320, 400)],
+            &["none", "none", "none", "0,1,2,0,1,"],
+        );
+        assert_eq!(tx.introns(), vec![interval(200, 300)]);
+        assert_eq!(
+            tx.exons_joined_where_they_abut(),
+            Some(vec![interval(100, 200), interval(300, 400)])
+        );
+
+        assert!(tx.join_exons_that_abut());
+        assert_eq!(tx.exons, vec![interval(100, 200), interval(300, 400)]);
+        assert_eq!(tx.introns(), vec![interval(200, 300)]);
+        // Each exon keeps the frame of its first block.
+        assert_eq!(tx.metadata().exon_frames(), Some("0,2,"));
+
+        // Nothing is left to join.
+        assert_eq!(tx.exons_joined_where_they_abut(), None);
+        assert!(!tx.join_exons_that_abut());
+    }
+
+    #[test]
+    fn exons_with_a_gap_between_them_are_not_joined() {
+        let mut tx = with_blocks(&[(100, 150), (151, 200)], &[]);
+        assert_eq!(tx.exons_joined_where_they_abut(), None);
+        assert!(!tx.join_exons_that_abut());
+        assert_eq!(tx.exons, vec![interval(100, 150), interval(151, 200)]);
+    }
+
+    #[test]
+    fn joining_leaves_an_exon_frame_list_of_another_length_as_it_is() {
+        let mut tx = with_blocks(&[(100, 150), (150, 200)], &["none", "none", "none", "-1,"]);
+        assert!(tx.join_exons_that_abut());
+        assert_eq!(tx.exons, vec![interval(100, 200)]);
+        assert_eq!(tx.metadata().exon_frames(), Some("-1,"));
     }
 
     #[test]

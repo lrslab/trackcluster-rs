@@ -62,6 +62,8 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             end_shift_bp: args.end_shift_bp,
             fusion_fraction_read: args.fusion_fraction_read,
             fusion_fraction_ref: args.fusion_fraction_ref,
+            // Standalone input may come from any source, so near sites stay fuzzy.
+            junctions_settled: false,
         },
     )?;
 

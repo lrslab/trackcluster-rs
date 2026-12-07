@@ -25,6 +25,70 @@ For multi-sample/condition studies, `flow --manifest` discovers pooled isoforms
 and writes per-sample usage. `count-multi` quantifies an existing catalog from
 either discovery mappings or direct read assignment.
 
+## Novel-gene discovery
+
+This optional stage follows the original TrackCluster's
+[region construction and subtraction](https://github.com/Runsheng/trackcluster/blob/04042cf7d2da046424c82e1d2e5abdf5b2d56d9c/trackcluster/pre.py#L51)
+and [second discovery pass](https://github.com/Runsheng/trackcluster/blob/04042cf7d2da046424c82e1d2e5abdf5b2d56d9c/trackcluster/flow.py#L343).
+It is disabled by default. Rust performs the interval operations internally;
+bedtools is not required.
+
+```bash
+trackcluster flow \
+  --reads examples/novel.reads.bed --reference examples/ref.bed \
+  --output-root out/novel --prefix sample \
+  --find-novel-genes --novel-gene-min-reads 5
+
+# Reuse the discovered catalog and selected genes without rerunning discovery.
+trackcluster flow --count-only \
+  --reference examples/ref.bed --output-root out/novel --prefix sample
+```
+
+The example contains one annotated-gene read and five reads from a new locus.
+The enabled run counts all six. The steps are:
+
+1. Complete annotated-gene discovery and retain the original unmatched-read
+   snapshot in `_novel.bed`.
+2. Merge overlapping or directly adjacent spans separately for each chromosome
+   and strand, including transitive overlaps. Count molecules after global
+   per-sample deduplication. Unstranded reads remain unused.
+3. Retain regions with at least `--novel-gene-min-reads` molecules. Exclude an
+   entire region if it overlaps a same-strand discovered isoform meeting that
+   support threshold. Either both span fractions pass (region fraction uses
+   `--prepare-fraction-read`, isoform fraction uses `--prepare-fraction-ref`),
+   or at least half of the region lies in the isoform's exons. The second
+   test keeps a short region inside an exon of a long isoform, such as an
+   extended 3' end, from being reported as a gene. Its reads stay in
+   `_novel_unused.bed`.
+   Support here is distinct discovery read membership before final unique or
+   fractional assignment and before count scaling; it does not depend on
+   `--name2-mode`.
+4. Name each region `NOVEL_<chrom>_<start>_<end>_f` or `_r` using half-open BED
+   coordinates. Select its unmatched reads using the two span fractions, then
+   run the configured clustering algorithm. A region mark has no exons, so
+   the exon test does not apply here. The locus support
+   threshold is applied before this read selection. Region marks are removed
+   before correction/merging and provide no junction, terminal or count evidence.
+5. Include read-derived novel isoforms in the main catalog and counts, as well
+   as `_isoform_novel.bed`. The normal sampling, per-sample counting, poly(A),
+   modification and description stages use the combined outputs. Description
+   compares against the supplied biological annotation, never the region marks.
+
+Candidate decisions are recorded in `_novel_loci.tsv`; retained region marks
+are in `_novel_regions.bed`. Excluded unmatched reads are in `_novel_unused.bed`
+and the merged `_unused.bed`. The selection JSON binds these artifacts by hash
+for recounting. A run with only novel reads works; if no region qualifies, an
+enabled run succeeds with empty count/catalog outputs and audited unused reads.
+The unflagged no-gene behavior remains unchanged.
+
+Both passes must complete without gene errors. Novel discovery supports both
+`--reads` and `--manifest`, and both `--cluster-mode clusterj` and `cluster`.
+It is unavailable in `flow-gene`, whose input selection covers one supplied
+reference gene. In pooled runs, a read label in two samples represents two
+separate molecules. Novel preparation streams full reads and holds merged
+intervals in memory; open gene writers are bounded. Very large individual
+loci still follow the existing per-gene memory and sampling limits.
+
 ## Prerequisites
 
 Build the binaries:
@@ -68,7 +132,7 @@ Notes:
 
 1. prepare per-gene folders (dedup + gene assignment)
 2. run per-gene clustering internally (`clusterj` by default, or overlap-mode `cluster` with `--cluster-mode cluster`)
-3. merge per-gene isoforms/unused reads into `<prefix>_isoform.bed` and `<prefix>_unused.bed`
+3. optionally discover unannotated loci with `--find-novel-genes`, then merge all selected per-gene isoforms/unused reads into `<prefix>_isoform.bed` and `<prefix>_unused.bed`
 4. run `count` and `desc` on the merged isoforms
 
 ### Command
@@ -91,8 +155,8 @@ Defaults:
   overlap-mode compatibility.
 - `--name2-mode coverage` (memory-friendly). Use `--name2-mode full` to embed read IDs in the isoform BED (larger outputs); otherwise rely on `*_read_to_isoform.tsv` for counting.
 - SL-supported junction-mode 5' merge controls default to `--sl-partial-5prime-offset 15`, `--sl-same-junction-5prime-offset 25`, `--sl-5prime-cluster-offset 15`, and `--sl-5prime-min-support 2`.
-- Supported same-junction 3' terminal clusters are retained as isoforms with `--same-junction-3prime-offset 50`, `--3prime-min-support 5`, and a default `--3prime-cluster-offset` equal to the active junction correction offset.
-- `--max-reads-per-gene 5000` (runtime- and memory-bounded cap; set `0` to disable). This lower default protects high-expression, single-exon loci such as mitochondrial `cox1`, whose diverse read endpoints can otherwise drive near-quadratic merge work. With the default 500-read merge batch it admits at most ten input batches per gene. Counts/usage tables are scaled when downsampling occurs. If an actually downsampled gene shares a molecule ID with another selected gene, final flow/count-only processing fails before publishing merged abundance outputs because independent per-gene reservoirs cannot preserve cross-gene candidate probabilities. Disable the cap or exclude every affected gene from downsampling.
+- Supported same-junction 3' terminal clusters are retained as isoforms with `--same-junction-3prime-offset 50`, `--3prime-min-support 5`, and a default `--3prime-cluster-offset` equal to the active junction correction offset. A cluster is a pile of reads, compared by where most of them end ([end sites](behavior/cluster.md#junction-mode-end-sites)), and its isoform ends there.
+- `--max-reads-per-gene 5000` (runtime- and memory-bounded cap; set `0` to disable). This lower default protects high-expression, single-exon loci such as mitochondrial `cox1`, whose diverse read endpoints can otherwise drive near-quadratic merge work. With the default 500-read merge batch it admits at most ten input batches per gene. Every read of a gene over the cap is equally likely to be sampled, wherever it lies in the gene, and `--downsample-seed` changes which reads are. Counts/usage tables are scaled when downsampling occurs. If an actually downsampled gene shares a molecule ID with another selected gene, final flow/count-only processing fails before publishing merged abundance outputs because independent per-gene reservoirs cannot preserve cross-gene candidate probabilities. Disable the cap or exclude every affected gene from downsampling.
 - `--invalid-read-policy skip`: exclude only an individual malformed read track or a track with an empty read ID and continue with the valid tracks. Use `--invalid-read-policy fail` for strict read parsing.
 
 Overlap-mode example:
@@ -160,6 +224,8 @@ Under `--output-root`:
 - `sample_isoform.bed`, `sample_unused.bed`
 - `sample_read_to_isoform.tsv`
 - `sample_read_to_isoform.unique.tsv` (unique assignment mode; selected mapping used for final counts)
+- `sample_unassigned_reads.tsv` (unique assignment mode; clustered reads that fit no isoform, with the reason for each)
+- `sample_shared_reads.tsv` (unique assignment mode; assigned reads that fit several isoforms equally well and were shared among them)
 - `sample_unique_assignment.provenance.tsv` (unique mode; effective junction tolerance and one-to-one/no-collapse matching policy)
 - `sample_isoform_count.csv`
 - `sample_desc.txt`, `sample_class4.txt`, `sample_class12.txt`, `sample_fusion.txt`
@@ -283,7 +349,12 @@ current pointer before core outputs can change; if the modification stage then
 fails, surviving flat files are stale and downstream site-summary/contrast
 commands reject them. Historical generation directories remain for audit.
 The same aggregation can be run standalone with `trackcluster mod-aggregate`
-when clustering/counting is already complete.
+when clustering/counting is already complete. The stage inside `flow` uses
+every assigned read, including reads that fit several isoforms equally well
+and were shared among them. To compare modification between isoforms on reads
+known to come from each, run `mod-aggregate` on a mapping without the reads in
+`<prefix>_shared_reads.tsv`; see
+[reads shared among isoforms](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv).
 
 V1 requires exact unique assignment and keeps caller/model/chemistry strata
 separate. Missing or unknown observations are not silently classified as
@@ -370,13 +441,16 @@ loosen either preparation overlap threshold. Snapshot hashes and these
 conditions are checked. Add the modification options again if this comparison
 also needs modification results. For recounting existing discovery, use
 `flow-gene --count-only` with the same reference, output root, prefix and sample
-manifest; discovery defaults are restored from selection provenance.
+manifest; discovery defaults are restored from selection provenance. The two
+unique-assignment offsets are not: repeat them if the run was given any.
 
 Clustering has one effective worker. The default 5,000-read cap still applies
-unless explicitly disabled. Cross-gene sharing can yield different counts from
-full-reference flow, and a single-gene reference cannot diagnose cross-gene
-fusion. The reported 5'/3' overhangs are geometric diagnostics, not contamination
-rates. Reads from nested genes can remain entirely within the target span.
+unless explicitly disabled. A single-gene reference selects every read that
+passes the span or exon test for the target, including reads that
+full-reference flow gives to an
+overlapping or nested gene they match better, so counts can differ from
+full-reference flow. It also cannot diagnose cross-gene fusion. The reported
+5'/3' overhangs are geometric diagnostics, not contamination rates. Reads from nested genes can remain entirely within the target span.
 For isolated genes, comparisons to full flow should use the same gene label
 and disable sampling; reservoir sampling also depends on input ordering.
 
@@ -406,10 +480,66 @@ This manual batched workflow is for `clusterj`. There is currently no separate `
 `preparedir` creates a "run folder" that mirrors the legacy Python pipeline's layout:
 
 - Deduplicate reads by read name (keeps the read with the longest total exon length).
-- Assign each read to one or more genes by span overlap against reference transcripts (strand-aware).
+- Assign each read to one gene (strand-aware; see below).
 - Split reads and reference records into one folder per gene.
 
 This bounds the clustering problem to gene-sized chunks (huge speed/memory win).
+
+#### How a read's gene is chosen
+
+A gene is a candidate for a read when one of its reference transcripts, on the
+same strand, passes either test:
+
+- **Span test.** The genomic spans overlap by at least `--fraction-read` of the
+  read span and `--fraction-ref` of the transcript span.
+- **Exon test.** At least half of the read's exonic bases lie in the
+  transcript's exons.
+
+The span test counts introns, so on its own it rejects any read that is short
+next to a long gene: with the default `--fraction-ref 0.05`, a read in the last
+exon of a 40 kb gene needs a 2 kb span. Such reads are mostly 3' fragments, which
+are common in direct RNA data. Releases up to 0.3.2 used the span test alone, so
+these reads were left in `_novel.bed`, were not counted, and could be reported
+by `--find-novel-genes` as a gene inside the annotated exon. The exon test
+admits them whatever the gene's length. It has no option; the span fractions
+keep their meaning for reads that lie mostly outside annotated exons. A read
+with no exonic base in the gene, such as a read inside an intron, passes
+neither test in a long gene and remains unmatched.
+
+Matching a short read to a gene does not say which isoform it came from. A
+fragment inside the last exon fits every isoform that has that exon. Such
+reads are shared among those isoforms; see
+[how a read's isoform is chosen](#how-a-reads-isoform-is-chosen).
+
+Neither test can separate a gene nested in a host gene, or two overlapping
+same-strand genes, so a read with several candidates goes to the gene whose
+annotation it matches best. The candidates are narrowed in this order:
+
+1. Keep the genes with the most read splice sites within 10 bp of one of their
+   annotated splice sites.
+2. Drop a gene whose annotated exons cover clearly less of the read than the
+   best remaining gene: less by more than one fifth of the read's exonic
+   length. Smaller differences are ignored, because annotated transcript ends
+   are approximate and a read of a small gene inside a larger gene's exon
+   usually overhangs the small gene by a few bases.
+3. Keep the gene with the nearest annotated transcript 3' end, then the
+   nearest 5' end. Reads are anchored at the poly(A) site, so the 3' end is
+   the stronger evidence. Unstranded records use the sum of both distances.
+4. Keep the gene with the most exonic overlap.
+5. Take the smaller gene ID, for genes whose annotation is indistinguishable.
+
+Every molecule is therefore clustered and counted in exactly one gene folder.
+Releases up to 0.3.2 copied such a read into every overlapping gene, which
+divided its count and could report its structure as a novel isoform of the
+neighbour. The preparation log reports `multi_gene_reads` (reads that had
+several candidates) and `gene_id_ties` (those decided by rule 5). A gene that
+receives no read gets no folder. `trackcluster addgene` is unchanged and still
+labels a read with every overlapping gene.
+
+Some molecules cannot be attributed from structure. A 5'-truncated read that
+lies only in exons shared by two genes fits both, and rule 3 gives every such
+read to the gene whose annotated start is nearer. The choice is reproducible,
+but it is not an estimate of how the two genes share those reads.
 
 #### Command
 
@@ -449,13 +579,16 @@ commit marker. If a late filesystem error leaves that file empty, rerun
 `clusterj_batch` runs junction-mode clustering for an authoritative gene selection. When preparation is inline, that selection is the just-prepared generation; otherwise `--gene-list` is required and contains one biological gene ID per line. Repeatable `--downsample-gene` values are biological IDs too; neither option accepts encoded directory keys. Arbitrary directory discovery is intentionally disabled so stale gene folders from an earlier preparation are never selected silently.
 If you plan to run `trackcluster count --output-root` afterwards, write the batch outputs back into the prepared root so each `<gene-path-key>/` folder still contains `<gene-path-key>_nano.bed`, the key-named per-gene isoform BED, and `<gene-path-key>_read_to_isoform.tsv`. A separate output root is fine for manual concatenation, but it is not a complete per-gene count root unless you also copy the prepared gene inputs.
 
+Blocks of a read or reference isoform that abut are read as one exon: the point where they meet is not a splice junction ([rule](behavior/cluster.md#junction-mode-exons-written-as-several-blocks)).
 Internally, 5' truncation collapsing uses a junction-suffix index to avoid quadratic scans on large loci.
-Low-support splice-junction sites are corrected before merging with `--junction-correction-offset` and `--junction-correction-min-support`.
+A read is a 5'-truncated copy only when it starts inside the exon of its first splice junction; enough reads that start together before that exon are an isoform of their own ([rule](behavior/cluster.md#junction-mode-alternative-starts)).
+Low-support splice-junction sites are corrected before merging with `--junction-correction-offset` and `--junction-correction-min-support`, each to the nearest supported site of its own kind, intron start or intron end ([rule](behavior/cluster.md#which-site-a-boundary-is-corrected-to)); a read with a site that has none within the offset goes to `*_unused.bed` and is not counted. An intron that is rare next to a better-supported one within the offset is corrected to it as well, and an intron carried by at least the minimum support of reads makes its own isoform even a few bases from another ([rule](behavior/cluster.md#introns-a-few-bases-apart)).
 Supported alternative SL 5' clusters can be protected from merging with the separate `--sl-*` terminal controls exposed by `trackcluster clusterj`, `trackcluster flow`, and `clusterj_batch`; pass a non-negative `--sw-score` such as `11` when BED score should be used as valid SL/SW 5' evidence.
 Supported same-junction 3' terminal clusters can be protected with `--same-junction-3prime-offset`, `--3prime-cluster-offset`, and `--3prime-min-support`.
 Use `--platform-preset rna002` for RNA002 reads (junction offset `15`; SL 5' offsets `20/25/20`; 3' cluster offset `15`) and `--platform-preset rna004` for RNA004 reads (conservative defaults: junction offset `10`; SL 5' offsets `15/25/15`; 3' cluster offset `10`). Explicit junction correction, SL, and 3' options override the preset.
 SL evidence is optional; reads without SL information still use junction correction and normal 5' truncation collapsing, but they are not protected by the SL-cluster rules. For no-SL human data, keep the junction-mode default `--sw-score -1`.
 Same-junction 3' retention is independent of SL evidence and is strand-aware. On the minus strand the biological 3' end lies on the lower-coordinate side, but an early stop truncates that side and therefore has a higher `tx_start` than the full-length isoform. Counting defaults to `--assignment-mode unique`, so each read contributes to only the closest compatible catalog isoform; retained 3' early-stop reads therefore count to the closer terminal isoform instead of a longer same-junction reference. Pass `--assignment-mode fractional` for compatibility with split multi-mapped counts from the mapping file.
+After merging, each isoform made from reads takes the 5' and 3' ends most of its full-length reads share, not the ends of its longest read; reference isoforms keep their annotated ends, an end kept apart by SL or 3' support lies where most reads of its [site](behavior/cluster.md#junction-mode-end-sites) end, and isoforms with the same junctions that neither end tells apart become one ([rule](behavior/cluster.md#junction-mode-isoform-ends)).
 
 For each gene, it writes:
 
@@ -531,10 +664,164 @@ expected results, and [fixed-catalog assignment rules](CLI.md#fixed-catalog-assi
 for scoring and tie-breaking. `--reference` is optional in this mode.
 
 `trackcluster count --output-root` reuses the same per-gene count boundary as `flow --count-only`.
+Both use the `--unique-assignment-junction-offset` and
+`--unique-assignment-3prime-offset` recorded for the run, unless they are given.
 In unique assignment mode, each `<gene-path-key>/` folder is counted using its
 own `<gene-path-key>_nano.bed`, key-named per-gene isoform BED, and
 `<gene-path-key>_read_to_isoform.tsv`; retained-intron searches do not cross
 between gene folders.
+
+### How a read's isoform is chosen
+
+This applies to discovery runs (`flow`, `flow-gene`, `count --output-root`,
+and `count`/`count-multi` with a read-to-isoform mapping) in unique mode. A
+given catalog counted with `--assign-against-catalog` uses the
+[fixed-catalog rules](CLI.md#fixed-catalog-assignment-rules) instead.
+
+A clustered read is first limited to the isoforms of its gene that it is
+compatible with: every splice junction of the read is one of the isoform's,
+and no read exon covers an intron the read does not splice. A read without
+junctions must lie in the isoform's last exon. Read ends are not exact, so an
+end may run up to `--unique-assignment-junction-offset` bases (15) into an
+intron. A read without junctions may run past the transcript's 3' end by
+`--same-junction-3prime-offset` bases (50): an isoform ends where most of its
+reads end, and clustering takes the reads of one end to scatter that far. The
+distance is the one each gene was clustered with, so a recount needs no
+option. Standalone `count` and `count-multi` have no record of how the
+isoforms were clustered: give them the `--same-junction-3prime-offset` and
+`--sw-score` that clustering used, unless those are 50 and no SL cutoff.
+Against an isoform without introns, running further is not a conflict: such an
+isoform has its ends from a vote of its reads, and its longest read can end
+further out. The bases beyond the distance count against the isoform like an
+overhang into an intron (step 2 below), so the read goes to another isoform
+that it fits without them. A read written as several blocks that abut has no
+junction and is judged by its whole span. A read compatible with no isoform is
+listed in `<prefix>_unassigned_reads.tsv`.
+
+Where one compatible isoform retains an intron that another splices, a read
+that reaches the intron and does not run through either of its boundaries
+goes to the isoform that splices it. A read that never reaches the intron
+shows neither form of it and keeps both
+([rule](FORMATS.md#clustered-reads-that-fit-no-isoform-prefix_unassigned_readstsv)).
+
+The compatible isoforms are then narrowed by what the read shows:
+
+1. Fewest unmatched splice junctions, then the smallest total distance
+   between the read's splice sites and the isoform's. A read spliced exactly
+   like one isoform does not go to another whose site is a few bases away.
+2. The shortest overhang into an intron: an isoform the read fits without
+   any overhang, then the one its ends reach least far into. This is weighed
+   after the splice sites. A read end a base or two inside an intron is
+   usually where the aligner left the read's last bases, and says less than a
+   splice site the read shows. A read that carries every splice site of one
+   isoform therefore stays with it, and does not go to an isoform that merely
+   has no intron where the read ends.
+3. The nearest 3' end. 3' ends within `--unique-assignment-3prime-offset`
+   bases (30) of the nearest count as the same end. Read ends scatter around a
+   poly(A) site, and an isoform whose 3' end was set by a few reads would
+   otherwise draw the reads that end near it away from the other isoforms
+   ending at that site. The offset stays below the 50 bases by which
+   clustering requires two 3' ends of one splice chain to differ
+   (`--same-junction-3prime-offset`), so isoforms kept apart for their 3' ends
+   are still told apart.
+4. The read must not run past the isoform's 5' end, with
+   `--unique-assignment-junction-offset` as the tolerance.
+
+A read shorter than an isoform at the 5' end is not held against that isoform.
+Most long reads are truncated there, so where a read stops says little about
+where its transcript started.
+
+Many reads still fit several isoforms equally well: a fragment of the last
+two exons fits every isoform that ends with them. Those reads are **shared in
+proportion to isoform abundance**. Abundance is the number of reads an isoform
+receives, so the two are solved together, by expectation-maximisation from
+equal starting abundances, carried on until the abundances no longer change.
+In effect the reads that can tell isoforms apart decide how the reads that
+cannot are divided. An isoform no read identifies ends with no shared reads
+either.
+
+Two more rules complete this:
+
+- **Complete reads.** A read that reaches an isoform's 5' end (within
+  `--unique-assignment-junction-offset`) counts 50 times as much for that
+  isoform as for a longer one it would be a fragment of. The isoform therefore
+  keeps the reads that begin at its start when they are more than 1 in 50 of
+  the reads that reach that start. A pile-up of read starts supports an isoform
+  starting there. A single read that happens to stop near an annotated start
+  does so only when fewer than about 25 reads reach it. The weight comes from a
+  measurement: on direct RNA reads of EEF2, 82% of the complete reads begin
+  within 15 bases of the start, and about 1 read in 125 that reach a stretch of
+  31 bases elsewhere stops in it, which is 100 to 1. Some stretches stop twice
+  as many, so the weight is half that
+  ([measurement](../tests/independent/simulated_reads_v1/README.md#the-weight-of-a-complete-read-and-what-it-costs)).
+  With `--sw-score` set, a read whose BED score is
+  above the cutoff carries SL evidence, as in clustering, and is kept with an
+  isoform starting at its 5' end outright.
+- **Isoforms no read tells apart** fit exactly the same reads. Dividing reads
+  between them would scatter single reads over isoforms without evidence for
+  more than one, so one receives them all: the one the reads were clustered
+  with, then the one with the nearest ends, then the smaller ID.
+
+Each read still receives exactly one isoform, so the reads that fit one set of
+isoforms are divided into whole reads: every isoform takes the whole reads of
+its share, and the reads left over go to the largest remainders. Isoforms with
+equal shares have equal remainders, and they can meet in several such groups
+of reads. The read left over between them goes to the isoform that has so far
+received less than its share, so the odd reads go to them in turn: two
+isoforms that share 7, 5 and 3 reads alike take 8 and 7 of the 15, not 9 and
+6. A tie that is still left goes to the isoform more of the group's reads
+were clustered with, then to the one that begins further 5'.
+
+Among reads that fit the same set of isoforms, which read goes to which
+isoform is arbitrary but fixed: the reads are taken in a pseudo-random order
+derived from the read ID, so every sample gets its share and reruns give the
+same file. The division goes neither by genomic position nor by isoform ID,
+which holds the coordinates of an isoform made from reads, so a gene and its
+mirror image on the other strand are divided alike. The log reports how many
+reads were shared, and `<prefix>_shared_reads.tsv` lists them. Before this
+rule, such a read went to the isoform with the smallest summed end distance,
+which is the shortest compatible isoform, and differences of a few bases
+decided.
+
+Limits to keep in mind:
+
+- Shares come from the pooled reads of the run. A sample whose isoform usage
+  differs from the pool is pulled towards the pooled shares for its shared
+  reads; reads that identify an isoform are unaffected.
+- An isoform that differs from a longer one only by starting later receives
+  reads only when reads pile up at its start: more than 1 in 50 of the reads
+  that reach it. This fails in both directions. An expressed isoform with
+  fewer reads than that at its start is counted with none. And an annotated
+  isoform that is not expressed can be counted with a few reads: copies of the
+  EEF2 transcript that start later, added to the reference one at a time, were
+  given 0 to 24 of 18,911 reads. Where fewer than about 25 reads reach the
+  start of such an isoform, it is counted with a single read that happens to
+  stop there, which a stretch of 31 bases does to about 1 read in 125. A few
+  reads on an isoform that only starts later do not show that it is expressed.
+- Sharing by abundance assumes that a read of a long isoform is as likely to
+  stop within a given distance of the 3' end as a read of a short one. On
+  direct RNA reads of three human genes and of unc-52 this holds to a first
+  approximation: reads break 0.19 to 0.27 times per 1,000 bases whether the
+  transcript is 1.4 or 8 kb long, and the share of reads read to the start
+  falls with transcript length as one rate predicts
+  ([measurement](../tests/independent/simulated_reads_v1/README.md#which-model-real-reads-follow)).
+  If truncated reads instead started anywhere along the transcript with equal
+  chance, a short isoform that is part of a longer one would be under-counted:
+  on [simulated reads](../tests/independent/simulated_reads_v1/README.md#what-the-scores-show-now)
+  one such isoform is counted with 325 of its 635 reads in that case, and with
+  559 of 640 under the assumed model.
+- A read counts as complete for an isoform when it begins within
+  `--unique-assignment-junction-offset` bases (15) of the isoform's 5' end.
+  Direct RNA reads begin short of the true start: complete reads begin 9 to 20
+  bases inside the annotated 5' end of EEF2 and 17 to 38 bases inside that of
+  RPL4. An annotated isoform whose reads begin further inside than the offset
+  gets no extra weight for them. An isoform built from reads starts where its
+  reads begin and is not affected.
+- A shared read carries no evidence for the isoform it was given. Keep shared
+  reads in counts, but consider leaving them out when comparing a per-read
+  measurement such as poly(A) length or modification between isoforms;
+  [`<prefix>_shared_reads.tsv`](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv)
+  lists them and shows how.
 
 ```bash
 trackcluster count \
@@ -574,6 +861,8 @@ The aggregate count for each isoform is the sum of the corresponding row in `sam
 Critical requirement: isoforms must have gene names for per-gene comparisons.
 
 If you used `preparedir` + `clusterj_batch`, gene names are naturally assigned within the per-gene workflow.
+
+Blocks of an isoform or reference that abut are read as one exon ([rule](behavior/desc.md#exons-written-as-several-blocks)).
 
 ```bash
 trackcluster desc \

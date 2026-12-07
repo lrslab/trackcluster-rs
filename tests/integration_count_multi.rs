@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{assert_success, TestDir};
+use common::{assert_success, clustering_options, TestDir};
 
 fn repo_path(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
@@ -247,4 +247,76 @@ fn count_multi_rejects_a_generated_output_that_aliases_an_input() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("refer to the same file"));
     assert_eq!(fs::read(&isoforms).unwrap(), original);
+}
+
+#[test]
+fn count_multi_takes_the_options_the_isoforms_were_clustered_with() {
+    for option in clustering_options() {
+        let dir = fresh_temp_dir("count_multi_clustering_option");
+        fs::write(dir.join("ref.bed"), &option.reference).unwrap();
+        fs::write(dir.join("reads.bed"), &option.reads).unwrap();
+        fs::write(dir.join("samples.tsv"), "sample\treads\nS1\treads.bed\n").unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+                .current_dir(&*dir)
+                .args(args)
+                .args(["--manifest", "samples.tsv", "--reference", "ref.bed"])
+                .output()
+                .unwrap();
+            assert_success(&output, &format!("{args:?}"));
+        };
+        let given = [option.name, option.value];
+        run(&[
+            &["flow", "--output-root", "pooled", "--prefix", "p"][..],
+            &given,
+        ]
+        .concat());
+
+        let count = |out: &str, given: &[&str]| -> Vec<String> {
+            let isoform = ["count-multi", "--isoform", "pooled/p_isoform.bed"];
+            run(&[&isoform[..], &["--out", out], given].concat());
+            fs::read_to_string(dir.join(format!("{out}.isoform_counts.matrix.tsv")))
+                .unwrap()
+                .lines()
+                .skip(1)
+                .map(|line| line.rsplit('\t').next().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(count("without", &[]), option.counts_without);
+        assert_eq!(count("with", &given), option.counts_with);
+        let provenance =
+            fs::read_to_string(dir.join("with.unique_assignment.provenance.tsv")).unwrap();
+        assert!(
+            provenance.lines().any(|row| row == option.provenance),
+            "{provenance}"
+        );
+    }
+}
+
+#[test]
+fn count_multi_refuses_clustering_options_it_would_ignore() {
+    let modes = [
+        ("--assign-against-catalog", "cannot be used with"),
+        (
+            "--assignment-mode fractional",
+            "require --assignment-mode unique",
+        ),
+    ];
+    for option in clustering_options() {
+        for (mode, reason) in modes {
+            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+                .args(["count-multi", "--manifest", "m", "--reference", "r"])
+                .args(["--isoform", "i", "--out", "o"])
+                .args(mode.split(' '))
+                .args([option.name, option.value])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{mode:?} {}", option.name);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(option.name) && stderr.contains(reason),
+                "{stderr}"
+            );
+        }
+    }
 }

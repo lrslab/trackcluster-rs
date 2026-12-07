@@ -26,7 +26,7 @@ struct Args {
     #[arg(long = "prepare-fraction-read", default_value_t = 0.01, allow_hyphen_values = true, value_parser = trackcluster_rs::config::parse_unit_fraction)]
     prepare_fraction_read: f64,
 
-    /// Prepare step: minimum fraction of reference span overlapping a read span
+    /// Prepare step: minimum fraction of reference span overlapping a read span; a read with at least half of its exonic bases in the transcript's exons matches whatever this fraction is
     #[arg(long = "prepare-fraction-ref", default_value_t = 0.05, allow_hyphen_values = true, value_parser = trackcluster_rs::config::parse_unit_fraction)]
     prepare_fraction_ref: f64,
 
@@ -90,7 +90,8 @@ struct Args {
     #[arg(long = "sl-5prime-min-support", allow_hyphen_values = true, value_parser = trackcluster_rs::config::parse_minimum_support)]
     sl_5prime_min_support: Option<usize>,
 
-    /// Same-junction biological 3' offset tolerated for merging.
+    /// Same-junction biological 3' offset tolerated for merging; a read without introns
+    /// may run this far past an isoform's 3' end.
     #[arg(long = "same-junction-3prime-offset", allow_hyphen_values = true, value_parser = trackcluster_rs::config::parse_base_pair_offset)]
     same_junction_3prime_offset: Option<u32>,
 

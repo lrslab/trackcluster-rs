@@ -19,6 +19,11 @@
 # OS
 .DS_Store
 
+# Python bytecode of the helper scripts (tests/independent, scripts). Untracked files
+# that are not ignored enter the build's source fingerprint.
+__pycache__/
+*.pyc
+
 # Local temp outputs (trackcluster runs)
 /todo*.md
 /tmp/

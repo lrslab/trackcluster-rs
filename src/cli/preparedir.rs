@@ -24,7 +24,7 @@ pub struct Args {
     #[arg(long = "fraction-read", default_value_t = 0.01, allow_hyphen_values = true, value_parser = crate::config::parse_unit_fraction)]
     pub fraction_read: f64,
 
-    /// Minimum fraction of reference span overlapping a read span
+    /// Minimum fraction of reference span overlapping a read span; a read with at least half of its exonic bases in the transcript's exons matches whatever this fraction is
     #[arg(long = "fraction-ref", default_value_t = 0.05, allow_hyphen_values = true, value_parser = crate::config::parse_unit_fraction)]
     pub fraction_ref: f64,
 
@@ -39,19 +39,18 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         &args.reference,
         &args.output_root,
         &args.prefix,
-        AddGeneOpts {
-            fraction_read: args.fraction_read,
-            fraction_ref: args.fraction_ref,
-        },
+        AddGeneOpts::for_reads(args.fraction_read, args.fraction_ref),
         args.invalid_read_policy,
     )?;
 
     eprintln!(
-        "preparedir: output_root={:?} genes={} dedup_reads={} novel_reads={} rejected_read_tracks={} rejected_reads={:?}",
+        "preparedir: output_root={:?} genes={} dedup_reads={} novel_reads={} multi_gene_reads={} gene_id_ties={} rejected_read_tracks={} rejected_reads={:?}",
         args.output_root,
         res.genes.len(),
         res.dedup_reads,
         res.novel_reads,
+        res.multi_gene_reads,
+        res.gene_id_ties,
         res.rejected_read_tracks,
         res.rejected_reads_path
     );

@@ -155,7 +155,15 @@ fn clusterj_cli_retains_supported_three_prime_end_with_a_singleton_intermediate(
                 assert_eq!(pairs, [&format!("alt{index}\t{}", alt.name)]);
             }
             if bridge {
-                assert!(mapping.contains(&"singleton\tref".to_owned()));
+                // The singleton ends 30 bases past the five and 170 before the
+                // annotated end: at the edge of their pile, so it is one of its reads.
+                // While each read was judged by the reads around its own end it was
+                // an unsupported end and went to the reference.
+                let pairs: Vec<_> = mapping
+                    .iter()
+                    .filter(|line| line.starts_with("singleton\t"))
+                    .collect();
+                assert_eq!(pairs, [&format!("singleton\t{}", alt.name)]);
             }
             assert!(normalized_lines(&out.with_extension("unused.bed")).is_empty());
         }

@@ -25,6 +25,13 @@ priority are defined in [`behavior/desc.md`](behavior/desc.md).
 - `_fusion.txt`: `isoform_id`, `gene_ids`
 - `_class12.txt`: `isoform_id`, `class`
 
+An isoform of a gene found by `flow --find-novel-genes` has no reference to be
+compared with. It is written with `reference_id` `none`, class4 `no_reference`
+and class12 `novel_gene`; these values appear only when that option is used.
+`_class12.txt` does not hold every catalog isoform: one that is no Figure 2
+event is left out, and `flow` logs how many isoforms and reads that concerns
+([details](behavior/desc.md#isoforms-without-a-class12-row)).
+
 The Rust rewrite primarily works with BED12 and bigGenePred-like files.
 
 ## BED coordinate conventions
@@ -81,7 +88,9 @@ including repeated query names.
 This Rust rewrite follows the legacy TrackCluster convention of storing a gene name in an extra field:
 - Gene name lives at **extra field index 5** (0-based within `extra_fields`).
 - Unassigned is `none`.
-- Multi-gene values are joined with `||` (example: `GENE1||GENE2`).
+- Multi-gene values are joined with `||` (example: `GENE1||GENE2`). They occur in
+  reference annotations and in `addgene` output; reads prepared into a gene
+  folder always carry that single gene.
 
 ### Biological gene IDs and filesystem keys
 
@@ -137,7 +146,8 @@ Prefer `trackcluster count --output-root <out> --prefix <prefix>` for per-gene
 outputs; it keeps unique assignment and retained-intron checks gene-local.
 The legacy standalone BED mode can take `--read-to-isoform` or auto-discover a
 neighboring mapping, with the supplied merged input as its scope. These recount
-modes default to selecting one closest compatible candidate per read; use
+modes default to one isoform per read, chosen as described under
+[how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen); use
 `--assignment-mode fractional` to split a molecule across mapped candidates.
 
 For a supplied catalog and fresh read assignment, use `count` or `count-multi`
@@ -151,6 +161,109 @@ round-trip unchanged; empty fields, tabs within a field, and embedded line
 breaks are invalid.
 
 In `flow` unique assignment mode, `<prefix>_read_to_isoform.tsv` remains the raw merged mapping from per-gene clustering. The selected mapping actually used for final counts is written separately as `<prefix>_read_to_isoform.unique.tsv`; use that file when auditing or reproducing unique-mode counts. `<prefix>_unique_assignment.provenance.tsv` records the effective junction tolerance, ordered one-to-one matcher, and explicit no-collapse policy for microfeatures.
+
+A read in the unique mapping either fits its isoform better than any other, or
+fits several equally well and was given one of them by share; see
+[how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen). The
+mapping does not distinguish the two cases;
+[`<prefix>_shared_reads.tsv`](#reads-shared-among-isoforms-prefix_shared_readstsv)
+lists the second kind.
+
+### Clustered reads that fit no isoform (`<prefix>_unassigned_reads.tsv`)
+
+Unique assignment counts a read only for an isoform it is compatible with:
+every read junction must be one of the isoform's, and no read exon may cover an
+intron the read does not splice. Clustering is more permissive, so a clustered
+read can fit none of its gene's isoforms. Such a read gets no count and is
+listed here, once, instead of disappearing between `<prefix>_read_to_isoform.tsv`
+and `<prefix>_read_to_isoform.unique.tsv`. The two unique-mode files together
+cover every clustered read.
+
+The report is a headered TSV with the columns of the
+[fixed-catalog report](#selected-mapping-and-unassigned-reads):
+
+```tsv
+read_id	gene	reason
+```
+
+Rows follow the gene order of the unique mapping and are sorted by read ID
+within a gene. A header-only file means every clustered read was assigned. The
+file is written in unique mode only; fractional mode removes it.
+
+| `reason` | Conflict with the isoforms the read was clustered with |
+| --- | --- |
+| `starts_in_intron` | The read's 5' exon begins inside an intron, farther from the exon than the junction offset, and too few reads start there with it to be a [start of their own](behavior/cluster.md#junction-mode-alternative-starts): most likely an unspliced or broken molecule |
+| `exon_in_intron` | A read exon covers part of an intron elsewhere, for example at the 3' end |
+| `retains_intron` | A read exon spans a whole intron and no isoform retains that intron. Enough reads that run through the intron of their first splice junction together make an isoform; see the link above |
+| `not_in_terminal_exon` | A single-exon read is not inside the 3' terminal exon of a spliced isoform, or runs past the transcript's 3' end by more than the distance within which clustering takes 3' ends to be the same end (`--same-junction-3prime-offset`). An isoform without introns is not refused for that: the read goes to another isoform when one fits it better |
+| `junction_mismatch` | A read junction is farther than the junction offset from the isoform's. Clustering can move a splice site by up to the correction offset plus the same-junction offset (20 bp by default), more than the default assignment offset of 15 |
+| `no_exon_overlap` | The read shares no exonic base, chromosome, strand or gene with the isoform |
+
+A read clustered with several isoforms reports its mildest conflict, in the
+order of the table. These rules keep ordinary reads out of this report:
+
+- A read end reaching at most `--unique-assignment-junction-offset` bases into
+  an intron counts as ending at the exon boundary. Aligners often place the
+  last few bases of a truncated read in the neighbouring intron instead of
+  across the splice junction. The overhang does not choose the isoform ahead
+  of the read's splice sites: among isoforms whose splice sites fit the read
+  equally well, one the read fits without such an overhang is preferred, then
+  the one with the shortest overhang
+  ([order](PIPELINE.md#how-a-reads-isoform-is-chosen)).
+- A read without junctions may also end up to the same number of bases past
+  the transcript's 3' end. Read ends scatter around a poly(A) site, so about
+  half of the reads at an annotated end run a few bases past it.
+- A read that reaches an isoform's retained intron without showing it is
+  assigned to an isoform that splices that intron, when one fits. When no
+  fitting isoform splices it, the read stays with the retaining isoform. A read
+  that never reaches the intron shows neither form of it, so it is shared
+  among the isoforms it fits, retaining or not; this is the case for a read in
+  a shared last exon, and for a read in the part of a long 3' UTR that lies
+  past the intron.
+
+### Reads shared among isoforms (`<prefix>_shared_reads.tsv`)
+
+Many reads fit several isoforms of their gene equally well: a fragment of the
+last two exons fits every isoform that ends with them. Unique assignment
+shares those reads among the isoforms in proportion to isoform abundance (see
+[how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen)).
+Each still gets one isoform and one count, but the read itself carries no
+evidence for that isoform over the others. This file lists every such read, so
+that an analysis of single reads can leave them out:
+
+```tsv
+read_id	gene	isoform_id	isoforms_fit
+```
+
+| Column | Meaning |
+| --- | --- |
+| `read_id` | The read, as in `<prefix>_read_to_isoform.unique.tsv` |
+| `gene` | The gene the read was prepared into |
+| `isoform_id` | The isoform the read was given; the same as in the unique mapping |
+| `isoforms_fit` | How many isoforms the read fits equally well, including that one (2 or more) |
+
+Every read of the unique mapping that is absent from this file fits its isoform
+better than any other. Rows follow the gene order of the unique mapping and are
+sorted by read ID within a gene. A header-only file means no read was shared.
+The file is written in unique mode only; fractional mode removes it.
+
+Counts and usage should include the shared reads: leaving them out would bias
+abundance towards isoforms that are easy to identify. Per-read measurements
+compared between isoforms are different. A shared read given to one isoform may
+come from another, so including it mixes the isoforms and shrinks any
+difference between them. For poly(A) length or modification by isoform, a
+mapping without the shared reads compares only reads known to come from each
+isoform, at the cost of fewer reads:
+
+```bash
+awk -F'\t' 'NR == FNR { if (FNR > 1) shared[$1]; next } !($1 in shared)' \
+  out/sample_shared_reads.tsv out/sample_read_to_isoform.unique.tsv \
+  > out/sample_read_to_isoform.identified.tsv
+```
+
+Pass the result as `--read-to-isoform` to `polya-aggregate` or `mod-aggregate`.
+The poly(A) and modification stages run inside `flow` use every assigned read.
+Isoforms that only shared reads reach have no rows in the filtered mapping.
 
 ## Fixed-catalog counting outputs
 
@@ -269,7 +382,8 @@ for scoring and candidate eligibility.
 - Novel isoforms use `tc_novel_v1:<gene-hex>:<chromosome-hex>:<strand>:<exons>`.
   This is a lossless structural namespace, not a representative read name or a
   truncated hash, so distinct `(gene, chromosome, strand, exon-chain)` tuples
-  cannot silently collide.
+  cannot silently collide. In junction mode the first and last exon boundaries
+  are the isoform's [voted ends](behavior/cluster.md#junction-mode-isoform-ends).
 - Catalog IDs are validated globally before a merged catalog is atomically
   published and again at counting boundaries.
 - A read ID is an abundance **molecule ID**. Multiple BED rows with that ID are
@@ -322,8 +436,8 @@ contents (but not the schema or category definitions) of classification outputs.
 `flow` and `clusterj_batch` publish schema-versioned JSON completion manifests in each gene
 directory. Source-aware tool identity uses manifest schema version 3; older per-gene manifests are
 rebuilt rather than reused. The manifest has `status: "complete"`, a request fingerprint, input SHA-256 hashes,
-effective options (including invalid-read policy, assignment mode, and unique-assignment junction
-tolerance), package version, Git commit, deterministic source fingerprint, the per-gene seed, and
+effective options (including invalid-read policy, assignment mode, and the unique-assignment
+junction and 3' offsets), package version, Git commit, deterministic source fingerprint, the per-gene seed, and
 output SHA-256 hashes, byte sizes, and record counts. Clean Git checkouts use
 `clean`. Cargo package builds and dirty source checkouts use a SHA-256
 fingerprint of the actual build-source snapshot; rebuilding after editing an
@@ -442,6 +556,56 @@ Emitted only in unique assignment mode. The table records the effective
 `unique_assignment_junction_offset` and the one-molecule/one-isoform matching
 policy used to generate the count tables. Fractional mode removes a stale
 unique-mode provenance file when the same output prefix is rerun successfully.
+
+When clustered reads are assigned (`flow`, `count --output-root`, and
+standalone `count` / `count-multi` with a mapping), further rows record the
+compatibility policy described under
+[clustered reads that fit no isoform](#clustered-reads-that-fit-no-isoform-prefix_unassigned_readstsv)
+and the choice among compatible isoforms described under
+[how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen):
+
+```tsv
+read_end_intron_overhang	tolerated_within_junction_offset
+read_without_introns_past_three_prime_end	tolerated_within_same_junction_three_prime_offset
+same_junction_three_prime_offset	50
+unshown_retention	allowed_when_not_reached_or_no_fitting_isoform_splices_the_intron
+reads_fitting_no_isoform	reported_not_counted
+fit_ranking	splice_evidence,splice_site_distance,intron_overhang,three_prime_end,five_prime_overhang
+unique_assignment_three_prime_offset	30
+three_prime_end_tolerance	unique_assignment_three_prime_offset
+five_prime_end_tolerance	unique_assignment_junction_offset
+reads_fitting_several_isoforms	shared_in_proportion_to_isoform_abundance
+complete_read_weight	50
+sl_evidence_sw_score	none
+```
+
+`unique_assignment_three_prime_offset` is the effective
+`--unique-assignment-3prime-offset`: 3' ends within it of the nearest one count
+as the same end. 5' ends are compared within
+`unique_assignment_junction_offset`. A recount takes both offsets from the
+per-gene discovery records unless they are given, and lists several values when
+genes were recorded with different ones.
+
+`complete_read_weight` is how many times as much a read that begins at an
+isoform's 5' end counts for that isoform as for a longer one it would be a
+fragment of, when reads that fit several isoforms are shared. It is fixed in
+the program and is 50; results counted before that change say 30.
+
+`same_junction_three_prime_offset` is how far a read without introns may run
+past an isoform's 3' end: the `--same-junction-3prime-offset` the gene was
+clustered with. A recount takes it from the per-gene discovery records, like
+the SL score cutoff below, and lists several values when genes were clustered
+with different ones. A spliced read is not held to it.
+
+`sl_evidence_sw_score` is the `--sw-score` cutoff: a read with a higher BED
+score carries SL evidence for its 5' end, as in clustering. `none` means no
+read does. A recount takes it from the
+per-gene discovery records, so it need not be repeated on the command line;
+several values are listed, separated by commas, when genes were clustered with
+different cutoffs.
+
+Fixed-catalog provenance does not contain these rows, because that mode ranks
+every candidate by its own rules instead of requiring compatibility.
 
 ## Isoform-level poly(A) formats
 
@@ -905,6 +1069,10 @@ per-reference span signatures, sample/group identities, snapshot file hashes,
 selection/discovery settings, requested/effective clustering threads and any
 parent provenance. `output_root` records the canonical producing directory,
 even if the provenance file is later copied. Only `status=complete` with matching inputs is reusable.
+`selection_policy` names the read selection rule. It is
+`global_longest_first_span_or_exon_overlap_v2` since reads lying in the exons of
+a target transcript are selected whatever share of its span they cover; a
+selection recorded as `global_longest_first_span_overlap_v1` is not reusable.
 `gene_label_source` distinguishes `reference_gene_id`, `generated_locus` and
 `explicit_override` labels.
 Per-sample snapshot filenames include the manifest row ordinal and an encoded

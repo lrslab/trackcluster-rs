@@ -48,16 +48,67 @@ pub struct Args {
     #[arg(long = "assignment-mode", default_value_t = crate::count::AssignmentMode::Unique)]
     pub assignment_mode: crate::count::AssignmentMode,
 
-    /// Junction tolerance in bp used only for unique read-to-isoform assignment
+    /// Junction tolerance in bp used only for unique read-to-isoform assignment; a read
+    /// end reaching at most this far into an intron counts as ending at the exon boundary;
+    /// defaults to 15, or with --output-root to the value recorded for that run
+    #[arg(long = "unique-assignment-junction-offset")]
+    pub unique_assignment_junction_offset: Option<u32>,
+
+    /// 3' end tolerance in bp for unique assignment of clustered reads: a read's 3' end
+    /// within this distance of two isoforms' 3' ends is as near to either; keep it below
+    /// --same-junction-3prime-offset so isoforms kept apart for their 3' ends stay apart;
+    /// defaults to 30, or with --output-root to the value recorded for that run; not
+    /// taken with --assign-against-catalog, which ranks every isoform and has no use
+    /// for it
     #[arg(
-        long = "unique-assignment-junction-offset",
-        default_value_t = crate::count::DEFAULT_UNIQUE_ASSIGNMENT_JUNCTION_OFFSET
+        long = "unique-assignment-3prime-offset",
+        conflicts_with = "assign_against_catalog"
     )]
-    pub unique_assignment_junction_offset: u32,
+    pub unique_assignment_three_prime_offset: Option<u32>,
+
+    /// How far in bp a read without introns may run past an isoform's 3' end in unique
+    /// assignment, when counting from --reads and --isoform; repeat the value the isoforms
+    /// were clustered with; defaults to 50
+    #[arg(
+        long = "same-junction-3prime-offset",
+        allow_hyphen_values = true,
+        value_parser = crate::config::parse_base_pair_offset,
+        conflicts_with_all = ["output_root", "assign_against_catalog"]
+    )]
+    pub same_junction_3prime_offset: Option<u32>,
+
+    /// Smith-Waterman score cutoff for SL-supported 5' ends in unique assignment, when
+    /// counting from --reads and --isoform; repeat the value the isoforms were clustered
+    /// with; default -1 treats reads as having no SW 5' signal
+    #[arg(
+        long = "sw-score",
+        allow_hyphen_values = true,
+        conflicts_with_all = ["output_root", "assign_against_catalog"]
+    )]
+    pub sw_score: Option<i64>,
 
     /// Output CSV for standalone isoform-BED mode
     #[arg(long = "out")]
     pub out: Option<PathBuf>,
+}
+
+impl Args {
+    /// The settings for unique assignment, with the default for each one not given.
+    fn unique_assignment_options(&self) -> crate::count::UniqueAssignmentOptions {
+        let defaults = crate::count::UniqueAssignmentOptions::default();
+        crate::count::UniqueAssignmentOptions {
+            junction_offset: self
+                .unique_assignment_junction_offset
+                .unwrap_or(defaults.junction_offset),
+            three_prime_offset: self
+                .unique_assignment_three_prime_offset
+                .unwrap_or(defaults.three_prime_offset),
+            three_prime_reach: self
+                .same_junction_3prime_offset
+                .unwrap_or(defaults.three_prime_reach),
+            sw_score: self.sw_score.unwrap_or(defaults.sw_score),
+        }
+    }
 }
 
 fn guess_mapping_path(isoform: &Path) -> Option<PathBuf> {
@@ -95,13 +146,16 @@ use --out for legacy standalone isoform-BED count output"
 do not combine it with --reads, --isoform, --read-to-isoform, or --out"
         );
     }
+    let assignment_mode = args.assignment_mode;
+    let counting = crate::flow::config::CountingConfig {
+        assignment_mode,
+        unique_assignment: args.unique_assignment_options(),
+        recount_keeps_junction_offset: args.unique_assignment_junction_offset.is_none(),
+        recount_keeps_three_prime_offset: args.unique_assignment_three_prime_offset.is_none(),
+    };
     let prefix = args
         .prefix
         .ok_or_else(|| anyhow::anyhow!("count: --output-root requires --prefix"))?;
-    let assignment_mode = args.assignment_mode;
-    let unique_assignment_options = crate::count::UniqueAssignmentOptions {
-        junction_offset: args.unique_assignment_junction_offset,
-    };
 
     let result = crate::flow::full::run_full_flow(crate::flow::full::FullFlowOptions {
         cluster_mode: args.cluster_mode,
@@ -114,10 +168,7 @@ do not combine it with --reads, --isoform, --read-to-isoform, or --out"
         prefix,
         prepare: crate::flow::config::PrepareConfig::default(),
         clustering: crate::flow::config::ClusteringConfig::default(),
-        counting: crate::flow::config::CountingConfig {
-            assignment_mode,
-            unique_assignment: unique_assignment_options,
-        },
+        counting,
         runtime: crate::flow::config::RuntimeConfig {
             heartbeat_seconds: 0,
             ..crate::flow::config::RuntimeConfig::default()
@@ -128,6 +179,7 @@ do not combine it with --reads, --isoform, --read-to-isoform, or --out"
         },
         emit_pooled_reads: false,
         count_only: true,
+        novel_genes: None,
     })?;
 
     if assignment_mode == crate::count::AssignmentMode::Unique {
@@ -154,13 +206,16 @@ do not combine it with --reads, --isoform, --read-to-isoform, or --out"
 }
 
 fn run_legacy_isoform_count(args: Args) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.assignment_mode == crate::count::AssignmentMode::Unique
+            || (args.same_junction_3prime_offset.is_none() && args.sw_score.is_none()),
+        "count: --same-junction-3prime-offset and --sw-score require --assignment-mode unique"
+    );
     let reference = args
         .reference
         .as_deref()
         .context("count: --reference is required unless --assign-against-catalog is used")?;
-    let unique_assignment_options = crate::count::UniqueAssignmentOptions {
-        junction_offset: args.unique_assignment_junction_offset,
-    };
+    let unique_assignment_options = args.unique_assignment_options();
     let reads_path = args.reads.as_ref().ok_or_else(|| {
         anyhow::anyhow!("count: provide --output-root/--prefix, or provide legacy --reads")
     })?;
@@ -208,12 +263,22 @@ fn run_legacy_isoform_count(args: Args) -> anyhow::Result<()> {
                 .with_context(|| format!("open reads {:?}", reads_path))?
                 .collect::<Result<Vec<_>, crate::io::bed::BedError>>()
                 .with_context(|| format!("parse reads {:?}", reads_path))?;
-            pairs = crate::count::select_unique_best_read_to_isoform_with_options(
+            let selection = crate::count::select_unique_assignments(
                 &reads,
                 &isoforms,
                 &pairs,
                 unique_assignment_options,
             )?;
+            if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
+                eprintln!("count: {summary}");
+            }
+            if let Some(summary) = crate::count::shared_reads_summary(
+                selection.shared_reads.len(),
+                selection.read_to_isoform.len(),
+            ) {
+                eprintln!("count: {summary}");
+            }
+            pairs = selection.read_to_isoform;
         }
         crate::count::count_by_read_to_isoform(&isoforms, &pairs)?
     } else {
@@ -235,13 +300,22 @@ Provide --read-to-isoform, re-run clustering with --name2-mode full, or use --as
                 .collect::<Result<Vec<_>, crate::io::bed::BedError>>()
                 .with_context(|| format!("parse reads {:?}", reads_path))?;
             let pairs = crate::count::read_to_isoform_from_subreads(&isoforms, &refs)?;
-            let pairs = crate::count::select_unique_best_read_to_isoform_with_options(
+            let selection = crate::count::select_unique_assignments(
                 &reads,
                 &isoforms,
                 &pairs,
                 unique_assignment_options,
             )?;
-            crate::count::count_by_read_to_isoform(&isoforms, &pairs)?
+            if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
+                eprintln!("count: {summary}");
+            }
+            if let Some(summary) = crate::count::shared_reads_summary(
+                selection.shared_reads.len(),
+                selection.read_to_isoform.len(),
+            ) {
+                eprintln!("count: {summary}");
+            }
+            crate::count::count_by_read_to_isoform(&isoforms, &selection.read_to_isoform)?
         } else {
             crate::count::count_by_subreads(&isoforms, &refs)?
         }
@@ -251,9 +325,9 @@ Provide --read-to-isoform, re-run clustering with --name2-mode full, or use --as
     })?;
     if args.assignment_mode == crate::count::AssignmentMode::Unique {
         crate::flow::artifact_manifest::atomic_write_with(&provenance, |temporary| {
-            crate::count::write_unique_assignment_provenance_to_writer(
+            crate::count::write_clustered_assignment_provenance_to_writer(
                 temporary,
-                unique_assignment_options,
+                &std::collections::BTreeSet::from([unique_assignment_options]),
             )
             .map_err(Into::into)
         })
@@ -297,9 +371,7 @@ fn run_catalog_count(args: Args) -> anyhow::Result<()> {
         .collect::<Result<Vec<_>, crate::io::bed::BedError>>()?;
     let isoforms = crate::io::bed::read_bed12(isoform_path)?
         .collect::<Result<Vec<_>, crate::io::bed::BedError>>()?;
-    let options = crate::count::UniqueAssignmentOptions {
-        junction_offset: args.unique_assignment_junction_offset,
-    };
+    let options = args.unique_assignment_options();
     let assignment = assign_reads_to_catalog(&reads, &isoforms, options)?;
     let counts = crate::count::count_by_read_to_isoform(&isoforms, &assignment.read_to_isoform)?;
     crate::flow::artifact_manifest::atomic_write_with(out, |writer| {

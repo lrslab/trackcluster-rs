@@ -789,6 +789,11 @@ fn process_partition(
             continue;
         }
 
+        // A region mark only authorizes read-derived discovery at this locus.
+        // Its artificial single exon must never become a merge target or output.
+        tracks.retain(|track| {
+            !track.is_reference() || track.tx.metadata().transcript_type() != Some("region_mark")
+        });
         let mut tracks = batch_overlap_merge(tracks, options);
 
         for track in &mut tracks {

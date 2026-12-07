@@ -316,3 +316,42 @@ fn count_multi_rejects_empty_raw_read_ids_even_without_catalog_candidates() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("read id must not be empty"));
     assert!(!root.join("quant.isoform_count.csv").exists());
 }
+
+/// Catalog assignment ranks every isoform by its structure and compares no 3' ends
+/// within a tolerance, so `--unique-assignment-3prime-offset` has nothing to set there.
+/// It was taken and ignored, while the two clustering options that catalog assignment
+/// does not use were refused.
+#[test]
+fn catalog_counting_refuses_the_3prime_offset_it_would_ignore() {
+    let root = TestDir::new("catalog_3prime_offset");
+    let (reads, catalog) = write_inputs(&root);
+    let manifest = root.join("samples.tsv");
+    fs::write(&manifest, "sample\treads\nS1\treads.bed\n").unwrap();
+
+    let out = root.join("quant.csv");
+    let mut count = count_command(&reads, &catalog, &out);
+    let mut count_multi = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    count_multi
+        .args(["count-multi", "--assign-against-catalog", "--manifest"])
+        .arg(&manifest)
+        .arg("--isoform")
+        .arg(&catalog)
+        .arg("--out")
+        .arg(root.join("multi"));
+    for (name, command) in [("count", &mut count), ("count-multi", &mut count_multi)] {
+        let output = command
+            .args(["--unique-assignment-3prime-offset", "10"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--unique-assignment-3prime-offset")
+                && stderr.contains("cannot be used with")
+                && stderr.contains("--assign-against-catalog"),
+            "{name}: {stderr}"
+        );
+    }
+    assert!(!out.exists());
+    assert!(!root.join("multi.isoform_count.csv").exists());
+}

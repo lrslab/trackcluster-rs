@@ -258,6 +258,16 @@ candidates: `no_candidate_locus`, `strand_mismatch`, `gene_mismatch` or
 `no_exon_overlap`. See [report schemas](FORMATS.md#fixed-catalog-counting-outputs)
 for their exact meanings and the accounting fields.
 
+Discovery runs (`flow`, `flow --count-only`, `count --output-root`) write
+`<prefix>_unassigned_reads.tsv` in the same format. Their reasons differ,
+because there a read must be compatible with an isoform to be counted; see
+[clustered reads that fit no isoform](FORMATS.md#clustered-reads-that-fit-no-isoform-prefix_unassigned_readstsv).
+Discovery runs also choose among compatible isoforms differently: reads that
+fit several isoforms equally well are shared in proportion to isoform
+abundance, not given to the isoform with the nearest ends; see
+[how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen).
+The ranking above is unchanged for a given catalog.
+
 Identical duplicate read alignments count once per molecule. Conflicting
 alignments under one read ID, empty read IDs, duplicate/empty isoform IDs,
 malformed BED records and empty catalogs fail the run. These input errors are
@@ -276,7 +286,9 @@ with zero counts. In manifest mode, identity checks apply within each sample.
 `flow --count-only` requires completed discovery artifacts; it is not an entry
 point for a new external catalog. For direct counting, `--reference` is
 optional and unused, and `count --output-root` / `--prefix` cannot be combined
-with `--assign-against-catalog`.
+with `--assign-against-catalog`. Neither can `--unique-assignment-3prime-offset`,
+`--same-junction-3prime-offset` or `--sw-score`: they set how clustered reads
+are compared, and direct counting ranks every candidate by the list above.
 
 See the [CLI reference](CLI.md#trackcluster-count) for all count options and
 the [pipeline tutorial](PIPELINE.md) for workflows that discover isoforms.

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{assert_success, TestDir};
+use common::{assert_success, clustering_options, TestDir};
 
 fn repo_path(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
@@ -175,4 +175,74 @@ fn count_fractional_mode_preserves_split_counts() {
         "gene,isoform_id,count\nGENEA,ref_a,0.5\nGENEA,ref_b,0.5\n"
     );
     assert!(!out_dir.join("isoform_count.provenance.tsv").exists());
+}
+
+#[test]
+fn standalone_count_takes_the_options_the_isoforms_were_clustered_with() {
+    for option in clustering_options() {
+        let dir = fresh_temp_dir("count_clustering_option");
+        fs::write(dir.join("ref.bed"), &option.reference).unwrap();
+        fs::write(dir.join("reads.bed"), &option.reads).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+                .current_dir(&*dir)
+                .args(args)
+                .args(["--reads", "reads.bed", "--reference", "ref.bed"])
+                .output()
+                .unwrap();
+            assert_success(&output, &format!("{args:?}"));
+        };
+        let given = [option.name, option.value];
+        run(&[&["clusterj", "--out", "isoform.bed"][..], &given].concat());
+
+        let count = |out: &str, given: &[&str]| -> Vec<String> {
+            run(&[&["count", "--isoform", "isoform.bed", "--out", out], given].concat());
+            normalized_lines(&dir.join(out))
+                .iter()
+                .skip(1)
+                .map(|line| line.rsplit(',').next().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(count("without.csv", &[]), option.counts_without);
+        assert_eq!(count("with.csv", &given), option.counts_with);
+        let provenance = normalized_lines(&dir.join("with.provenance.tsv"));
+        assert!(
+            provenance.iter().any(|row| row == option.provenance),
+            "{provenance:?}"
+        );
+    }
+}
+
+#[test]
+fn count_refuses_clustering_options_it_would_ignore() {
+    let modes = [
+        (
+            "--output-root out --prefix s --reference r",
+            "cannot be used with",
+        ),
+        (
+            "--assign-against-catalog --reads s --isoform i --out o",
+            "cannot be used with",
+        ),
+        (
+            "--assignment-mode fractional --reads s --reference r --isoform i --out o",
+            "require --assignment-mode unique",
+        ),
+    ];
+    for option in clustering_options() {
+        for (mode, reason) in modes {
+            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+                .arg("count")
+                .args(mode.split(' '))
+                .args([option.name, option.value])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{mode:?} {}", option.name);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(option.name) && stderr.contains(reason),
+                "{stderr}"
+            );
+        }
+    }
 }

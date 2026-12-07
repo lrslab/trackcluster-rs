@@ -1,16 +1,17 @@
 //! Counting, assignment, and description stages for merged flow artifacts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 
-use crate::annotate::desc::{describe, DescOpts};
-use crate::count::count_by_read_to_isoform;
+use crate::annotate::desc::{describe, DescOpts, DescResult, UnclassifiedReason};
 use crate::count::multi::MultiSampleOutputPaths;
+use crate::count::{count_by_read_to_isoform, CountRecord};
 use crate::flow::artifact_layout::append_suffix;
-use crate::flow::artifact_manifest::atomic_copy;
+use crate::flow::artifact_manifest::{atomic_copy, EffectiveOptions};
+use crate::flow::config::CountingConfig;
 use crate::flow::full::ClusterMode;
 use crate::flow::path_key::{gene_artifact_path, GeneId};
 use crate::io::bed::{read_bed12, BedError};
@@ -126,14 +127,33 @@ fn read_read_records(
     Ok(records)
 }
 
+/// The options recorded when this gene was clustered, if a run manifest exists.
+fn recorded_options(output_root: &Path, gene: &GeneId) -> Option<EffectiveOptions> {
+    let manifest = crate::flow::path_key::gene_dir_path(output_root, gene)
+        .ok()?
+        .join(crate::flow::artifact_manifest::MANIFEST_FILE_NAME);
+    crate::flow::artifact_manifest::read_run_manifest(&manifest)
+        .ok()
+        .map(|manifest| manifest.request.options)
+}
+
+/// Assign the reads of each gene to its isoforms. `recount` says that the gene folders
+/// are those of an earlier run, which is counted again.
 pub(super) fn select_unique_read_to_isoform_by_gene(
     output_root: &Path,
     genes: &[String],
     cluster_mode: ClusterMode,
-    options: crate::count::UniqueAssignmentOptions,
+    counting: CountingConfig,
+    recount: bool,
     invalid_read_policy: crate::flow::config::InvalidReadPolicy,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let mut selected = Vec::new();
+) -> anyhow::Result<crate::count::UniqueSelection> {
+    let mut selected = crate::count::UniqueSelection::default();
+    if genes.is_empty() {
+        // Novel-gene discovery can end without a gene. No gene then says which options
+        // apply, and the provenance states the given ones.
+        selected.applied_options.insert(counting.unique_assignment);
+    }
+    let mut gene_row_ends: Vec<(usize, &str)> = Vec::with_capacity(genes.len());
     for gene in genes {
         let gene_id = GeneId::parse(gene)?;
         let reads_path = gene_artifact_path(output_root, &gene_id, "_nano.bed")?;
@@ -154,16 +174,126 @@ pub(super) fn select_unique_read_to_isoform_by_gene(
         let isoforms = read_bed12_records(&isoform_path, "per-gene isoforms")?;
         let read_to_isoform = crate::count::read_read_to_isoform_tsv(&mapping_path)
             .with_context(|| format!("read per-gene read_to_isoform {mapping_path:?}"))?;
-        selected.extend(
-            crate::count::select_unique_best_read_to_isoform_with_options(
-                &reads,
-                &isoforms,
-                &read_to_isoform,
-                options,
-            )?,
-        );
+        // A recount must not depend on the options of its run being repeated on the
+        // command line.
+        let mut gene_options = counting.unique_assignment;
+        if let Some(recorded) = recorded_options(output_root, &gene_id) {
+            // Reads carry SL evidence by the cutoff their gene was clustered with, and a
+            // read without introns ends where an isoform ends as far from it as that
+            // clustering took 3' ends to be the same end.
+            gene_options.sw_score = recorded.sw_score;
+            gene_options.three_prime_reach = recorded.same_junction_three_prime_offset;
+            // The other two do not affect clustering. They are read back for a recount
+            // only: `flow-gene` records the defaults here, whatever it was given.
+            if recount && counting.recount_keeps_junction_offset {
+                gene_options.junction_offset = recorded.unique_assignment_junction_offset;
+            }
+            if recount && counting.recount_keeps_three_prime_offset {
+                gene_options.three_prime_offset = recorded.unique_assignment_three_prime_offset;
+            }
+        }
+        let gene_selection = crate::count::select_unique_assignments(
+            &reads,
+            &isoforms,
+            &read_to_isoform,
+            gene_options,
+        )?;
+        selected
+            .read_to_isoform
+            .extend(gene_selection.read_to_isoform);
+        selected
+            .unplaced_reads
+            .extend(gene_selection.unplaced_reads);
+        selected.shared_reads.extend(gene_selection.shared_reads);
+        selected
+            .applied_options
+            .extend(gene_selection.applied_options);
+        gene_row_ends.push((selected.read_to_isoform.len(), gene.as_str()));
     }
+    reject_cross_gene_selections(&selected.read_to_isoform, &gene_row_ends)?;
     Ok(selected)
+}
+
+/// Preparation gives every molecule to one gene, so per-gene selections cannot
+/// disagree. Gene folders assembled by hand or by an older version can still hold one
+/// read under two genes; counting it in both would divide it between isoforms that
+/// were never compared with each other.
+fn reject_cross_gene_selections(
+    selected: &[(String, String)],
+    gene_row_ends: &[(usize, &str)],
+) -> anyhow::Result<()> {
+    let gene_of = |row: usize| {
+        let index = gene_row_ends.partition_point(|&(end, _)| end <= row);
+        gene_row_ends
+            .get(index)
+            .map_or("unknown", |&(_, gene)| gene)
+    };
+    let mut first_row: HashMap<&str, usize> = HashMap::with_capacity(selected.len());
+    for (row, (read_id, isoform_id)) in selected.iter().enumerate() {
+        let previous = *first_row.entry(read_id.as_str()).or_insert(row);
+        if selected[previous].1 != *isoform_id {
+            anyhow::bail!(
+                "unique assignment found read {read_id:?} in the prepared reads of genes {:?} and {:?} (isoforms {:?} and {isoform_id:?}); every molecule must belong to one gene folder. Prepare the reads again with this version by running flow without --count-only",
+                gene_of(previous),
+                gene_of(row),
+                selected[previous].1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One log line saying how many isoforms have no `class12` row, how many reads they
+/// hold, and why. `None` when every isoform has a row.
+///
+/// `class12` leaves out isoforms that are neither a Figure 2 event, `reference` nor
+/// `novel_gene`. That is by design, so the log is where the omission shows.
+pub(super) fn unclassified_isoforms_summary(
+    descriptions: &DescResult,
+    counts: &[CountRecord],
+) -> Option<String> {
+    let reads_by_isoform: HashMap<&str, f64> = counts
+        .iter()
+        .map(|record| (record.isoform_id.as_str(), record.count))
+        .collect();
+    let unclassified =
+        descriptions.unclassified(counts.iter().map(|record| record.isoform_id.as_str()));
+    if unclassified.is_empty() {
+        return None;
+    }
+    let mut by_reason: BTreeMap<UnclassifiedReason, (usize, f64)> = BTreeMap::new();
+    for (isoform_id, reason) in &unclassified {
+        let entry = by_reason.entry(*reason).or_default();
+        entry.0 += 1;
+        entry.1 += reads_by_isoform.get(isoform_id).copied().unwrap_or(0.0);
+    }
+    let reads: f64 = by_reason.values().map(|(_, reads)| reads).sum();
+    let reasons = by_reason
+        .iter()
+        .map(|(reason, (isoforms, reads))| {
+            format!(
+                "{}={isoforms} ({} reads)",
+                reason.as_str(),
+                format_read_count(*reads)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "{} of {} isoform(s), holding {} read(s), have no class12 row: {reasons}",
+        unclassified.len(),
+        counts.len(),
+        format_read_count(reads)
+    ))
+}
+
+/// A read count for the log: whole when it is whole, else to one decimal place.
+fn format_read_count(reads: f64) -> String {
+    if reads.fract() == 0.0 {
+        format!("{reads:.0}")
+    } else {
+        format!("{reads:.1}")
+    }
 }
 
 pub(super) fn run_count_and_desc(
@@ -173,6 +303,7 @@ pub(super) fn run_count_and_desc(
     count_csv: &Path,
     desc_prefix: &Path,
     downsample_scales: Option<&HashMap<String, f64>>,
+    desc_opts: DescOpts,
 ) -> anyhow::Result<()> {
     let mut counts = count_by_read_to_isoform(isoforms, read_to_isoform)?;
     if let Some(scales) = downsample_scales {
@@ -183,7 +314,10 @@ pub(super) fn run_count_and_desc(
             }
         }
     }
-    let descriptions = describe(isoforms, refs, DescOpts::default());
+    let descriptions = describe(isoforms, refs, desc_opts);
+    if let Some(summary) = unclassified_isoforms_summary(&descriptions, &counts) {
+        eprintln!("flow: {summary}");
+    }
     let staging = StagingDir::create(count_csv)?;
     let staged_count = staging.path().join("isoform_count.csv");
     crate::count::write_counts_csv(&staged_count, &counts)
@@ -311,6 +445,97 @@ mod tests {
         assert_eq!(scale_for_gene_field("A", &scales), Some(2.0));
         assert_eq!(scale_for_gene_field("A||B", &scales), None);
         assert_eq!(scale_for_gene_field("none", &scales), None);
+    }
+
+    fn pair(read: &str, isoform: &str) -> (String, String) {
+        (read.to_owned(), isoform.to_owned())
+    }
+
+    #[test]
+    fn the_log_says_which_isoforms_have_no_class12_row_and_why() {
+        use crate::annotate::desc::{Class12Row, Class4Row};
+
+        let record = |isoform_id: &str, count: f64| CountRecord {
+            gene: "G".to_owned(),
+            isoform_id: isoform_id.to_owned(),
+            count,
+        };
+        let class4 = |isoform_id: &str, class: &str| Class4Row {
+            isoform_id: isoform_id.to_owned(),
+            class: class.to_owned(),
+        };
+        let counts = [
+            record("ref", 3.0),
+            record("early_end", 6.0),
+            record("other_end", 2.5),
+            record("no_gene", 1.0),
+        ];
+        let mut descriptions = DescResult {
+            class4_rows: vec![
+                class4("ref", "all_matched>=_ref"),
+                class4("early_end", "all_matched_<_ref"),
+                class4("other_end", "all_matched_<_ref"),
+            ],
+            class12_rows: vec![Class12Row {
+                isoform_id: "ref".to_owned(),
+                class: "reference".to_owned(),
+            }],
+            ..DescResult::default()
+        };
+        assert_eq!(
+            unclassified_isoforms_summary(&descriptions, &counts).as_deref(),
+            Some(
+                "3 of 4 isoform(s), holding 9.5 read(s), have no class12 row: \
+matched_splice_chain_within_5_percent=2 (8.5 reads), no_reference_at_locus=1 (1 reads)"
+            )
+        );
+
+        // Nothing is said when every isoform has a row.
+        for isoform_id in ["early_end", "other_end", "no_gene"] {
+            descriptions.class12_rows.push(Class12Row {
+                isoform_id: isoform_id.to_owned(),
+                class: "full_matched<".to_owned(),
+            });
+        }
+        assert_eq!(unclassified_isoforms_summary(&descriptions, &counts), None);
+    }
+
+    #[test]
+    fn selections_from_two_genes_must_not_disagree_about_a_read() {
+        let gene_row_ends = [(2, "A"), (2, "EMPTY"), (4, "B")];
+
+        let disjoint = [
+            pair("r1", "a1"),
+            pair("r2", "a2"),
+            pair("r3", "b1"),
+            pair("r4", "b1"),
+        ];
+        reject_cross_gene_selections(&disjoint, &gene_row_ends).unwrap();
+
+        // A reference annotated to both genes is the same catalog record in each.
+        let same_isoform = [
+            pair("r1", "a1"),
+            pair("r2", "ab"),
+            pair("r2", "ab"),
+            pair("r4", "b1"),
+        ];
+        reject_cross_gene_selections(&same_isoform, &gene_row_ends).unwrap();
+
+        let conflicting = [
+            pair("r1", "a1"),
+            pair("r2", "a2"),
+            pair("r3", "b1"),
+            pair("r2", "b2"),
+        ];
+        let message = reject_cross_gene_selections(&conflicting, &gene_row_ends)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("read \"r2\"")
+                && message.contains("genes \"A\" and \"B\"")
+                && message.contains("isoforms \"a2\" and \"b2\""),
+            "{message}"
+        );
     }
 
     #[test]

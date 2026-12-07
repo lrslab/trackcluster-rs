@@ -104,6 +104,15 @@ use the selected `*.read_to_isoform.tsv` from
 [`count --assign-against-catalog`](COUNTING.md) with the supplied catalog BED.
 No new clustering or assignment is performed.
 
+A discovery run's unique mapping includes reads that fit several isoforms
+equally well and were shared among them. Such a read may come from another
+isoform than the one it was given, which pulls the tail lengths of isoforms
+towards each other. To compare tails between isoforms on reads known to come
+from each, remove the reads listed in `<prefix>_shared_reads.tsv` from the
+mapping first; see
+[reads shared among isoforms](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv).
+The poly(A) stage inside `flow` uses every assigned read.
+
 ## Multiple samples
 
 Create a tab-delimited poly(A) manifest:
@@ -144,9 +153,9 @@ trackcluster polya-aggregate \
 The manifest must cover every sample appearing in the mapping. Unknown
 samples, unknown isoforms and a read assigned to multiple distinct isoforms
 fail validation. Repeated copies of the same read/isoform pair are counted
-once. Flow's gene-local `.unique.tsv` can contain assignments to multiple
-genes; poly(A) aggregation requires those assignments to be globally
-unambiguous, just like modification aggregation.
+once. Flow's `.unique.tsv` holds one row per molecule, because preparation
+gives each molecule to one gene. A mapping assembled another way must be
+equally unambiguous, as for modification aggregation.
 
 ## Include summaries in `flow`
 

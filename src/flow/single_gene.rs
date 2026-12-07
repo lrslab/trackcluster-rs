@@ -26,7 +26,9 @@ use crate::io::manifest::SampleRow;
 use crate::model::{Strand, Transcript};
 
 const SCHEMA_VERSION: u32 = 1;
-const SELECTION_POLICY: &str = "global_longest_first_span_overlap_v1";
+// v2: a read lying in the exons of a target transcript is selected even when it
+// covers too little of the transcript span. A v1 snapshot lacks those reads.
+const SELECTION_POLICY: &str = "global_longest_first_span_or_exon_overlap_v2";
 const SORT_POLICY: &str = "chrom_start_end_name_v1";
 
 #[derive(Clone, Debug, Default)]
@@ -519,10 +521,7 @@ pub(crate) fn prepare(
         let (mut reads, source, stat, rejected) = select_reads(
             path,
             &refs,
-            AddGeneOpts {
-                fraction_read: opts.prepare.fraction_read,
-                fraction_ref: opts.prepare.fraction_ref,
-            },
+            AddGeneOpts::for_reads(opts.prepare.fraction_read, opts.prepare.fraction_ref),
             opts.runtime.invalid_read_policy,
             sample.as_deref(),
         )?;
@@ -832,7 +831,7 @@ mod tests {
                 "chr1\t100\t220\tref1\t0\t{strand}\t0\t0\t0\t1\t120,\t0,\nchr1\t120\t180\tref2\t0\t{strand}\t0\t0\t0\t1\t60,\t0,\n"
             )).unwrap();
             let NormalizedReference { refs, .. } = normalize_reference(&reference_path, Some("GENE")).unwrap();
-            let opts = AddGeneOpts { fraction_read: read_fraction, fraction_ref: ref_fraction };
+            let opts = AddGeneOpts::for_reads(read_fraction, ref_fraction);
             let (mut selected, fingerprint, _, _) = select_reads(&path, &refs, opts, InvalidReadPolicy::Skip, None).unwrap();
             prop_assert_eq!(fingerprint.sha256, sha256_file(&path).unwrap());
             for tx in &mut selected { tx.metadata_mut().set_gene_id("GENE"); }

@@ -13,14 +13,19 @@ assignments.
 ## Method highlights
 
 - **Correct splice junctions before clustering.** Junction mode combines read
-  and reference support to correct nearby low-support splice sites, retain
-  supported non-reference sites through correction, and validate reconstructed
-  exon structures. Support thresholds and correction distances are configurable.
+  and reference support to correct each low-support splice site to the nearest
+  supported site of its kind and rare misplaced copies of an intron to that
+  intron, retain supported non-reference sites through correction and merging,
+  even a few bases from another site, and validate reconstructed exon
+  structures. Support thresholds and correction distances are configurable.
 - **Use terminal evidence to resolve isoforms.** Compatible truncated reads can
   collapse into longer representatives while independently supported terminal
   variants are retained. Optional spliced-leader (SL) evidence protects 5′ starts;
-  same-junction 3′ support protects alternative ends. Terminal support is fixed
-  before batching so splitting reads across batches does not erase it.
+  same-junction 3′ support protects alternative ends. Reads are compared by
+  where they pile up, not by where one of them happens to end. Terminal support
+  is fixed before batching so splitting reads across batches does not erase it.
+  An isoform's ends are where most of its full-length reads start and end, not
+  where its longest read does.
 - **Discover together, quantify by sample.** Pool reads once to build a shared
   catalog, then quantify each sample against that catalog. The default unique
   assignment selects one compatible isoform per assigned molecule and records
@@ -59,8 +64,9 @@ intensities are schematic.
 Start with **genome-aligned reads** and a **reference transcript annotation**.
 Reads can be imported from BAM or supplied as BED12/bigGenePred-compatible
 tracks; annotations can be converted from GTF/GFF3. Alignment and modification
-calling are performed upstream. Discovery currently operates in loci with a
-reference anchor; reads in unmatched loci are reported as unused.
+calling are performed upstream. By default, discovery operates in loci with a
+reference anchor. Add `flow --find-novel-genes` to discover unannotated loci
+from unmatched reads; the minimum locus support is five distinct molecules.
 The [alignment guide](docs/INTERCHANGE.md#align-reads-to-the-genome) covers
 minimap2/Dorado commands, reference and strand requirements, and retaining
 poly(A)/modification evidence through BAM import.
@@ -169,6 +175,21 @@ Relative read paths are resolved against the manifest directory. The run builds
 one catalog and writes per-sample counts, within-gene isoform usage and group
 summaries. Add `--emit-pooled-reads` to retain the pooled read tracks.
 
+### Include novel genes
+
+Novel-gene discovery is opt-in, as in the original TrackCluster:
+
+```bash
+trackcluster flow \
+  --reads examples/novel.reads.bed --reference examples/ref.bed \
+  --output-root out/novel --prefix sample --find-novel-genes
+```
+
+The same option works with `--manifest` and both clustering algorithms.
+New genes join the final catalog, counts and optional assays. See the
+[novel-gene workflow](docs/PIPELINE.md#novel-gene-discovery) for filtering,
+audit outputs and recounting.
+
 ### One target gene: discover, count and analyze modifications
 
 `flow-gene` takes a reference BED12/bigg containing one gene's transcripts and
@@ -253,7 +274,9 @@ For the discovery examples above, start with these files:
 | `out/single/sample_isoform.bed` | Known and novel transcript structures |
 | `out/single/sample_isoform_count.csv` | Counts with columns `gene,isoform_id,count` |
 | `out/single/sample_read_to_isoform.unique.tsv` | Exact selected assignments used for unique-mode counts |
-| `out/single/sample_class12.txt` | Legacy structural classification: 11 event labels plus reference |
+| `out/single/sample_unassigned_reads.tsv` | Clustered reads that fit no isoform, with a reason; they are not counted |
+| `out/single/sample_shared_reads.tsv` | Counted reads that fit several isoforms equally well and were shared among them |
+| `out/single/sample_class12.txt` | Legacy structural classification: 11 event labels plus `reference`, and `novel_gene` with `--find-novel-genes` |
 | `out/single/sample_unused.bed` | Reads not retained in the catalog mapping |
 | `out/pooled/pooled.isoform_counts.matrix.tsv` | Isoform-by-sample count matrix |
 | `out/pooled/pooled.isoform_usage.long.tsv` | Per-sample within-gene isoform usage |
@@ -319,10 +342,10 @@ boundaries, biological limitations and memory considerations.
 | Decision | Default and how to change it |
 | --- | --- |
 | Clustering mode | Junction mode (`clusterj`); use `--cluster-mode cluster` for two-pass exon/intron overlap clustering. |
-| Junction correction | Weighted support ≥ 5 and a 10 bp window; configure `--junction-correction-min-support` and `--junction-correction-offset`, or use the `rna002`/`rna004` platform presets. |
+| Junction correction | Weighted support ≥ 5 and a 10 bp window; configure `--junction-correction-min-support` and `--junction-correction-offset`, or use the `rna002`/`rna004` platform presets. A site below that support is corrected to the nearest supported intron start or intron end, whichever it is. An intron with that support is kept even a few bases from another; one with under 10% of a neighbour's support is corrected to it. |
 | SL evidence | Off in `flow` (`--sw-score -1`); enable only when BED scores contain valid SL/SW evidence. |
 | Very deep genes | Deterministic cap of 5,000 reads per gene; set `--max-reads-per-gene 0` to use all reads. Flow scales abundance outputs after sampling; independently sampled genes sharing molecules are rejected. |
-| Read assignment | `unique`; `--assignment-mode fractional` provides split-count compatibility. Modification aggregation requires unique assignments. |
+| Read assignment | `unique`: one isoform per read. A read is matched by splice sites and 3' end; reads that fit several isoforms equally well are [shared in proportion to isoform abundance](docs/PIPELINE.md#how-a-reads-isoform-is-chosen). `--assignment-mode fractional` provides split-count compatibility. Modification aggregation requires unique assignments. |
 | Malformed read tracks | Skipped and logged in `*_rejected_reads.tsv`; use `--invalid-read-policy fail` for strict parsing. |
 | Gene-local failures | Logged while verified genes continue; use `--strict-gene-errors` to stop before downstream outputs when any gene fails. |
 
@@ -373,11 +396,13 @@ runner; `flow` supports both clustering modes internally.
 | Import or export annotation files | [Interchange formats](docs/INTERCHANGE.md) |
 | Understand clustering and event labels | [Clustering](docs/behavior/cluster.md), [classification](docs/behavior/desc.md) |
 | Assess modification evidence | [Modification validation](docs/MODIFICATION_VALIDATION.md) |
+| Score a change against known answers | [Simulated reads with known isoforms](tests/independent/simulated_reads_v1/README.md) |
 | Use the Rust library | [Rust API policy](docs/RUST_API.md) |
 | Check version changes | [Changelog](CHANGELOG.md) |
 
-Validation includes frozen legacy/scientific-truth fixtures, realistic
-multi-sample modification simulations and opt-in public caller-data checks.
+Validation includes frozen legacy/scientific-truth fixtures, simulated reads
+with known isoforms, realistic multi-sample modification simulations and opt-in
+public caller-data checks.
 The [performance policy](https://github.com/lrslab/trackcluster-rs/blob/main/docs/PERFORMANCE.md)
 describes the synthetic benchmark workloads and the limits of their
 interpretation.
@@ -406,6 +431,54 @@ cargo test --locked --all --all-features
 # Regenerate clustering/counting goldens only when intentionally updating them.
 bash tests/generate_goldens.sh
 ```
+
+`tests/genes/` holds real genes that are not in version control. When its
+gene folders are present, the test suite also runs `flow` on them
+([`tests/integration_real_genes.rs`](tests/integration_real_genes.rs)). It
+checks that every read is assigned, set aside or listed, and that no read is
+counted with an isoform whose splice sites differ from its own while another
+isoform has them exactly. It runs every gene again as its mirror image on the
+other strand and with another batch size, and neither may change the isoforms
+or the reads clustered with each. It also compares one line of numbers per
+gene with
+[`tests/golden/real_genes/summary.tsv`](tests/golden/real_genes/summary.tsv).
+After an intended change to clustering, counting or description, record the
+new numbers and review what moved:
+
+```bash
+TRACKCLUSTER_UPDATE_REAL_GENES=1 cargo test --locked --test integration_real_genes
+git diff tests/golden/real_genes/summary.tsv
+```
+
+Set `TRACKCLUSTER_REAL_GENES_ROOT` to run the same checks on a further
+directory of `<gene>/<gene>_nano.bed` and `<gene>/<gene>_gff.bed` folders.
+Their numbers are printed, not compared.
+
+The checks above ask whether results are consistent. One more scores `flow`
+against known answers
+([`tests/integration_simulated_reads.rs`](tests/integration_simulated_reads.rs)).
+It simulates reads from four made-up genes, so the isoform of every read is
+known: read ends scatter as the ends of real reads do, most reads are truncated
+at the 5' side, and a few splice boundaries are misplaced. Each gene runs with a
+complete reference and with every third isoform left out. The scores say how
+many reads are counted, how far the counts are from the true ones, how many
+true isoforms are found and how many reported isoforms are none of the true
+ones. They are compared with recorded scores, so a change to clustering or
+counting shows as scores that got better or worse:
+
+```bash
+cargo test --locked --test integration_simulated_reads -- --nocapture
+# After an intended change, record the new scores and review what moved.
+TRACKCLUSTER_UPDATE_SIMULATED_READS=1 cargo test --locked --test integration_simulated_reads
+git diff tests/independent/simulated_reads_v1
+```
+
+Where `tests/genes/` is present, reads are also simulated from six real
+annotations. `TRACKCLUSTER_SIMULATED_READS_BIN` scores another build on the
+same reads, for example the build of an earlier commit, and
+`TRACKCLUSTER_SIMULATED_READS_KEEP` keeps the reads and outputs of every case.
+The [corpus description](tests/independent/simulated_reads_v1/README.md)
+explains the simulation, every score and what the check cannot show.
 
 ## License
 

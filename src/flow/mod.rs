@@ -5,6 +5,7 @@ pub(crate) mod counting;
 pub(crate) mod executor;
 pub mod full;
 pub(crate) mod merge;
+pub(crate) mod novel;
 pub(crate) mod path_key;
 pub mod pool;
 pub mod preparedir;
