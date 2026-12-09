@@ -455,7 +455,7 @@ none, and then every isoform that retained one of its introns lost every read
 that did not show it. Here 17 of the 18 isoforms retain a 69-base intron of
 `rna-NM_001363594.2`, which gained 405 reads, 203 of them wholly in the last
 exon, up to 31,000 bases from that intron. The rule now looks only at retained
-introns a read reaches. CCDC82 has a count error of 4.9 to 17.9% with decoys,
+introns a read reaches. CCDC82 has a count error of 4.7 to 17.9% with decoys,
 and no other score moved.
 
 When the corpus was added, the code was broken on purpose in seven ways, one at

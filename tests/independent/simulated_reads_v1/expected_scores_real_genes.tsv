@@ -46,14 +46,14 @@ CCDC82	anywhere	1	complete	01200cf5d819	1500	99.2	14.7	18	18	0	0	0	0	0	0	0	0	18
 CCDC82	anywhere	1	third_hidden	fd6c42b6034a	1500	96.7	17.2	18	18	0	0	0	6	6	0	0	0	18
 CCDC82	anywhere	1	with_decoys	2dcf0d9f8f71	1500	99.2	15.5	18	18	0	0	0	0	0	18	1	4	36
 CCDC82	anywhere	2	complete	f2b8ed844000	1500	98.5	18.3	18	18	0	0	0	0	0	0	0	0	18
-CCDC82	anywhere	2	third_hidden	ab1c01c2898d	1500	97.7	19.2	18	17	0	0	0	6	5	0	0	0	17
+CCDC82	anywhere	2	third_hidden	ab1c01c2898d	1500	97.7	19.1	18	17	0	0	0	6	5	0	0	0	17
 CCDC82	anywhere	2	with_decoys	0272cd455a40	1500	98.5	17.9	18	18	0	0	0	0	0	18	1	2	36
 CCDC82	constant_rate	1	complete	16956117023a	1500	98.9	7.2	18	16	0	0	0	0	0	0	0	0	18
 CCDC82	constant_rate	1	third_hidden	dd2841e2ac24	1500	94.6	11.5	18	16	0	0	0	6	5	0	0	0	17
 CCDC82	constant_rate	1	with_decoys	e7b5ef820b01	1500	98.9	7.6	18	16	0	0	0	0	0	18	2	3	36
 CCDC82	constant_rate	2	complete	dc6b8d3dffc1	1500	99.4	4.2	18	18	0	0	0	0	0	0	0	0	18
 CCDC82	constant_rate	2	third_hidden	f3d2e8dfe0a5	1500	99.1	5.3	18	17	0	0	0	6	5	0	0	0	17
-CCDC82	constant_rate	2	with_decoys	07df08318c1b	1500	99.4	4.9	18	18	0	0	0	0	0	18	0	0	36
+CCDC82	constant_rate	2	with_decoys	07df08318c1b	1500	99.4	4.7	18	18	0	0	0	0	0	18	0	0	36
 unc52	anywhere	1	complete	c3484a24e481	1500	97.8	26.7	17	17	0	0	0	0	0	0	0	0	17
 unc52	anywhere	1	third_hidden	54cb9f79889c	1500	97.8	27.5	17	16	0	0	0	6	5	0	0	0	16
 unc52	anywhere	1	with_decoys	b50d53ac4033	1500	97.8	27.1	17	17	0	0	0	0	0	17	0	0	34

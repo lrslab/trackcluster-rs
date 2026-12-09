@@ -43,6 +43,14 @@
     by 1 or 2 reads; at the default cap, 41 shared reads move and no count
     changes. The isoforms, the reads clustered with each and the descriptions
     are the same, and so are the recorded numbers of the seven genes.
+  - On simulated reads the count error moves in two of the 108 recorded
+    cases: in `CCDC82 anywhere 2 third_hidden` from 19.2% to 19.1%, and in
+    `CCDC82 constant_rate 2 with_decoys` from 4.9% to 4.7%. In each, two
+    counts change by one read, one up and one down, and both end nearer the
+    true number. Of the reads that fit several isoforms, 44 of 632 in the
+    first case and 109 of 810 in the second are counted for another of them.
+    The isoforms, the number of reads counted, the reads counted for decoys
+    and every other score are the same. The two scores are recorded again.
 
 - Refuse `--unique-assignment-3prime-offset` together with
   `--assign-against-catalog` in `count` and `count-multi`. Counting against a
