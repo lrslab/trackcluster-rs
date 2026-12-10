@@ -689,7 +689,9 @@ reads end, and clustering takes the reads of one end to scatter that far. The
 distance is the one each gene was clustered with, so a recount needs no
 option. Standalone `count` and `count-multi` have no record of how the
 isoforms were clustered: give them the `--same-junction-3prime-offset` and
-`--sw-score` that clustering used, unless those are 50 and no SL cutoff.
+`--sw-score` that clustering used, unless those are 50 and no SL cutoff. After
+overlap-mode `cluster`, give one less than its `--sw-score`: it protects
+scores at or above its cutoff, and counting takes scores above.
 Against an isoform without introns, running further is not a conflict: such an
 isoform has its ends from a vote of its reads, and its longest read can end
 further out. The bases beyond the distance count against the isoform like an

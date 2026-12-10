@@ -69,8 +69,8 @@ pub struct Args {
     pub same_junction_3prime_offset: Option<u32>,
 
     /// Smith-Waterman score cutoff for SL-supported 5' ends in unique assignment; repeat
-    /// the value the isoforms were clustered with; default -1 treats reads as having no SW
-    /// 5' signal
+    /// the value given to clusterj, or give one less than the value given to cluster (10
+    /// for its default 11); default -1 treats reads as having no SW 5' signal
     #[arg(
         long = "sw-score",
         allow_hyphen_values = true,

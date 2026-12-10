@@ -1105,14 +1105,19 @@ the selector sees the supplied BED/mapping as its full scope, so prefer
 does not emit that file and removes a stale unique-mode provenance file on a
 successful rerun with the same `--out`.
 
-This mode has no record of how the isoforms were clustered. Repeat these two
+This mode has no record of how the isoforms were clustered. Give these two
 values in unique mode: otherwise reads that clustering placed can be left out
 or counted with another isoform.
 
 - `--same-junction-3prime-offset` (default: `50`): how far in bp a read without
-  introns may run past an isoform's 3' end.
-- `--sw-score` (default: `-1`, no SL evidence): the SL score cutoff.
-  `trackcluster cluster` clusters with `11` unless it is given another.
+  introns may run past an isoform's 3' end. Repeat the value the isoforms were
+  clustered with.
+- `--sw-score` (default: `-1`, no SL evidence): the SL score cutoff. A read
+  with a score above the cutoff carries SL evidence, as in junction-mode
+  clustering: after `trackcluster clusterj`, repeat its value.
+  `trackcluster cluster` protects reads with a score at or above its cutoff,
+  which is `11` unless it is given another: after `cluster`, give one less,
+  `10` for its default.
 
 `--unique-assignment-junction-offset` and `--unique-assignment-3prime-offset`
 default to `15` and `30` here.
@@ -1148,7 +1153,7 @@ Input:
 - `--assignment-mode`: `unique` (default) or `fractional`; recount mode assigns each read as discovery runs do for unique counting ([rules](PIPELINE.md#how-a-reads-isoform-is-chosen)) and splits mapped candidates for fractional counting. Fixed-catalog mode requires `unique` and uses the rules above.
 - `--unique-assignment-junction-offset` (default: `15`): unique-assignment intron tolerance in bp
 - `--unique-assignment-3prime-offset` (default: `30`): distance within which 3' ends count as the same end when clustered reads are assigned; cannot be combined with `--assign-against-catalog`, which does not compare 3' ends that way
-- `--same-junction-3prime-offset` (default: `50`), `--sw-score` (default: `-1`, no SL evidence): how far in bp a read without introns may run past an isoform's 3' end, and the SL score cutoff. Repeat the values the isoforms were clustered with: otherwise reads that clustering placed can be left out or counted with another isoform. Both need unique mode and cannot be combined with `--assign-against-catalog`.
+- `--same-junction-3prime-offset` (default: `50`), `--sw-score` (default: `-1`, no SL evidence): how far in bp a read without introns may run past an isoform's 3' end, and the SL score cutoff. Repeat the values the isoforms were clustered with: otherwise reads that clustering placed can be left out or counted with another isoform. After `trackcluster cluster`, give one less than its `--sw-score` (`10` for its default `11`): `cluster` protects scores at or above its cutoff, and counting takes scores above. Both need unique mode and cannot be combined with `--assign-against-catalog`.
 - `--out/-o`: output prefix
 
 Outputs (`--out <prefix>`):
