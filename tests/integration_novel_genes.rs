@@ -58,6 +58,10 @@ fn inputs(novel_reads: usize, known: bool) -> TestDir {
 }
 
 fn flow(input: &Path, out: &Path) -> Command {
+    flow_with_prefix(input, out, "sample")
+}
+
+fn flow_with_prefix(input: &Path, out: &Path, prefix: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
     cmd.args(["flow", "--reference"])
         .arg(input.join("ref.bed"))
@@ -65,7 +69,7 @@ fn flow(input: &Path, out: &Path) -> Command {
         .arg(input.join("reads.bed"))
         .arg("--output-root")
         .arg(out)
-        .args(["--prefix", "sample", "--heartbeat-seconds", "0"]);
+        .args(["--prefix", prefix, "--heartbeat-seconds", "0"]);
     cmd
 }
 
@@ -398,6 +402,87 @@ fn recount_rejects_missing_or_tampered_novel_selection_before_replacing_results(
         );
         assert_eq!(before, fs::read(out.join("sample_isoform.bed")).unwrap());
     }
+}
+
+#[test]
+fn recount_binds_both_known_and_novel_gene_runs_to_the_prefix() {
+    for replaced in ["known0", "novel0"] {
+        let input = inputs(5, true);
+        let out = TestDir::new("prefix-gene-runs");
+        assert_success(
+            &flow(&input, &out)
+                .arg("--find-novel-genes")
+                .output()
+                .unwrap(),
+            "initial discovery",
+        );
+        let counts = fs::read(out.join("sample_isoform_count.csv")).unwrap();
+        let mapping = fs::read(out.join("sample_read_to_isoform.tsv")).unwrap();
+        let reads = input.join("reads.bed");
+        fs::write(
+            &reads,
+            fs::read_to_string(&reads)
+                .unwrap()
+                .replace(replaced, "other_read"),
+        )
+        .unwrap();
+        assert_success(
+            &flow_with_prefix(&input, &out, "other")
+                .arg("--find-novel-genes")
+                .output()
+                .unwrap(),
+            "second prefix",
+        );
+        rejected(
+            recount(&input, &out, "clusterj").output().unwrap(),
+            "no longer matches",
+        );
+        assert_eq!(
+            fs::read(out.join("sample_isoform_count.csv")).unwrap(),
+            counts
+        );
+        assert_eq!(
+            fs::read(out.join("sample_read_to_isoform.tsv")).unwrap(),
+            mapping
+        );
+    }
+}
+
+#[test]
+fn recount_checks_novel_ids_against_retained_region_marks() {
+    let input = inputs(5, true);
+    let out = TestDir::new("retained-region-ids");
+    assert_success(
+        &flow(&input, &out)
+            .arg("--find-novel-genes")
+            .output()
+            .unwrap(),
+        "discovery",
+    );
+    let path = out.join("sample_novel_discovery.json");
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let catalog = fs::read(out.join("sample_isoform_novel.bed")).unwrap();
+    for change in [serde_json::json!([]), serde_json::json!(["KNOWN"])] {
+        let mut selection = original.clone();
+        selection["novel_genes"] = change;
+        fs::write(&path, serde_json::to_vec(&selection).unwrap()).unwrap();
+        rejected(
+            recount(&input, &out, "clusterj").output().unwrap(),
+            "differs from retained regions",
+        );
+        assert_eq!(
+            fs::read(out.join("sample_isoform_novel.bed")).unwrap(),
+            catalog
+        );
+    }
+    let mut legacy = original;
+    legacy["schema_version"] = 1.into();
+    legacy.as_object_mut().unwrap().remove("gene_runs");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    rejected(
+        recount(&input, &out, "clusterj").output().unwrap(),
+        "rerun flow without --count-only",
+    );
 }
 
 #[test]

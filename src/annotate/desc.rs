@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::annotate::addgene::{add_gene, AddGeneOpts};
+use crate::annotate::addgene::{add_gene, gene_name as reference_gene_field, AddGeneOpts};
 use crate::model::{Strand, Transcript};
 
 const FIGURE2_UTR_MIN_PERCENT: u128 = 5;
@@ -125,6 +125,14 @@ pub enum UnclassifiedReason {
 }
 
 impl UnclassifiedReason {
+    fn from_class4(class: &str) -> Self {
+        if class.starts_with("all_matched") {
+            Self::MatchedWithinUtrThreshold
+        } else {
+            Self::NoFigure2Event
+        }
+    }
+
     /// Stable identifier used in the run log.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -145,7 +153,18 @@ impl DescResult {
         {
             return None;
         }
-        Some(self.reason_without_class12(isoform_id))
+        let mut reason = UnclassifiedReason::NoReferenceAtLocus;
+        for row in self
+            .class4_rows
+            .iter()
+            .filter(|row| row.isoform_id == isoform_id)
+        {
+            reason = UnclassifiedReason::from_class4(&row.class);
+            if reason == UnclassifiedReason::MatchedWithinUtrThreshold {
+                break;
+            }
+        }
+        Some(reason)
     }
 
     /// Every isoform in `isoform_ids` without a `class12` row, with the reason.
@@ -158,27 +177,27 @@ impl DescResult {
             .iter()
             .map(|row| row.isoform_id.as_str())
             .collect();
+        let mut reasons = HashMap::new();
+        for row in &self.class4_rows {
+            let reason = UnclassifiedReason::from_class4(&row.class);
+            let entry = reasons.entry(row.isoform_id.as_str()).or_insert(reason);
+            if reason == UnclassifiedReason::MatchedWithinUtrThreshold {
+                *entry = reason;
+            }
+        }
         isoform_ids
             .into_iter()
             .filter(|isoform_id| !classified.contains(isoform_id))
-            .map(|isoform_id| (isoform_id, self.reason_without_class12(isoform_id)))
+            .map(|id| {
+                (
+                    id,
+                    reasons
+                        .get(id)
+                        .copied()
+                        .unwrap_or(UnclassifiedReason::NoReferenceAtLocus),
+                )
+            })
             .collect()
-    }
-
-    fn reason_without_class12(&self, isoform_id: &str) -> UnclassifiedReason {
-        let mut class4 = self
-            .class4_rows
-            .iter()
-            .filter(|row| row.isoform_id == isoform_id)
-            .map(|row| row.class.as_str())
-            .peekable();
-        if class4.peek().is_none() {
-            UnclassifiedReason::NoReferenceAtLocus
-        } else if class4.any(|class| class.starts_with("all_matched")) {
-            UnclassifiedReason::MatchedWithinUtrThreshold
-        } else {
-            UnclassifiedReason::NoFigure2Event
-        }
     }
 }
 
@@ -194,16 +213,11 @@ fn gene_name(tx: &Transcript) -> &str {
     tx.metadata().gene_id().unwrap_or("none")
 }
 
-fn genes(tx: &Transcript) -> Vec<&str> {
-    let gene_field = gene_name(tx);
-    if gene_field == "none" {
-        return Vec::new();
-    }
+fn genes(gene_field: &str) -> impl Iterator<Item = &str> {
     gene_field
         .split("||")
         .map(str::trim)
         .filter(|gene| !gene.is_empty() && *gene != "none")
-        .collect()
 }
 
 fn same_comparison_locus(tx: &Transcript, reference: &Transcript) -> bool {
@@ -654,7 +668,7 @@ fn flow_desc(tx: &Transcript, refs: &[Transcript], opts: DescOpts) -> DescRow {
     DescRow {
         isoform_id: tx.name.clone(),
         ref_id: reference.name.clone(),
-        gene: gene_name(reference).to_owned(),
+        gene: reference_gene_field(reference).to_owned(),
         miss: desc_to_text(&miss_desc),
         extra: desc_to_text(&extra_desc),
     }
@@ -671,20 +685,44 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
         tx
     };
 
-    let mut iso_by_gene: HashMap<String, Vec<Transcript>> = HashMap::new();
-    for tx in isoforms {
-        for gene in genes(tx) {
-            iso_by_gene
+    let mut ref_by_gene: HashMap<String, Vec<Transcript>> = HashMap::new();
+    for tx in references {
+        for gene in genes(reference_gene_field(tx)) {
+            ref_by_gene
                 .entry(gene.to_owned())
                 .or_default()
                 .push(with_exons_joined(tx));
         }
     }
 
-    let mut ref_by_gene: HashMap<String, Vec<Transcript>> = HashMap::new();
-    for tx in references {
-        for gene in genes(tx) {
-            ref_by_gene
+    let mut reference = HashSet::new();
+    let mut iso_by_gene: HashMap<String, Vec<Transcript>> = HashMap::new();
+    for tx in isoforms {
+        // A BED12 reference copied into the catalog has neither type nor gene metadata.
+        // Identify that copy by its original ID and geometry before supplying its gene.
+        let plain_reference = tx.metadata().gene_id_field().is_none()
+            && ttype(tx).is_none()
+            && ref_by_gene.get(&tx.name).is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r.name == tx.name
+                        && r.chrom == tx.chrom
+                        && r.strand == tx.strand
+                        && r.tx_start == tx.tx_start
+                        && r.tx_end == tx.tx_end
+                        && r.intron_intervals().eq(tx.intron_intervals())
+                        && r.metadata().gene_id_field().is_none()
+                })
+            });
+        if plain_reference || is_isoform_anno(tx) {
+            reference.insert(tx.name.clone());
+        }
+        let field = if plain_reference {
+            tx.name.as_str()
+        } else {
+            gene_name(tx)
+        };
+        for gene in genes(field) {
+            iso_by_gene
                 .entry(gene.to_owned())
                 .or_default()
                 .push(with_exons_joined(tx));
@@ -699,10 +737,10 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
     // such, so that every isoform with a gene is in the description files.
     let mut novel_gene: HashSet<String> = HashSet::new();
     for tx in isoforms {
-        let tx_genes = genes(tx);
-        if is_isoform_anno(tx)
-            || tx_genes.is_empty()
-            || tx_genes.iter().any(|gene| ref_by_gene.contains_key(*gene))
+        let mut tx_genes = genes(gene_name(tx)).peekable();
+        if reference.contains(&tx.name)
+            || tx_genes.peek().is_none()
+            || tx_genes.any(|gene| ref_by_gene.contains_key(gene))
             || !novel_gene.insert(tx.name.clone())
         {
             continue;
@@ -779,7 +817,7 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
                 desc_rows.push(DescRow {
                     isoform_id: tx.name.clone(),
                     ref_id: nearest_ref.name.clone(),
-                    gene: gene_name(nearest_ref).to_owned(),
+                    gene: reference_gene_field(nearest_ref).to_owned(),
                     miss: desc_to_text(&miss_desc),
                     extra: desc_to_text(&extra_desc),
                 });
@@ -916,12 +954,6 @@ fn describe_impl(isoforms: &[Transcript], references: &[Transcript], opts: DescO
     ] {
         set.retain(|isoform_id| !alternative_splice_site.contains(isoform_id));
     }
-
-    let reference: HashSet<String> = isoforms
-        .iter()
-        .filter(|tx| is_isoform_anno(tx))
-        .map(|tx| tx.name.clone())
-        .collect();
 
     let mut isoform_ids: Vec<String> = isoforms.iter().map(|tx| tx.name.clone()).collect();
     isoform_ids.sort();
@@ -1903,6 +1935,36 @@ mod tests {
     }
 
     #[test]
+    fn bulk_unclassified_reasons_preserve_input_order_and_match_priority() {
+        let result = DescResult {
+            class4_rows: [
+                ("a", "all_matched"),
+                ("b", "new_junction"),
+                ("a", "other"),
+                ("c", "other"),
+                ("c", "all_matched_<_ref"),
+            ]
+            .into_iter()
+            .map(|(id, class)| Class4Row {
+                isoform_id: id.into(),
+                class: class.into(),
+            })
+            .collect(),
+            class12_rows: vec![Class12Row {
+                isoform_id: "b".into(),
+                class: "new_junction".into(),
+            }],
+            ..Default::default()
+        };
+        let ids = ["c", "b", "unknown", "a", "c"];
+        let expected: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| result.unclassified_reason(id).map(|reason| (id, reason)))
+            .collect();
+        assert_eq!(result.unclassified(ids), expected);
+    }
+
+    #[test]
     fn unclassified_isoforms_are_listed_with_the_reason() {
         let refs = [make_tx(
             "ref",
@@ -2001,6 +2063,24 @@ mod tests {
             ));
         }
         describe(&isoforms, &[reference], opts)
+    }
+
+    #[test]
+    fn bed12_reference_supplies_the_gene_for_its_splice_variant() {
+        let mut known = make_tx("KNOWN", &[(100, 200), (300, 400)], "isoform_anno", "KNOWN");
+        known.extra_fields.clear();
+        let alt = make_tx("alt", &[(100, 180), (300, 400)], "nanopore_read", "KNOWN");
+        let result = describe(
+            &[known.clone(), alt],
+            &[known],
+            DescOpts::for_settled_junctions(),
+        );
+        assert_eq!(class_of(&result, "KNOWN"), Some("reference"));
+        assert_eq!(class_of(&result, "alt"), Some("new_junction"));
+        assert!(result
+            .desc_rows
+            .iter()
+            .all(|row| row.gene == "KNOWN" && row.ref_id == "KNOWN"));
     }
 
     #[test]

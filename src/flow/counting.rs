@@ -192,11 +192,12 @@ pub(super) fn select_unique_read_to_isoform_by_gene(
                 gene_options.three_prime_offset = recorded.unique_assignment_three_prime_offset;
             }
         }
-        let gene_selection = crate::count::select_unique_assignments(
+        let gene_selection = crate::count::select_unique_assignments_for_mode(
             &reads,
             &isoforms,
             &read_to_isoform,
             gene_options,
+            cluster_mode,
         )?;
         selected
             .read_to_isoform

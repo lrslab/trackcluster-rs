@@ -401,17 +401,15 @@ fn should_drop_read(
     container_dropped: bool,
     params: FilterParams,
 ) -> bool {
-    if params.mode == DistanceMode::Ratio
-        || params.sw_score < 0
-        || i64::from(track.tx.score) < params.sw_score
-    {
+    let sl_evidence =
+        |score| crate::cluster::ClusterMode::Cluster.has_sl_evidence(score, params.sw_score);
+    if params.mode == DistanceMode::Ratio || !sl_evidence(track.tx.score) {
         return true;
     }
     // The second-pass SL exception must retain a live, independently SL-scored
     // representative; copying subreads into a plain or dropped read loses that
     // evidence in later pairs or batches. References keep their identity rule.
-    if container.is_read() && (container_dropped || i64::from(container.tx.score) < params.sw_score)
-    {
+    if container.is_read() && (container_dropped || !sl_evidence(container.tx.score)) {
         return false;
     }
     if track.tx.chrom != container.tx.chrom || track.tx.strand != container.tx.strand {

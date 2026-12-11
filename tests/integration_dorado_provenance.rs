@@ -150,6 +150,120 @@ fn terrence_dorado_chain_recovers_rg_model_and_nonapplicable_threshold() {
 }
 
 #[test]
+fn dorado_basecaller_selectors_are_checked_against_the_resolved_read_group_model() {
+    for (selector, compatible) in [
+        ("sup@v5.2.0", true),
+        ("sup@v5.2", true),
+        ("sup@latest", true),
+        ("sup", true),
+        ("sup@v5.2,m6A_DRACH@v1", true),
+        ("/models/rna004_130bps_sup@v5.2.0", true),
+        ("hac@v5.2.0", false),
+        ("hac", false),
+        ("sup@v5.2.1", false),
+        ("sup@v5", false),
+        ("sup@v5..2", false),
+        ("sup@v5.2.0.1", false),
+        ("hac@v5.2,m6A_DRACH@v1", false),
+        ("rna002_70bps_sup@v5.2.0", false),
+        ("/models/sup@v5.2.0", false),
+    ] {
+        let mut caller = CALLER.replace("rna004_130bps_sup@v5.2.0", selector);
+        if selector.contains(',') {
+            caller = caller.replace(" --modified-bases m6A_DRACH m5C_2OmeC", "");
+        }
+        let header = format!("{caller}{ALIGNER}{}", rg("rg", MODEL, None));
+        let (root, out) = run(&header, &[(Some("rg"), None)], &[]);
+        if compatible {
+            assert_eq!(
+                metadata(&root, &out)["provenance_status"],
+                "verified_from_pg",
+                "{selector}"
+            );
+        } else {
+            rejects(&root, &out, "@RG basecall_model conflicts");
+        }
+    }
+}
+
+#[test]
+fn inline_modification_codes_and_versions_must_include_the_resolved_model() {
+    for (modifications, compatible) in [
+        ("m5C_2OmeC@v1", false),
+        ("m6A_DRACH@v2", false),
+        ("m5C_2OmeC@v1,m6A_DRACH@v1", true),
+        ("m6A_DRACH@latest", true),
+        ("m6A_DRACH", true),
+    ] {
+        let caller = CALLER
+            .replace(
+                "rna004_130bps_sup@v5.2.0",
+                &format!("sup@v5.2,{modifications}"),
+            )
+            .replace(" --modified-bases m6A_DRACH m5C_2OmeC", "");
+        let (root, out) = run(
+            &format!("{caller}{}", rg("rg", MODEL, None)),
+            &[(Some("rg"), None)],
+            &[],
+        );
+        if compatible {
+            assert_eq!(
+                metadata(&root, &out)["provenance_status"],
+                "verified_from_pg"
+            );
+        } else {
+            rejects(&root, &out, "inline modification selector");
+        }
+    }
+}
+
+#[test]
+fn options_before_the_simplex_model_cannot_hide_or_create_a_conflict() {
+    // UHRR places the device and poly(A) options before the positional model.
+    // A model-shaped option value must not be taken for that positional model.
+    for (options, selector, compatible) in [
+        (
+            "--device cuda:0 --recursive --estimate-poly-a",
+            "hac@v5.2.0,m6A_DRACH",
+            false,
+        ),
+        (
+            "--models-directory /models/hac@v5.2.0 --device=cuda:0",
+            "sup@v5.2.0",
+            true,
+        ),
+        (
+            "--models-directory /models/sup@v5.2.0 -r",
+            "hac@v5.2.0",
+            false,
+        ),
+        (
+            "--modified-bases m6A_DRACH m5C_2OmeC --emit-moves",
+            "hac@v5.2.0",
+            false,
+        ),
+    ] {
+        let caller = CALLER.replace(
+            "\"rna004_130bps_sup@v5.2.0\" reads --modified-bases m6A_DRACH m5C_2OmeC",
+            &format!("{options} \"{selector}\" reads"),
+        );
+        let (root, out) = run(
+            &format!("{caller}{}", rg("rg", MODEL, None)),
+            &[(Some("rg"), None)],
+            &[],
+        );
+        if compatible {
+            assert_eq!(
+                metadata(&root, &out)["provenance_status"],
+                "verified_from_pg"
+            );
+        } else {
+            rejects(&root, &out, "@RG basecall_model conflicts");
+        }
+    }
+}
+
+#[test]
 fn every_used_read_group_must_support_the_target_model() {
     let header = format!(
         "{CALLER}{ALIGNER}{}{}",

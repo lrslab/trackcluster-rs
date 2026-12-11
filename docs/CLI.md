@@ -381,8 +381,10 @@ With `--find-novel-genes`, additional outputs are:
 - `<prefix>_novel_unused.bed`: unmatched reads excluded before clustering;
   also included in the merged `_unused.bed`. Reads rejected by clustering
   itself are in their per-gene and merged unused outputs.
-- `<prefix>_novel_discovery.json`: selection settings, selected gene IDs,
-  tool identity and artifact hashes, verified before recounting.
+- `<prefix>_novel_discovery.json` records selection settings, selected gene IDs,
+  tool identity, artifact hashes and the completed run hash of every selected gene.
+  Recount verifies these against the current gene directories and retained region marks.
+  Run discovery again to upgrade a version 1 selection.
 - `<prefix>_isoform_novel.bed`: read-derived isoforms from the retained novel
   genes; these also appear in the main `_isoform.bed` and all final counts.
   In the description files they have `reference_id` `none`, class4
@@ -1112,12 +1114,9 @@ or counted with another isoform.
 - `--same-junction-3prime-offset` (default: `50`): how far in bp a read without
   introns may run past an isoform's 3' end. Repeat the value the isoforms were
   clustered with.
-- `--sw-score` (default: `-1`, no SL evidence): the SL score cutoff. A read
-  with a score above the cutoff carries SL evidence, as in junction-mode
-  clustering: after `trackcluster clusterj`, repeat its value.
-  `trackcluster cluster` protects reads with a score at or above its cutoff,
-  which is `11` unless it is given another: after `cluster`, give one less,
-  `10` for its default.
+- Pass the discovery cutoff with `--sw-score` (default `-1`, SL evidence disabled).
+  The default `--cluster-mode clusterj` uses scores above the cutoff.
+  Use `--cluster-mode cluster` with an overlap catalog to include scores equal to the cutoff.
 
 `--unique-assignment-junction-offset` and `--unique-assignment-3prime-offset`
 default to `15` and `30` here.
@@ -1153,7 +1152,7 @@ Input:
 - `--assignment-mode`: `unique` (default) or `fractional`; recount mode assigns each read as discovery runs do for unique counting ([rules](PIPELINE.md#how-a-reads-isoform-is-chosen)) and splits mapped candidates for fractional counting. Fixed-catalog mode requires `unique` and uses the rules above.
 - `--unique-assignment-junction-offset` (default: `15`): unique-assignment intron tolerance in bp
 - `--unique-assignment-3prime-offset` (default: `30`): distance within which 3' ends count as the same end when clustered reads are assigned; cannot be combined with `--assign-against-catalog`, which does not compare 3' ends that way
-- `--same-junction-3prime-offset` (default: `50`), `--sw-score` (default: `-1`, no SL evidence): how far in bp a read without introns may run past an isoform's 3' end, and the SL score cutoff. Repeat the values the isoforms were clustered with: otherwise reads that clustering placed can be left out or counted with another isoform. After `trackcluster cluster`, give one less than its `--sw-score` (`10` for its default `11`): `cluster` protects scores at or above its cutoff, and counting takes scores above. Both need unique mode and cannot be combined with `--assign-against-catalog`.
+- `--same-junction-3prime-offset` (default `50`) sets how far in bp a read without introns may run past an isoform's 3' end. `--sw-score` (default `-1`, SL evidence disabled) sets the SL score cutoff. Repeat the discovery values for unique assignment of clustered reads. Use `--cluster-mode cluster` for overlap clustering to include scores equal to the cutoff. The default `clusterj` uses scores above it.
 - `--out/-o`: output prefix
 
 Outputs (`--out <prefix>`):

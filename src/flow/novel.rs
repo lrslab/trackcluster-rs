@@ -12,9 +12,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::annotate::addgene::{overlaps_reference, AddGeneOpts};
+use crate::annotate::addgene::{
+    gene_name as reference_gene_field, overlaps_reference, AddGeneOpts,
+};
 use crate::flow::artifact_layout::validate_pipeline_gene_namespace;
-use crate::flow::artifact_manifest::{atomic_copy, atomic_write_with, InputArtifact, ToolIdentity};
+use crate::flow::artifact_manifest::{
+    atomic_copy, atomic_write_with, InputArtifact, ToolIdentity, MANIFEST_FILE_NAME,
+};
 use crate::flow::config::NovelGeneConfig;
 use crate::flow::full::BatchRunOptions;
 use crate::flow::path_key::{
@@ -48,6 +52,8 @@ pub(super) struct Selection {
     pub(super) genes: Vec<String>,
     pub(super) novel_genes: Vec<String>,
     artifacts: Vec<InputArtifact>,
+    #[serde(default)]
+    gene_runs: Vec<InputArtifact>,
     tool: ToolIdentity,
 }
 
@@ -72,7 +78,7 @@ pub(super) fn load(root: &Path, prefix: &str) -> anyhow::Result<Option<Selection
     InputArtifact::from_file("novel selection", &manifest)?;
     let selection: Selection = serde_json::from_slice(&fs::read(&manifest)?)
         .with_context(|| format!("read novel-gene selection {manifest:?}"))?;
-    if selection.schema_version != 1 {
+    if selection.schema_version != 2 {
         bail!("unsupported novel-gene selection schema; rerun flow without --count-only");
     }
     selection.config.validate()?;
@@ -80,7 +86,9 @@ pub(super) fn load(root: &Path, prefix: &str) -> anyhow::Result<Option<Selection
     validate_gene_ids(selection.genes.iter().map(String::as_str))?;
     validate_gene_ids(selection.novel_genes.iter().map(String::as_str))?;
     let selected: HashSet<_> = selection.genes.iter().collect();
-    if !selection.novel_genes.iter().all(|g| selected.contains(g)) {
+    if selected.len() != selection.genes.len()
+        || !selection.novel_genes.iter().all(|g| selected.contains(g))
+    {
         bail!("novel-gene selection is inconsistent; rerun flow without --count-only");
     }
     if selection.artifacts.len() != ARTIFACT_SUFFIXES.len() {
@@ -100,7 +108,60 @@ pub(super) fn load(root: &Path, prefix: &str) -> anyhow::Result<Option<Selection
             );
         }
     }
+    // The retained region marks are independent, hashed evidence of which genes
+    // belong in the novel-only catalog, including a legitimately empty selection.
+    let mut novel: HashSet<_> = selection.novel_genes.iter().map(String::as_str).collect();
+    if novel.len() != selection.novel_genes.len() {
+        bail!("duplicate gene in novel-gene selection; rerun flow without --count-only");
+    }
+    for region in read_bed12(path(root, prefix, "_novel_regions.bed")?)? {
+        if !novel.remove(region?.name.as_str()) {
+            bail!("novel-gene selection differs from retained regions; rerun flow without --count-only");
+        }
+    }
+    if !novel.is_empty() {
+        bail!(
+            "novel-gene selection differs from retained regions; rerun flow without --count-only"
+        );
+    }
+    if selection.gene_runs.len() != selection.genes.len() {
+        bail!("novel-gene selection has incomplete gene run evidence; rerun flow without --count-only");
+    }
+    for (gene, recorded) in selection.genes.iter().zip(&selection.gene_runs) {
+        let current = gene_run(root, gene)?;
+        if recorded.role != *gene
+            || recorded.sha256 != current.sha256
+            || recorded.bytes != current.bytes
+        {
+            bail!("novel-gene selection for prefix {prefix:?} no longer matches the completed run for gene {gene:?}; rerun flow without --count-only");
+        }
+    }
     Ok(Some(selection))
+}
+
+fn gene_run(root: &Path, gene: &str) -> anyhow::Result<InputArtifact> {
+    let manifest = gene_dir_path(root, &GeneId::parse(gene)?)?.join(MANIFEST_FILE_NAME);
+    InputArtifact::from_file(gene, &manifest).with_context(|| {
+        format!("verify completed run for gene {gene:?}; rerun flow without --count-only")
+    })
+}
+
+pub(super) fn complete(root: &Path, prefix: &str, mut selection: Selection) -> anyhow::Result<()> {
+    selection.gene_runs = selection
+        .genes
+        .iter()
+        .map(|gene| gene_run(root, gene))
+        .collect::<anyhow::Result<_>>()?;
+    atomic_write_with(&path(root, prefix, SELECTION_SUFFIX)?, |w| {
+        serde_json::to_writer_pretty(&mut *w, &selection)?;
+        writeln!(w)?;
+        Ok(())
+    })?;
+    publish_prepared_gene_list(
+        root,
+        &SafePathComponent::parse("output prefix", prefix)?,
+        &selection.genes,
+    )
 }
 
 pub(super) fn clear(root: &Path, prefix: &str) -> anyhow::Result<()> {
@@ -293,9 +354,7 @@ pub(super) fn prepare(
         for tx in read_bed12(reference)? {
             let tx = tx?;
             namespace.extend(
-                tx.metadata()
-                    .gene_id()
-                    .unwrap_or(&tx.name)
+                reference_gene_field(&tx)
                     .split("||")
                     .map(str::trim)
                     .filter(|g| !g.is_empty() && *g != "none")
@@ -451,13 +510,14 @@ pub(super) fn prepare(
         atomic_copy(staged, &path(&args.output_root, prefix, suffix)?)?;
     }
     let selection = Selection {
-        schema_version: 1,
+        schema_version: 2,
         config,
         fraction_read: options.fraction_read,
         fraction_ref: options.fraction_ref,
         genes,
         novel_genes,
         tool: ToolIdentity::current(),
+        gene_runs: Vec::new(),
         artifacts: ARTIFACT_SUFFIXES
             .iter()
             .map(|suffix| {
@@ -466,12 +526,6 @@ pub(super) fn prepare(
             .collect::<anyhow::Result<_>>()?,
     };
     write_prepared_gene_path_map(&args.output_root, &component, &selection.genes)?;
-    atomic_write_with(&path(&args.output_root, prefix, SELECTION_SUFFIX)?, |w| {
-        serde_json::to_writer_pretty(&mut *w, &selection)?;
-        writeln!(w)?;
-        Ok(())
-    })?;
-    publish_prepared_gene_list(&args.output_root, &component, &selection.genes)?;
     eprintln!(
         "novel-gene discovery: candidates={} retained={} min_reads={}",
         candidates.len(),

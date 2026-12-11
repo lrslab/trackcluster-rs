@@ -597,8 +597,9 @@ clustered with. A recount takes it from the per-gene discovery records, like
 the SL score cutoff below, and lists several values when genes were clustered
 with different ones. A spliced read is not held to it.
 
-`sl_evidence_sw_score` is the `--sw-score` cutoff: a read with a higher BED
-score carries SL evidence for its 5' end, as in clustering. `none` means no
+`sl_evidence_sw_score` records the discovery cutoff. The
+`sl_evidence_comparison` row gives `greater_than` for junction clustering and
+`greater_than_or_equal` for overlap clustering. `none` means no
 read does. A recount takes it from the
 per-gene discovery records, so it need not be repeated on the command line;
 several values are listed, separated by commas, when genes were clustered with

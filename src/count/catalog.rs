@@ -73,7 +73,12 @@ pub fn assign_reads_to_catalog(
 ) -> anyhow::Result<CatalogAssignmentResult> {
     anyhow::ensure!(!isoforms.is_empty(), "fixed isoform catalog is empty");
     crate::identity::validate_isoform_ids(isoforms)?;
-    let reads_by_name: BTreeMap<_, _> = read_structures_by_name(reads)?.into_iter().collect();
+    let joined_reads = super::joined_read_blocks(reads);
+    let reads_by_name: BTreeMap<_, _> = read_structures_by_name(reads, &joined_reads)?
+        .into_iter()
+        .collect();
+    let catalog = super::assignment_catalog(isoforms);
+    let isoforms = catalog.as_ref();
 
     let mut by_chrom: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, isoform) in isoforms.iter().enumerate() {

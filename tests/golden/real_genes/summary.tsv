@@ -7,8 +7,8 @@ CniI.g359	sl_off	0adcb4ad49e8	0	246	0	233	13	0	44	11	1	94	2	-	-
 CniI.g359	sw_score_11	0adcb4ad49e8	0	246	0	233	13	0	61	12	1	0	2	matched_splice_chain_within_5_percent=1	-
 CniII.g3599	sl_off	cc04d8c9f430	0	411	0	383	28	0	2	8	1	277	0	-	-
 CniII.g3599	sw_score_11	cc04d8c9f430	0	411	0	383	28	0	91	10	1	10	1	-	-
-CniII.g3637	sl_off	b6dce1005524	0	1836	0	1769	64	3	118	22	1	264	10	-	junction_mismatch=1;starts_in_intron=2
-CniII.g3637	sw_score_11	b6dce1005524	0	1836	0	1769	64	3	221	25	1	0	10	-	junction_mismatch=1;starts_in_intron=2
+CniII.g3637	sl_off	b6dce1005524	0	1836	0	1769	65	2	118	22	1	264	10	-	starts_in_intron=2
+CniII.g3637	sw_score_11	b6dce1005524	0	1836	0	1769	65	2	221	25	1	0	10	-	starts_in_intron=2
 CniII.g4212	sl_off	0572b11f8487	0	234	0	223	9	2	19	10	1	0	3	-	retains_intron=1;starts_in_intron=1
 CniII.g4212	sw_score_11	0572b11f8487	0	234	0	224	9	1	85	13	1	0	3	-	starts_in_intron=1
 gene-ARPC4	sl_off	95f201f1f0da	0	2201	0	2162	39	0	563	28	4	1860	6	-	-

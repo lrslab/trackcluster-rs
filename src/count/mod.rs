@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use crate::cluster::ClusterMode;
 use crate::model::{Coord, Interval, Strand, Transcript};
 
 /// Quantify every input read against a fixed isoform catalog without discovery.
@@ -382,27 +384,55 @@ fn transcript_exon_len(tx: &Transcript) -> u64 {
     tx.exons.iter().map(|exon| u64::from(exon.len())).sum()
 }
 
-fn same_read_alignment(left: &Transcript, right: &Transcript) -> bool {
-    left.chrom == right.chrom
-        && left.strand == right.strand
-        && left.tx_start == right.tx_start
-        && left.tx_end == right.tx_end
-        && left.exons == right.exons
-        && gene_name(left) == gene_name(right)
+/// Compare biological exons while keeping the BED blocks of the input catalog intact.
+fn assignment_catalog(isoforms: &[Transcript]) -> Cow<'_, [Transcript]> {
+    if !isoforms.iter().any(Transcript::has_abutting_exons) {
+        return Cow::Borrowed(isoforms);
+    }
+    let mut catalog = isoforms.to_vec();
+    for isoform in &mut catalog {
+        isoform.join_exons_that_abut();
+    }
+    Cow::Owned(catalog)
 }
 
-fn read_structures_by_name(reads: &[Transcript]) -> anyhow::Result<HashMap<&str, &Transcript>> {
+// Most reads need no copy, including in a large sample with just a few split blocks.
+fn joined_read_blocks(reads: &[Transcript]) -> HashMap<usize, Transcript> {
+    reads
+        .iter()
+        .enumerate()
+        .filter(|(_, read)| read.has_abutting_exons())
+        .map(|(index, read)| {
+            let mut read = read.clone();
+            read.join_exons_that_abut();
+            (index, read)
+        })
+        .collect()
+}
+
+fn read_structures_by_name<'a>(
+    reads: &'a [Transcript],
+    joined: &'a HashMap<usize, Transcript>,
+) -> anyhow::Result<HashMap<&'a str, &'a Transcript>> {
     let mut reads_by_name: HashMap<&str, (usize, &Transcript)> = HashMap::new();
     for (index, read) in reads.iter().enumerate() {
+        let read = joined.get(&index).unwrap_or(read);
         let read_id = read.name.as_str();
         if read_id.is_empty() {
             anyhow::bail!("read id must not be empty at reads index {index}");
         }
         match reads_by_name.get(read_id).copied() {
-            Some((first_index, existing)) if !same_read_alignment(existing, read) => {
+            Some((first_index, existing))
+                if !crate::identity::same_read_alignment(existing, read) =>
+            {
                 anyhow::bail!(
                     "read id {read_id:?} has conflicting alignments at reads indices {first_index} and {index}; unique assignment requires one unambiguous structure per molecule (identical duplicate rows are allowed)"
                 );
+            }
+            // One molecule can have duplicate records with the same alignment.
+            // Use its strongest observed SL score regardless of input order.
+            Some((first_index, existing)) if read.score > existing.score => {
+                reads_by_name.insert(read_id, (first_index, read));
             }
             Some(_) => {}
             None => {
@@ -1078,6 +1108,7 @@ fn equally_fitting(
     candidates: &[(usize, u64)],
     isoforms: &[Transcript],
     options: UniqueAssignmentOptions,
+    cluster_mode: ClusterMode,
 ) -> Vec<Fit> {
     let tolerance = u64::from(options.junction_offset);
     let three_prime_tolerance = u64::from(options.three_prime_offset);
@@ -1111,7 +1142,7 @@ fn equally_fitting(
     }
     // SL evidence says the read's 5' end is a transcript start, not a break. Keep the
     // read with an isoform that starts there, as junction clustering does.
-    let has_sl_evidence = options.sw_score >= 0 && i64::from(read.score) > options.sw_score;
+    let has_sl_evidence = cluster_mode.has_sl_evidence(read.score, options.sw_score);
     if has_sl_evidence
         && evidence
             .iter()
@@ -1634,7 +1665,26 @@ pub fn select_unique_assignments(
     read_to_isoform: &[(String, String)],
     options: UniqueAssignmentOptions,
 ) -> anyhow::Result<UniqueSelection> {
-    let reads_by_name = read_structures_by_name(reads)?;
+    select_unique_assignments_for_mode(
+        reads,
+        isoforms,
+        read_to_isoform,
+        options,
+        ClusterMode::Clusterj,
+    )
+}
+
+pub(crate) fn select_unique_assignments_for_mode(
+    reads: &[Transcript],
+    isoforms: &[Transcript],
+    read_to_isoform: &[(String, String)],
+    options: UniqueAssignmentOptions,
+    cluster_mode: ClusterMode,
+) -> anyhow::Result<UniqueSelection> {
+    let joined_reads = joined_read_blocks(reads);
+    let reads_by_name = read_structures_by_name(reads, &joined_reads)?;
+    let catalog = assignment_catalog(isoforms);
+    let isoforms = catalog.as_ref();
 
     let mut isoforms_by_name: HashMap<&str, usize> = HashMap::with_capacity(isoforms.len());
     for (isoform_idx, isoform) in isoforms.iter().enumerate() {
@@ -1861,7 +1911,7 @@ pub fn select_unique_assignments(
 provide the matching --reads/manifest reads BED"
                 )
             })?;
-            equally_fitting(read, &candidate_fits, isoforms, options)
+            equally_fitting(read, &candidate_fits, isoforms, options, cluster_mode)
         };
         assigned_reads.push(ReadFits {
             id: read_id,
@@ -2121,13 +2171,26 @@ pub fn write_clustered_assignment_provenance_to_writer<W: std::io::Write>(
     writer: &mut W,
     applied_options: &BTreeSet<UniqueAssignmentOptions>,
 ) -> Result<(), std::io::Error> {
+    write_clustered_assignment_provenance_for_mode(writer, applied_options, ClusterMode::Clusterj)
+}
+
+pub(crate) fn write_clustered_assignment_provenance_for_mode<W: std::io::Write>(
+    writer: &mut W,
+    applied_options: &BTreeSet<UniqueAssignmentOptions>,
+    cluster_mode: ClusterMode,
+) -> Result<(), std::io::Error> {
     let junction_offset = applied_values(
         applied_options,
         |options| options.junction_offset,
         u32::to_string,
     );
     writer.write_all(matching_policy_provenance(&junction_offset).as_bytes())?;
-    writer.write_all(clustered_read_policy_provenance(applied_options).as_bytes())
+    writer.write_all(clustered_read_policy_provenance(applied_options).as_bytes())?;
+    let comparison = match cluster_mode {
+        ClusterMode::Clusterj => "greater_than",
+        ClusterMode::Cluster => "greater_than_or_equal",
+    };
+    writeln!(writer, "sl_evidence_comparison\t{comparison}")
 }
 
 /// Write effective unique-assignment policy to an existing writer.
@@ -3855,6 +3918,74 @@ mod tests {
         ));
         let selection = select_with(&reads, &isoforms, UniqueAssignmentOptions::default());
         assert_eq!(reads_per_isoform(&selection), [("long", 51)]);
+    }
+
+    #[test]
+    fn abutting_blocks_do_not_change_terminal_overhang_or_duplicate_alignment() {
+        let options = UniqueAssignmentOptions::default();
+        let catalog = [isoform(
+            "iso",
+            &[(100, 200), (300, 350), (350, 400), (500, 600)],
+        )];
+        let unsplit = [(295, 400), (500, 600)];
+        let split = [(295, 300), (300, 400), (500, 600)];
+        let reads = [
+            (read("same", Strand::Plus, &unsplit), "iso"),
+            (read("same", Strand::Plus, &split), "iso"),
+            (read("another", Strand::Plus, &split), "iso"),
+        ];
+        let selection = select_with(&reads, &catalog, options);
+        assert_eq!(reads_per_isoform(&selection), [("iso", 2)]);
+        assert!(selection.unplaced_reads.is_empty());
+    }
+
+    #[test]
+    fn duplicate_scores_and_the_inclusive_boundary_select_one_molecule() {
+        let catalog = [isoform("long", LONG_START), isoform("later", LATER_START)];
+        let mut reads: Vec<_> = copies("long", 200, LONG_START, "long")
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        let mut sl = read("sl", Strand::Plus, LATER_START);
+        reads.push(sl.clone());
+        sl.score = 11;
+        reads.push(sl);
+        let pairs: Vec<_> = reads
+            .iter()
+            .map(|r| (r.name.clone(), "long".to_owned()))
+            .collect();
+        for _ in 0..2 {
+            for (mode, cutoff, expected_later) in [
+                (ClusterMode::Clusterj, 10, 1),
+                (ClusterMode::Clusterj, 11, 0),
+                (ClusterMode::Cluster, 11, 1),
+                (ClusterMode::Cluster, -1, 0),
+            ] {
+                let selection = select_unique_assignments_for_mode(
+                    &reads,
+                    &catalog,
+                    &pairs,
+                    UniqueAssignmentOptions {
+                        sw_score: cutoff,
+                        ..Default::default()
+                    },
+                    mode,
+                )
+                .unwrap();
+                assert_eq!(selection.read_to_isoform.len(), 201);
+                assert_eq!(
+                    selection
+                        .read_to_isoform
+                        .iter()
+                        .filter(|(_, id)| id == "later")
+                        .count(),
+                    expected_later
+                );
+            }
+            reads.reverse();
+        }
+        assert!(ClusterMode::Cluster.has_sl_evidence(0, 0));
+        assert!(!ClusterMode::Clusterj.has_sl_evidence(0, 0));
     }
 
     #[test]

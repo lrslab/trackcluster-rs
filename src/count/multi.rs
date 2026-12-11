@@ -617,6 +617,26 @@ pub fn run_count_multi_unique_reporting_unplaced(
     out_prefix: &Path,
     options: crate::count::UniqueAssignmentOptions,
 ) -> anyhow::Result<(MultiSampleOutputPaths, crate::count::UniqueSelection)> {
+    run_count_multi_unique_for_mode(
+        sample_rows,
+        isoforms,
+        reads,
+        read_to_isoform,
+        out_prefix,
+        options,
+        crate::cluster::ClusterMode::Clusterj,
+    )
+}
+
+pub(crate) fn run_count_multi_unique_for_mode(
+    sample_rows: &[SampleRow],
+    isoforms: &[Transcript],
+    reads: &[Transcript],
+    read_to_isoform: &[(String, String)],
+    out_prefix: &Path,
+    options: crate::count::UniqueAssignmentOptions,
+    cluster_mode: crate::cluster::ClusterMode,
+) -> anyhow::Result<(MultiSampleOutputPaths, crate::count::UniqueSelection)> {
     if let Some(parent) = out_prefix
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -624,15 +644,21 @@ pub fn run_count_multi_unique_reporting_unplaced(
         std::fs::create_dir_all(parent).with_context(|| format!("create output dir {parent:?}"))?;
     }
 
-    let selection =
-        crate::count::select_unique_assignments(reads, isoforms, read_to_isoform, options)?;
+    let selection = crate::count::select_unique_assignments_for_mode(
+        reads,
+        isoforms,
+        read_to_isoform,
+        options,
+        cluster_mode,
+    )?;
     let result = count_multi_by_read_to_isoform(isoforms, &selection.read_to_isoform, sample_rows)?;
     let mut outputs = write_count_multi_outputs(sample_rows, &result, out_prefix)?;
     let provenance = unique_assignment_provenance_path(out_prefix);
     crate::flow::artifact_manifest::atomic_write_with(&provenance, |writer| {
-        crate::count::write_clustered_assignment_provenance_to_writer(
+        crate::count::write_clustered_assignment_provenance_for_mode(
             writer,
             &selection.applied_options,
+            cluster_mode,
         )
         .map_err(Into::into)
     })

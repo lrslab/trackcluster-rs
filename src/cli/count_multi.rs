@@ -10,6 +10,10 @@ fn append_output_suffix(prefix: &Path, suffix: &str) -> PathBuf {
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
+    /// Clustering algorithm that produced the catalog: clusterj (strict SL cutoff) or cluster (inclusive)
+    #[arg(long = "cluster-mode", default_value_t = crate::flow::full::ClusterMode::Clusterj)]
+    pub cluster_mode: crate::flow::full::ClusterMode,
+
     /// Sample manifest TSV with columns: sample, reads, optional group
     #[arg(long = "manifest")]
     pub manifest: PathBuf,
@@ -69,8 +73,7 @@ pub struct Args {
     pub same_junction_3prime_offset: Option<u32>,
 
     /// Smith-Waterman score cutoff for SL-supported 5' ends in unique assignment; repeat
-    /// the value given to clusterj, or give one less than the value given to cluster (10
-    /// for its default 11); default -1 treats reads as having no SW 5' signal
+    /// the discovery cutoff and --cluster-mode. A negative cutoff disables SL evidence.
     #[arg(
         long = "sw-score",
         allow_hyphen_values = true,
@@ -190,15 +193,15 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             .with_context(|| format!("read mapping {mapping_path:?}"))?;
         if args.assignment_mode == crate::count::AssignmentMode::Unique {
             let reads = crate::count::multi::read_tagged_sample_reads(&sample_rows)?;
-            let (outputs, selection) =
-                crate::count::multi::run_count_multi_unique_reporting_unplaced(
-                    &sample_rows,
-                    &isoforms,
-                    &reads,
-                    &pairs,
-                    &args.out_prefix,
-                    unique_assignment_options,
-                )?;
+            let (outputs, selection) = crate::count::multi::run_count_multi_unique_for_mode(
+                &sample_rows,
+                &isoforms,
+                &reads,
+                &pairs,
+                &args.out_prefix,
+                unique_assignment_options,
+                args.cluster_mode,
+            )?;
             if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
                 eprintln!("count-multi: {summary}");
             }
@@ -239,15 +242,15 @@ Provide --read-to-isoform, re-run clustering with --name2-mode full, or use --as
         if args.assignment_mode == crate::count::AssignmentMode::Unique {
             let reads = crate::count::multi::read_tagged_sample_reads(&sample_rows)?;
             let pairs = crate::count::read_to_isoform_from_subreads(&isoforms, &refs)?;
-            let (outputs, selection) =
-                crate::count::multi::run_count_multi_unique_reporting_unplaced(
-                    &sample_rows,
-                    &isoforms,
-                    &reads,
-                    &pairs,
-                    &args.out_prefix,
-                    unique_assignment_options,
-                )?;
+            let (outputs, selection) = crate::count::multi::run_count_multi_unique_for_mode(
+                &sample_rows,
+                &isoforms,
+                &reads,
+                &pairs,
+                &args.out_prefix,
+                unique_assignment_options,
+                args.cluster_mode,
+            )?;
             if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
                 eprintln!("count-multi: {summary}");
             }

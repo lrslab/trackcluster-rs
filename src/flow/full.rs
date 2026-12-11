@@ -43,12 +43,7 @@ use crate::io::bed::{
 use crate::io::manifest::read_manifest_tsv;
 use crate::model::Transcript;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ClusterMode {
-    #[default]
-    Clusterj,
-    Cluster,
-}
+pub use crate::cluster::ClusterMode;
 
 impl ClusterMode {
     pub fn as_str(self) -> &'static str {
@@ -1296,10 +1291,13 @@ each gene will run one full two-pass overlap merge"
                 prepared.genes = selection.genes.clone();
             }
             execution.append(crate::flow::executor::execute_genes(
-                selection.novel_genes,
+                selection.novel_genes.clone(),
                 &args,
                 process_gene,
             ));
+            if execution.errors == 0 {
+                crate::flow::novel::complete(&args.output_root, prefix, selection)?;
+            }
         }
     }
     execution.prepare_rejected_read_tracks = args.prepare_rejected_read_tracks.saturating_add(
@@ -1962,9 +1960,10 @@ pub(crate) fn run_full_flow_with_single_gene(
             format!("atomically write unique read-to-isoform {unique_read_to_isoform_tsv:?}")
         })?;
         atomic_write_with(&unique_assignment_provenance_tsv, |file| {
-            crate::count::write_clustered_assignment_provenance_to_writer(
+            crate::count::write_clustered_assignment_provenance_for_mode(
                 file,
                 &selection.applied_options,
+                opts.cluster_mode,
             )
             .map_err(anyhow::Error::from)
         })

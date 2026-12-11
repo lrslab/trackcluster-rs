@@ -454,6 +454,18 @@ Set `TRACKCLUSTER_REAL_GENES_ROOT` to run the same checks on a further
 directory of `<gene>/<gene>_nano.bed` and `<gene>/<gene>_gff.bed` folders.
 Their numbers are printed, not compared.
 
+The Shoudong 488 check uses the Python 0.1.8 `tracktest/<gene>/` outputs
+for `ATC24-1G10010` and `ATC24-1G10020` from sample `488_aba_1_s`.
+With `sw_score=-1`, Python writes each score-zero read after junction
+correction. The test uses those coordinates and the reference to derive the
+expected no-SL catalog, fractional coverage and read-to-isoform pairs under
+the [junction clustering rules](docs/behavior/cluster.md). It checks Rust
+at both `--sw-score -1` and `11`, since every input read has score zero.
+
+```bash
+TRACKCLUSTER_SHOUDONG_488_ROOT=/path/to/dataset cargo test --locked --test integration_shoudong_488 -- --ignored
+```
+
 The checks above ask whether results are consistent. One more scores `flow`
 against known answers
 ([`tests/integration_simulated_reads.rs`](tests/integration_simulated_reads.rs)).

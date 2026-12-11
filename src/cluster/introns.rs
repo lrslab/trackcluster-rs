@@ -13,7 +13,7 @@
 //! - **A weak intron is corrected.** An intron in fewer reads than the minimum support,
 //!   or in fewer than [`INDEPENDENT_INTRON_FRACTION`] of the reads of a better-supported
 //!   intron within the offset at both ends, is rewritten to that intron
-//!   ([`IntronSupport::corrections`]). Annotated introns are left alone, and no intron
+//!   ([`IntronSupport::correction_candidates`]). Annotated introns are left alone, and no intron
 //!   is moved further than the offset.
 //! - **A supported intron is compared exactly.** An intron that has at least the minimum
 //!   support after that correction stands on its own: an isoform with it is not merged
@@ -105,7 +105,8 @@ impl IntronSupport {
             .any(|(own, other)| own != other && self.stands_alone(own))
     }
 
-    /// For every weak intron, the intron it is taken to be a misplaced copy of.
+    /// For each weak intron, candidate corrections from best to worst. Each read
+    /// uses the first one within the offset of both its original splice sites.
     ///
     /// An intron's neighbours are the other introns whose two ends are each within
     /// `offset` of its own. It is weak when a neighbour has more support and the intron
@@ -121,7 +122,11 @@ impl IntronSupport {
     /// read with the donor of one intron and the acceptor of another, equally supported
     /// and equally near, went to one of them on the plus strand and to the other on the
     /// minus strand while the lower genomic coordinate decided.
-    pub(crate) fn corrections(&self, offset: u32, strand: Strand) -> HashMap<Intron, Intron> {
+    pub(crate) fn correction_candidates(
+        &self,
+        offset: u32,
+        strand: Strand,
+    ) -> HashMap<Intron, Vec<Intron>> {
         let mut by_start: Vec<Intron> = self.support.keys().copied().collect();
         by_start.sort_unstable();
         let neighbours = |intron: Intron| {
@@ -148,19 +153,29 @@ impl IntronSupport {
                     && neighbours(intron).any(|other| weak_against(intron, other))
             })
             .collect();
-        let distance = |a: Intron, b: Intron| a.0.abs_diff(b.0) + a.1.abs_diff(b.1);
+        let distance =
+            |a: Intron, b: Intron| u64::from(a.0.abs_diff(b.0)) + u64::from(a.1.abs_diff(b.1));
         weak.iter()
             .filter_map(|&intron| {
-                neighbours(intron)
+                let mut targets: Vec<_> = neighbours(intron)
                     .filter(|other| !weak.contains(other) && weak_against(intron, *other))
-                    .max_by(|a, b| {
-                        self.support(*a)
-                            .cmp(&self.support(*b))
-                            .then_with(|| distance(*b, intron).cmp(&distance(*a, intron)))
-                            .then_with(|| further_five_prime(*a, *b, strand))
-                    })
-                    .map(|target| (intron, target))
+                    .collect();
+                targets.sort_unstable_by(|a, b| {
+                    self.support(*b)
+                        .cmp(&self.support(*a))
+                        .then_with(|| distance(*a, intron).cmp(&distance(*b, intron)))
+                        .then_with(|| further_five_prime(*b, *a, strand))
+                });
+                (!targets.is_empty()).then_some((intron, targets))
             })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn corrections(&self, offset: u32, strand: Strand) -> HashMap<Intron, Intron> {
+        self.correction_candidates(offset, strand)
+            .into_iter()
+            .map(|(source, targets)| (source, targets[0]))
             .collect()
     }
 }

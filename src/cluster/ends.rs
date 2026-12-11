@@ -436,11 +436,19 @@ fn sites_in_stretch(
             if open[idx] && coordinate.abs_diff(centre) <= rule.site_offset {
                 open[idx] = false;
                 sites.searched.insert(coordinate, Some(centre));
+            } else if coordinate.abs_diff(here) <= rule.cluster_offset {
+                // This coordinate contributed to the vote even if it lies outside
+                // the membership window. Its reads cannot establish another site.
+                open[idx] = false;
             }
         }
     }
-    for (&(coordinate, _), _) in coordinates.iter().zip(&open).filter(|(_, &open)| open) {
-        sites.searched.insert(coordinate, None);
+    for &(coordinate, _) in coordinates {
+        if !sites.searched.contains_key(&coordinate) {
+            // A spent vote may still lie at a separately supported site's centre.
+            let site = sites.at(coordinate);
+            sites.searched.insert(coordinate, site);
+        }
     }
 }
 
@@ -504,6 +512,29 @@ mod tests {
     use super::*;
 
     const JUNCTION_OFFSET: u32 = 10;
+
+    #[test]
+    fn a_pile_can_support_only_one_site_even_with_exact_membership() {
+        let positions = (500..506).map(|end| (end, 1)).collect();
+        for strand in [Strand::Plus, Strand::Minus] {
+            let sites = end_sites(
+                &positions,
+                strand,
+                false,
+                SiteRule {
+                    cluster_offset: 10,
+                    min_support: 5,
+                    site_offset: 0,
+                },
+            );
+            assert_eq!(sites.centres.len(), 1);
+            let (&centre, &votes) = sites.centres.first_key_value().unwrap();
+            assert_eq!(votes, 6);
+            for &end in positions.keys() {
+                assert_eq!(sites.at(end), (end == centre).then_some(centre));
+            }
+        }
+    }
 
     fn shape(start: u32, end: u32, junctions: &[u32]) -> ReadShape {
         ReadShape {

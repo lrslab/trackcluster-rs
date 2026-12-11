@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cluster::ends::{self, ProtectedEnds, ReadShape};
-use crate::cluster::introns::{introns_of, IntronSupport};
+use crate::cluster::introns::IntronSupport;
 use crate::cluster::result::ClusterResult;
 use crate::cluster::sites::SiteSupport;
 use crate::interval::{cluster_by_span, StrandMode};
@@ -860,7 +860,8 @@ fn three_prime_position(tx: &Transcript) -> Option<u32> {
 }
 
 fn is_sl_supported_read(track: &Track, sw_score: i64) -> bool {
-    sw_score >= 0 && track.is_read() && i64::from(track.tx.score) > sw_score
+    track.is_read()
+        && crate::cluster::ClusterMode::Clusterj.has_sl_evidence(track.tx.score, sw_score)
 }
 
 fn track_read_support(track: &Track) -> usize {
@@ -1847,35 +1848,44 @@ fn intron_support(tracks: &[Track], min_support: u32) -> IntronSupport {
 fn correct_weak_introns(
     tracks: &mut [Track],
     correction: JunctionCorrectionOptions,
+    original_introns: impl Fn(&Track) -> Vec<Interval>,
 ) -> IntronSupport {
     // A locus lies on one strand (see `split_tracks_into_loci`).
     let strand = tracks
         .first()
         .map_or(Strand::Unknown, |track| track.tx.strand);
-    let corrections =
-        intron_support(tracks, correction.min_support).corrections(correction.offset, strand);
+    let support = intron_support(tracks, correction.min_support);
+    let corrections = support.correction_candidates(correction.offset, strand);
     if corrections.is_empty() {
-        return intron_support(tracks, correction.min_support);
+        return support;
     }
 
     for track in tracks.iter_mut().filter(|track| track.is_read()) {
-        let junctions = junction_positions(&track.tx);
-        let mut changed = false;
-        let mut corrected: Vec<(u32, u32)> = introns_of(&junctions)
-            .map(|intron| match corrections.get(&intron) {
-                Some(&better) => {
-                    changed = true;
-                    better
-                }
-                None => intron,
-            })
+        let mut corrected: Vec<_> = track
+            .tx
+            .intron_intervals()
+            .map(|i| (i.start.get(), i.end.get()))
             .collect();
+        if !corrected.iter().any(|i| corrections.contains_key(i)) {
+            continue;
+        }
+        let mut changed = false;
+        for (intron, original) in corrected.iter_mut().zip(original_introns(track)) {
+            if let Some(target) = corrections.get(intron).and_then(|targets| {
+                targets.iter().find(|&&(start, end)| {
+                    start.abs_diff(original.start.get()) <= correction.offset
+                        && end.abs_diff(original.end.get()) <= correction.offset
+                })
+            }) {
+                *intron = *target;
+                changed = true;
+            }
+        }
         if !changed {
             continue;
         }
         // Each intron must still end before the next begins: sorting the boundaries
         // alone would pair the ends of two crossing introns into a wrong exon.
-        corrected.sort_unstable();
         if corrected.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
             continue;
         }
@@ -2633,6 +2643,8 @@ fn merge_frozen_tracks(
 #[allow(clippy::too_many_arguments)]
 fn cluster_locus(
     mut tracks: Vec<Track>,
+    original_reads: &[Transcript],
+    outside_offset: &mut HashSet<usize>,
     shapes: &HashMap<usize, ReadShape>,
     sw_score: i64,
     batch_size: usize,
@@ -2659,6 +2671,19 @@ fn cluster_locus(
         .into_iter()
         .partition(|track| track.is_read() && track.tx.exons.len() == 1);
     let mut isoforms = merge(spliced);
+    // Fuzzy merges can pass a read through several representatives. Check its
+    // original introns against the final chain before counting it or voting on ends.
+    for isoform in &mut isoforms {
+        isoform.subreads.retain(|read| {
+            let fits =
+                original_junctions_fit(&original_reads[read.index], &isoform.tx, junction_offset);
+            if !fits {
+                outside_offset.insert(read.index);
+            }
+            fits
+        });
+    }
+    isoforms.retain(|track| track.is_reference() || !track.subreads.is_empty());
     vote_isoform_ends(
         &mut isoforms,
         shapes,
@@ -2709,6 +2734,31 @@ fn cluster_locus(
         }
     }
     isoforms
+}
+
+/// A 5' truncation may lack the first introns, so compare from the 3' end.
+fn original_junctions_fit(read: &Transcript, isoform: &Transcript, offset: u32) -> bool {
+    fn fits(
+        mut read: impl Iterator<Item = Interval>,
+        mut target: impl Iterator<Item = Interval>,
+        offset: u32,
+    ) -> bool {
+        read.all(|raw| {
+            target.next().is_some_and(|other| {
+                raw.start.get().abs_diff(other.start.get()) <= offset
+                    && raw.end.get().abs_diff(other.end.get()) <= offset
+            })
+        })
+    }
+    if read.strand == Strand::Minus {
+        fits(read.intron_intervals(), isoform.intron_intervals(), offset)
+    } else {
+        fits(
+            read.intron_intervals().rev(),
+            isoform.intron_intervals().rev(),
+            offset,
+        )
+    }
 }
 
 fn build_read_to_isoform(isoforms: &[Track]) -> Vec<(String, String)> {
@@ -2956,6 +3006,7 @@ fn process_partition(
 
     let mut kept: Vec<Track> = Vec::new();
     let mut rare_read_indices: Vec<usize> = Vec::new();
+    let mut outside_offset = HashSet::new();
     let mut unmatched_read_indices: Vec<usize> = Vec::new();
     let mut downsampled_read_indices: Vec<usize> = Vec::new();
 
@@ -2985,7 +3036,14 @@ fn process_partition(
             junction_correction.min_support,
             junction_correction.offset,
         );
-        let introns = correct_weak_introns(&mut corrected, junction_correction);
+        let introns = correct_weak_introns(&mut corrected, junction_correction, |track| {
+            let read = track
+                .subreads
+                .iter()
+                .next()
+                .expect("each unmerged read has one index");
+            reads[read.index].introns()
+        });
         rare_read_indices.extend(
             rare.iter()
                 .flat_map(|track| track.subreads.iter().map(|subread| subread.index)),
@@ -2995,6 +3053,8 @@ fn process_partition(
         for corrected_locus in split_tracks_into_loci(corrected) {
             let mut locus_kept = cluster_locus(
                 corrected_locus,
+                reads,
+                &mut outside_offset,
                 &shapes,
                 sw_score,
                 batch_size,
@@ -3012,6 +3072,11 @@ fn process_partition(
         .iter()
         .flat_map(|track| track.subreads.iter().map(|subread| subread.index))
         .collect();
+    rare_read_indices.extend(
+        outside_offset
+            .difference(&represented_read_indices)
+            .copied(),
+    );
     for track in &mut kept {
         if track.is_read() {
             track.tx.name = crate::identity::novel_isoform_id(&track.tx);
@@ -6508,6 +6573,36 @@ mod tests {
     };
 
     #[test]
+    fn site_and_intron_correction_share_one_offset_from_the_original_read() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let tx = |name, exons: &[(u32, u32)], kind| {
+                make_tx(name, strand, &on_strand(strand, exons), kind, 0)
+            };
+            let refs = [
+                tx("a", &[(100, 209), (300, 600)], "isoform_anno"),
+                tx("b", &[(100, 199), (460, 600)], "isoform_anno"),
+            ];
+            let reads = [
+                tx("out", &[(100, 190), (300, 600)], "nanopore_read"),
+                tx("within", &[(100, 200), (300, 600)], "nanopore_read"),
+            ];
+            let (result, _) = cluster_with_summary(&reads, Some(&refs));
+            assert_eq!(
+                result.read_to_isoform,
+                [("within".to_owned(), "a".to_owned())]
+            );
+            assert_eq!(
+                result
+                    .unused
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["out"]
+            );
+        }
+    }
+
+    #[test]
     fn a_rare_copy_of_an_intron_is_rewritten_in_the_read() {
         for strand in [Strand::Plus, Strand::Minus] {
             let mut tracks: Vec<Track> = (0..60)
@@ -6530,7 +6625,7 @@ mod tests {
                     0,
                 ));
             }
-            let introns = correct_weak_introns(&mut tracks, CORRECTION);
+            let introns = correct_weak_introns(&mut tracks, CORRECTION, |track| track.tx.introns());
 
             // Five reads place one junction 4 bases off: a twelfth of the sixty.
             let off = tracks.last().unwrap();
@@ -6572,7 +6667,7 @@ mod tests {
             "nanopore_read",
             0,
         ));
-        correct_weak_introns(&mut tracks, CORRECTION);
+        correct_weak_introns(&mut tracks, CORRECTION, |track| track.tx.introns());
         assert_eq!(
             exons_of(tracks.last().unwrap()),
             [(100, 200), (300, 303), (500, 600)]

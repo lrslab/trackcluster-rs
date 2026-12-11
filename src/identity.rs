@@ -42,6 +42,17 @@ pub(crate) fn gene_id(tx: &Transcript) -> &str {
         .unwrap_or("none")
 }
 
+/// Alignment identity for duplicate records of a molecule. With equal transcript
+/// bounds the positive-length introns determine every biological exon.
+pub(crate) fn same_read_alignment(left: &Transcript, right: &Transcript) -> bool {
+    left.chrom == right.chrom
+        && left.strand == right.strand
+        && left.tx_start == right.tx_start
+        && left.tx_end == right.tx_end
+        && gene_id(left) == gene_id(right)
+        && left.intron_intervals().eq(right.intron_intervals())
+}
+
 fn hex_bytes(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(value.len() * 2);

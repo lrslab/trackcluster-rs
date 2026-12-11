@@ -64,9 +64,16 @@ pub(crate) fn exon_len(tx: &Transcript) -> u64 {
     tx.exons.iter().map(|exon| u64::from(exon.len())).sum()
 }
 
-/// Equal lengths deliberately keep the first alignment in source order.
-pub(crate) fn replaces_alignment(candidate: &Transcript, existing: &Transcript) -> bool {
-    exon_len(candidate) > exon_len(existing)
+/// Equal lengths keep the first alignment. Duplicate observations of that same
+/// alignment can supply stronger SL evidence without replacing its annotations.
+pub(crate) fn update_best_alignment(existing: &mut Transcript, candidate: &Transcript) {
+    if exon_len(candidate) > exon_len(existing) {
+        existing.clone_from(candidate);
+    } else if candidate.score > existing.score
+        && crate::identity::same_read_alignment(existing, candidate)
+    {
+        existing.score = candidate.score;
+    }
 }
 
 /// Shared preparation predicate: whether a reference transcript makes its gene a
@@ -128,9 +135,7 @@ pub fn dedup_longest_by_name(reads: &[Transcript]) -> Vec<Transcript> {
                 pos.insert(read.name.clone(), out.len() - 1);
             }
             Some(existing_idx) => {
-                if replaces_alignment(read, &out[existing_idx]) {
-                    out[existing_idx] = read.clone();
-                }
+                update_best_alignment(&mut out[existing_idx], read);
             }
         }
     }
@@ -297,6 +302,22 @@ mod tests {
         let out = add_gene(&reads, &refs, AddGeneOpts::default());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].tx_end.get(), 200);
+    }
+
+    #[test]
+    fn preparation_combines_scores_only_for_the_same_molecule_alignment() {
+        let first = make_tx("dup", 100, 150, &[(100, 150)], "G");
+        let mut split = make_tx("dup", 100, 150, &[(100, 125), (125, 150)], "G");
+        split.score = 11;
+        let mut other = make_tx("dup", 200, 250, &[(200, 250)], "G");
+        other.score = 20;
+        for pair in [[&first, &split], [&split, &first]] {
+            let reads = [pair[0].clone(), other.clone(), pair[1].clone()];
+            let kept = dedup_longest_by_name(&reads);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].score, 11);
+            assert_eq!(kept[0].exons, pair[0].exons);
+        }
     }
 
     #[test]

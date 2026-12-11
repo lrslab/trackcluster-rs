@@ -12,7 +12,7 @@ pub struct Args {
     #[arg(long = "prefix")]
     pub prefix: Option<String>,
 
-    /// Clustering algorithm used for the existing per-gene outputs: `clusterj` or `cluster`
+    /// Clustering algorithm that produced the catalog: clusterj (strict SL cutoff) or cluster (inclusive)
     #[arg(long = "cluster-mode", default_value_t = crate::flow::full::ClusterMode::Clusterj)]
     pub cluster_mode: crate::flow::full::ClusterMode,
 
@@ -78,9 +78,8 @@ pub struct Args {
     pub same_junction_3prime_offset: Option<u32>,
 
     /// Smith-Waterman score cutoff for SL-supported 5' ends in unique assignment, when
-    /// counting from --reads and --isoform; repeat the value given to clusterj, or give
-    /// one less than the value given to cluster (10 for its default 11); default -1
-    /// treats reads as having no SW 5' signal
+    /// counting from --reads and --isoform; repeat the discovery cutoff and --cluster-mode.
+    /// A negative cutoff disables SL evidence.
     #[arg(
         long = "sw-score",
         allow_hyphen_values = true,
@@ -264,11 +263,12 @@ fn run_legacy_isoform_count(args: Args) -> anyhow::Result<()> {
                 .with_context(|| format!("open reads {:?}", reads_path))?
                 .collect::<Result<Vec<_>, crate::io::bed::BedError>>()
                 .with_context(|| format!("parse reads {:?}", reads_path))?;
-            let selection = crate::count::select_unique_assignments(
+            let selection = crate::count::select_unique_assignments_for_mode(
                 &reads,
                 &isoforms,
                 &pairs,
                 unique_assignment_options,
+                args.cluster_mode,
             )?;
             if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
                 eprintln!("count: {summary}");
@@ -301,11 +301,12 @@ Provide --read-to-isoform, re-run clustering with --name2-mode full, or use --as
                 .collect::<Result<Vec<_>, crate::io::bed::BedError>>()
                 .with_context(|| format!("parse reads {:?}", reads_path))?;
             let pairs = crate::count::read_to_isoform_from_subreads(&isoforms, &refs)?;
-            let selection = crate::count::select_unique_assignments(
+            let selection = crate::count::select_unique_assignments_for_mode(
                 &reads,
                 &isoforms,
                 &pairs,
                 unique_assignment_options,
+                args.cluster_mode,
             )?;
             if let Some(summary) = crate::count::unplaced_reads_summary(&selection.unplaced_reads) {
                 eprintln!("count: {summary}");
@@ -326,9 +327,10 @@ Provide --read-to-isoform, re-run clustering with --name2-mode full, or use --as
     })?;
     if args.assignment_mode == crate::count::AssignmentMode::Unique {
         crate::flow::artifact_manifest::atomic_write_with(&provenance, |temporary| {
-            crate::count::write_clustered_assignment_provenance_to_writer(
+            crate::count::write_clustered_assignment_provenance_for_mode(
                 temporary,
                 &std::collections::BTreeSet::from([unique_assignment_options]),
+                args.cluster_mode,
             )
             .map_err(Into::into)
         })

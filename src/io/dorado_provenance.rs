@@ -49,6 +49,108 @@ fn model_matches(declared: &str, recovered: &str) -> bool {
     declared == recovered || basename(declared) == basename(recovered)
 }
 
+fn model_version(value: &str) -> Option<[u32; 3]> {
+    // Dorado treats omitted minor and patch components as zero.
+    let mut version = [0; 3];
+    for (i, part) in value.strip_prefix('v')?.split('.').enumerate() {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *version.get_mut(i)? = part.parse().ok()?;
+    }
+    Some(version)
+}
+
+fn simplex_model_argument(tokens: &[String]) -> Option<&str> {
+    let mut args = tokens.iter().skip(2).map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => return args.next(),
+            "-r"
+            | "--recursive"
+            | "-v"
+            | "--verbose"
+            | "--disable-read-splitting"
+            | "--emit-fastq"
+            | "--emit-sam"
+            | "--emit-cram"
+            | "--emit-moves"
+            | "--emit-summary"
+            | "--barcode-both-ends"
+            | "--no-trim"
+            | "--estimate-poly-a" => {}
+            "--modified-bases" => {
+                // This option consumes unversioned modification codes. A new switch or
+                // an identifiable simplex selector/path ends the list for our purposes.
+                while args
+                    .next_if(|s| {
+                        !s.starts_with('-')
+                            && !s.contains(['@', '/'])
+                            && !matches!(s.split(',').next(), Some("fast" | "hac" | "sup"))
+                    })
+                    .is_some()
+                {}
+            }
+            option if option.starts_with("--") && option.contains('=') => {}
+            "-x"
+            | "--device"
+            | "--models-directory"
+            | "-l"
+            | "--read-ids"
+            | "-n"
+            | "--max-reads"
+            | "--resume-from"
+            | "--min-qscore"
+            | "-o"
+            | "--output-dir"
+            | "--reference"
+            | "--bed-file"
+            | "--mm2-opts"
+            | "--modified-bases-models"
+            | "--modified-bases-model"
+            | "--modified-bases-threshold"
+            | "--modified-bases-batchsize"
+            | "--kit-name"
+            | "--sample-sheet"
+            | "--barcode-arrangement"
+            | "--barcode-sequences"
+            | "--primer-sequences"
+            | "--trim"
+            | "--poly-a-config"
+            | "-b"
+            | "--batchsize" => {
+                args.next()?;
+            }
+            // With an unknown option arity, its operand is not reliable model evidence.
+            option if option.starts_with('-') => return None,
+            model => return Some(model),
+        }
+    }
+    None
+}
+
+fn basecall_model_conflicts(resolved: &str, argument: &str) -> bool {
+    if argument.contains('/') {
+        return argument.contains('@') && !model_matches(resolved, argument);
+    }
+    // Only the first component selects the simplex model in e.g. sup@v5.2,m6A.
+    let simplex = argument.split_once(',').map_or(argument, |(base, _)| base);
+    let (speed, version) = simplex.split_once('@').unwrap_or((simplex, "latest"));
+    if !matches!(speed, "fast" | "hac" | "sup") {
+        return simplex.contains('@') && !model_matches(resolved, simplex);
+    }
+    let Some((resolved_speed, resolved_version)) =
+        resolved.rsplit('_').next().and_then(|s| s.split_once('@'))
+    else {
+        return true;
+    };
+    if speed != resolved_speed {
+        return true;
+    }
+    version != "latest"
+        && model_version(version).is_none_or(|v| model_version(resolved_version) != Some(v))
+}
+
 fn is_caller(id: &str, fields: &Fields) -> bool {
     let tokens = fields
         .get("CL")
@@ -116,7 +218,7 @@ fn models(fields: &Fields) -> Vec<String> {
     .collect()
 }
 
-fn automatic_modifications(tokens: &[String]) -> Vec<&str> {
+fn automatic_modifications<'a>(tokens: &'a [String], simplex: Option<&str>) -> Vec<&'a str> {
     let mut values = Vec::new();
     let mut collecting = false;
     for token in tokens {
@@ -129,13 +231,34 @@ fn automatic_modifications(tokens: &[String]) -> Vec<&str> {
             collecting = true;
             continue;
         }
-        if token.starts_with('-') {
+        if token.starts_with('-') || Some(token.as_str()) == simplex {
             collecting = false;
         } else if collecting {
-            values.push(token.as_str());
+            values.extend(token.split(','));
         }
     }
     values
+}
+
+/// The modification component of a resolved Dorado model has the form
+/// `simplex@version_modification@version`. Modification codes can contain underscores.
+fn resolved_modification(model: &str) -> Option<(&str, &str)> {
+    let file = Path::new(model).file_name()?.to_str()?;
+    let (_, after_simplex) = file.split_once('@')?;
+    let (_, modification) = after_simplex.split_once('_')?;
+    modification.rsplit_once('@')
+}
+
+fn modification_selected(values: &[&str], code: &str, version: &str) -> bool {
+    values.is_empty()
+        || values.iter().any(|value| {
+            let (selected, requested_version) = value.split_once('@').unwrap_or((value, "latest"));
+            selected == code
+                && (requested_version == "latest"
+                    || requested_version == version
+                    || model_version(requested_version)
+                        .is_some_and(|v| Some(v) == model_version(version)))
+        })
 }
 
 fn threshold(fields: &Fields) -> anyhow::Result<Option<f64>> {
@@ -251,11 +374,9 @@ fn resolve(
                     id.clone(),
                     evidence.used_read_groups.get(id).copied().unwrap_or(0) + count,
                 );
-                Some(
-                    groups
-                        .get(id)
-                        .with_context(|| format!("unknown read group {id:?}"))?,
-                )
+                Some(groups.get(id).with_context(|| {
+                    format!("unknown read group {id:?}: the read's RG tag has no matching @RG ID in the input BAM header")
+                })?)
             }
             None => {
                 evidence.ungrouped_primary_records += count;
@@ -297,6 +418,10 @@ fn resolve(
         };
         caller_ids.insert(caller.to_owned());
         let fields = &programs[caller];
+        let tokens = fields
+            .get("CL")
+            .map(|s| command_tokens(s))
+            .unwrap_or_default();
         let version = fields
             .get("VN")
             .filter(|s| !s.is_empty() && *s != "unknown");
@@ -318,6 +443,7 @@ fn resolve(
             model_sources.insert(format!("PG:{caller}"));
         }
         let mut rg_verified = false;
+        let cli_model = simplex_model_argument(&tokens);
         if let Some(group) = group {
             if let Some(value) = ds_value(group, "modbase_models")? {
                 rg_verified = value.split(',').any(|m| model_matches(request.model_id, m));
@@ -331,16 +457,9 @@ fn resolve(
                 model_sources.insert(format!("RG:{}", rg.as_deref().expect("present group")));
             }
             if let Some(base) = ds_value(group, "basecall_model")? {
-                let tokens = fields
-                    .get("CL")
-                    .map(|s| command_tokens(s))
-                    .unwrap_or_default();
-                if let Some(cli_base) = tokens.get(2) {
-                    if cli_base.contains('@')
-                        && !cli_base.contains(',')
-                        && !model_matches(&base, cli_base)
-                    {
-                        bail!("@RG basecall_model conflicts with its calling @PG model");
+                if let Some(cli_base) = cli_model {
+                    if basecall_model_conflicts(&base, cli_base) {
+                        bail!("@RG basecall_model conflicts with its calling @PG model ({base:?} vs {cli_base:?})");
                     }
                 }
                 if rg_verified
@@ -355,17 +474,25 @@ fn resolve(
             }
         }
         let model_verified = pg_verified || rg_verified;
-        let tokens = fields
-            .get("CL")
-            .map(|s| command_tokens(s))
-            .unwrap_or_default();
-        let automatic = automatic_modifications(&tokens);
-        if model_verified
-            && request.model_id.ends_with("_m6A_DRACH@v1")
-            && !automatic.is_empty()
-            && !automatic.contains(&"m6A_DRACH")
+        if let Some((code, version)) =
+            resolved_modification(request.model_id).filter(|_| model_verified)
         {
-            bail!("@PG --modified-bases conflicts with the @RG/declared m6A_DRACH model");
+            let inline: Vec<_> = cli_model
+                .filter(|arg| !arg.contains('/'))
+                .into_iter()
+                .flat_map(|arg| arg.split(',').skip(1))
+                .collect();
+            for (source, selectors) in [
+                (
+                    "--modified-bases",
+                    automatic_modifications(&tokens, cli_model),
+                ),
+                ("inline modification selector", inline),
+            ] {
+                if !modification_selected(&selectors, code, version) {
+                    bail!("@PG {source} {selectors:?} conflicts with the @RG/declared {code}@{version} model");
+                }
+            }
         }
         all_models &= model_verified;
         let numeric = threshold(fields)?;

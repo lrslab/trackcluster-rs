@@ -47,14 +47,16 @@ else
 fi
 
 sha256_file() {
-    python3 - "$1" <<'PY'
+    python3 - "$@" <<'PY'
+import gzip
 import hashlib
 import pathlib
 import sys
 
 source = pathlib.Path(sys.argv[1])
 digest = hashlib.sha256()
-with source.open("rb") as handle:
+open_file = gzip.open if sys.argv[2:] == ["--decompress"] else open
+with open_file(source, "rb") as handle:
     for block in iter(lambda: handle.read(1024 * 1024), b""):
         digest.update(block)
 print(digest.hexdigest())
@@ -394,41 +396,71 @@ print(f"m6Anet real-data validation passed: {report_path}")
 PY
 }
 
-extract_remote_bam_prefix() {
+extract_remote_bam_prefix() (
     local source_url="$1"
     local destination="$2"
     local record_limit="$3"
-    local existing_count=""
+    local checksum="$destination.uncompressed.sha256"
+    local partial actual_count
 
-    if [[ -f "$destination" ]] && samtools quickcheck "$destination" 2>/dev/null; then
-        existing_count="$(samtools view -c "$destination")"
-    fi
-    if [[ "$existing_count" == "$record_limit" ]]; then
+    # A count alone also matches older prefixes that passed through SAM text.
+    if [[ -f "$destination" && -f "$checksum" ]] &&
+        samtools quickcheck -u "$destination" 2>/dev/null &&
+        [[ "$(sha256_file "$destination" --decompress)" == "$(<"$checksum")" ]] &&
+        [[ "$(samtools view -c "$destination")" == "$record_limit" ]]; then
         return
     fi
 
-    set +e
-    set +o pipefail
-    samtools view -h "$source_url" |
-        awk -v limit="$record_limit" \
-            'BEGIN { n = 0 } /^@/ { print; next } n < limit { print; n++ } n == limit { exit }' |
-        samtools view -b -o "${destination}.part" -
-    local pipeline_codes=("${PIPESTATUS[@]}")
-    set -o pipefail
-    set -e
-    if [[ "${pipeline_codes[2]}" -ne 0 || "${pipeline_codes[1]}" -ne 0 ]] ||
-        [[ "${pipeline_codes[0]}" -ne 0 && "${pipeline_codes[0]}" -ne 141 ]]; then
-        echo "failed to stream BAM prefix from $source_url: ${pipeline_codes[*]}" >&2
+    partial="$(mktemp "$destination.XXXXXXXX")"
+    trap 'rm -f "$partial" "$partial.sha256"' EXIT
+    python3 - "$source_url" "$record_limit" "$partial.sha256" <<'PY' | samtools view --no-PG -b -o "$partial" -
+import gzip
+import hashlib
+import struct
+import sys
+from pathlib import Path
+from urllib.request import urlopen
+
+url, record_limit, digest_file = sys.argv[1:]
+digest = hashlib.sha256()
+with urlopen(url, timeout=60) as response, gzip.GzipFile(fileobj=response) as bam:
+    def copy(size):
+        block = bam.read(size)
+        if len(block) != size:
+            raise SystemExit(f"unexpected end of BAM while reading {url}")
+        digest.update(block)
+        sys.stdout.buffer.write(block)
+        return block
+
+    def length():
+        size, = struct.unpack("<i", copy(4))
+        if size < 0:
+            raise SystemExit(f"negative length in BAM from {url}")
+        return size
+
+    if copy(4) != b"BAM\1":
+        raise SystemExit(f"invalid BAM signature in {url}")
+    copy(length())                  # SAM header text
+    for _ in range(length()):       # binary reference dictionary
+        copy(length())              # name including NUL
+        copy(4)                     # reference length
+    for _ in range(int(record_limit)):
+        copy(length())              # complete binary alignment record
+Path(digest_file).write_text(digest.hexdigest() + "\n")
+PY
+    samtools quickcheck -u "$partial"
+    actual_count="$(samtools view -c "$partial")"
+    if [[ "$actual_count" != "$record_limit" ]]; then
+        echo "expected $record_limit BAM records, got $actual_count from $source_url" >&2
         exit 1
     fi
-    mv "${destination}.part" "$destination"
-    samtools quickcheck "$destination"
-    existing_count="$(samtools view -c "$destination")"
-    if [[ "$existing_count" != "$record_limit" ]]; then
-        echo "expected $record_limit BAM records, got $existing_count in $destination" >&2
+    if [[ "$(sha256_file "$partial" --decompress)" != "$(<"$partial.sha256")" ]]; then
+        echo "BAM prefix differs from the source header or records in $source_url" >&2
         exit 1
     fi
-}
+    mv "$partial" "$destination"
+    mv "$partial.sha256" "$checksum"
+)
 
 run_ont_validation() {
     local release="rna-mod-validation-all5mer-2026.07"

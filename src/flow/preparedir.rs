@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Context;
 
 use crate::annotate::addgene::{
-    add_gene_no_dedup, dedup_longest_by_name, overlaps_reference, replaces_alignment, AddGeneOpts,
+    add_gene_no_dedup, dedup_longest_by_name, gene_name as reference_gene_field,
+    overlaps_reference, update_best_alignment, AddGeneOpts,
 };
 use crate::annotate::gene_choice::GeneModels;
 use crate::flow::artifact_layout::validate_pipeline_gene_namespace;
@@ -135,10 +136,6 @@ fn publish_prepare_rejections(
     result.rejected_reads_path = path;
     publish_prepared_gene_list(output_root, &prefix, &result.genes)?;
     Ok(result)
-}
-
-fn reference_gene_field(tx: &Transcript) -> &str {
-    tx.metadata().gene_id_field().unwrap_or(tx.name.as_str())
 }
 
 fn assigned_gene_field(tx: &Transcript) -> &str {
@@ -913,9 +910,7 @@ fn prepare_dir_from_buckets(
                     pos.insert(dedup_reads[idx].name.clone(), idx);
                 }
                 Some(existing_idx) => {
-                    if replaces_alignment(&tx, &dedup_reads[existing_idx]) {
-                        dedup_reads[existing_idx] = tx;
-                    }
+                    update_best_alignment(&mut dedup_reads[existing_idx], &tx);
                 }
             }
         }

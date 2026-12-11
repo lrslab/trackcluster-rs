@@ -10,7 +10,7 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::annotate::addgene::{overlaps_reference, replaces_alignment, AddGeneOpts};
+use crate::annotate::addgene::{overlaps_reference, update_best_alignment, AddGeneOpts};
 use crate::flow::artifact_layout::validate_pipeline_gene_namespace;
 use crate::flow::artifact_manifest::{
     atomic_copy, atomic_write_with, sha256_file, InputArtifact, ToolIdentity,
@@ -353,9 +353,7 @@ fn select_reads(
                     slot.insert(tx);
                 }
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if replaces_alignment(&tx, slot.get()) {
-                        slot.insert(tx);
-                    }
+                    update_best_alignment(slot.get_mut(), &tx);
                 }
             }
         }

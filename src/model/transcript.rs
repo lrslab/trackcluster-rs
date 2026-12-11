@@ -254,18 +254,22 @@ impl Transcript {
 
     /// Return the ordered non-empty intervals between adjacent exons.
     pub fn introns(&self) -> Vec<Interval> {
-        let mut introns = Vec::new();
-        for window in self.exons.windows(2) {
-            let left = window[0];
-            let right = window[1];
-            if left.end < right.start {
-                introns.push(Interval {
-                    start: left.end,
-                    end: right.start,
-                });
-            }
-        }
-        introns
+        self.intron_intervals().collect()
+    }
+
+    pub(crate) fn intron_intervals(&self) -> impl DoubleEndedIterator<Item = Interval> + '_ {
+        self.exons.windows(2).filter_map(|pair| {
+            (pair[0].end < pair[1].start).then_some(Interval {
+                start: pair[0].end,
+                end: pair[1].start,
+            })
+        })
+    }
+
+    pub(crate) fn has_abutting_exons(&self) -> bool {
+        self.exons
+            .windows(2)
+            .any(|pair| pair[0].end == pair[1].start)
     }
 
     /// The exons with every run of exons that abut joined into one, or `None` when no
@@ -275,11 +279,7 @@ impl Transcript {
     /// there, so such blocks are one exon, and [`Self::introns`] lists no intron
     /// between them.
     pub(crate) fn exons_joined_where_they_abut(&self) -> Option<Vec<Interval>> {
-        if !self
-            .exons
-            .windows(2)
-            .any(|pair| pair[0].end == pair[1].start)
-        {
+        if !self.has_abutting_exons() {
             return None;
         }
         let mut joined: Vec<Interval> = Vec::with_capacity(self.exons.len());
