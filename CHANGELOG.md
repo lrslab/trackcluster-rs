@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.4.0
+
+- Fix `Too many open files` during preparation of large BED files and sample
+  manifests. Each hash bucket opens its file only when writing buffered reads.
 - Give the reads left over when shared reads are divided to equal isoforms in
   turn, and alike on either strand. Reads that fit several isoforms equally
   well are shared in proportion to isoform abundance, and each group of reads

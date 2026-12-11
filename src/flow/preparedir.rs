@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -726,16 +726,38 @@ fn create_bucket_paths(
     Ok((dir, paths))
 }
 
+// Read-name hashes scatter consecutive rows across the buckets. Buffer each
+// bucket independently and open its file only while draining that buffer.
+struct BucketAppender<'a>(&'a Path);
+
+impl Write for BucketAppender<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        OpenOptions::new().append(true).open(self.0)?.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // The surrounding BufWriter owns the buffer. Each write here is to a File.
+        Ok(())
+    }
+}
+
+fn create_bucket_writers(paths: &[PathBuf]) -> anyhow::Result<Vec<BufWriter<BucketAppender<'_>>>> {
+    paths
+        .iter()
+        .map(|path| {
+            // The second pass also stats empty buckets. Create each once, then append.
+            File::create(path).with_context(|| format!("create bucket {path:?}"))?;
+            Ok(BufWriter::new(BucketAppender(path)))
+        })
+        .collect()
+}
+
 fn partition_reads_file_into_buckets_with_policy(
     reads_bed: &Path,
     bucket_paths: &[PathBuf],
     invalid_read_policy: InvalidReadPolicy,
 ) -> anyhow::Result<Vec<RejectedReadRecord>> {
-    let mut writers: Vec<BufWriter<File>> = Vec::with_capacity(bucket_paths.len());
-    for path in bucket_paths {
-        let file = File::create(path).with_context(|| format!("create bucket {path:?}"))?;
-        writers.push(BufWriter::new(file));
-    }
+    let mut writers = create_bucket_writers(bucket_paths)?;
 
     let mut reader = read_bed12(reads_bed).with_context(|| format!("open reads {reads_bed:?}"))?;
     loop {
@@ -767,11 +789,7 @@ fn partition_manifest_into_buckets_with_policy(
     pooled_reads_out: Option<&Path>,
     invalid_read_policy: InvalidReadPolicy,
 ) -> anyhow::Result<Vec<RejectedReadRecord>> {
-    let mut writers: Vec<BufWriter<File>> = Vec::with_capacity(bucket_paths.len());
-    for path in bucket_paths {
-        let file = File::create(path).with_context(|| format!("create bucket {path:?}"))?;
-        writers.push(BufWriter::new(file));
-    }
+    let mut writers = create_bucket_writers(bucket_paths)?;
 
     let mut pooled_writer = if let Some(path) = pooled_reads_out {
         Some((
@@ -1445,6 +1463,20 @@ mod tests {
         assert_ne!(first.path(), second.path());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep\n");
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bucket_writers_append_across_flushes_and_preserve_empty_buckets() {
+        let root = fresh_temp_dir("bucket_flush");
+        let paths = [root.join("used.bed"), root.join("empty.bed")];
+        let mut writers = create_bucket_writers(&paths).unwrap();
+        for row in ["first\n", "second\n"] {
+            writers[0].write_all(row.as_bytes()).unwrap();
+            writers[0].flush().unwrap();
+        }
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"first\nsecond\n");
+        assert!(fs::read(&paths[1]).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

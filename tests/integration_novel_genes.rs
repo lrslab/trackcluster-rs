@@ -657,10 +657,19 @@ fn bucketed_preparation_matches_in_memory_novel_discovery() {
         file.write_all(comment.as_bytes()).unwrap();
     }
     drop(file);
-    assert_success(
-        &flow(&input, &b).arg("--find-novel-genes").output().unwrap(),
-        "bucketed discovery",
-    );
+    let mut cmd = flow(&input, &b);
+    cmd.arg("--find-novel-genes");
+    #[cfg(unix)]
+    {
+        // Exercise all 256 buckets under a low descriptor limit in the CLI child.
+        let mut limited = Command::new("sh");
+        limited
+            .args(["-c", r#"ulimit -n 64 && exec "$@""#, "sh"])
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        cmd = limited;
+    }
+    assert_success(&cmd.output().unwrap(), "bucketed discovery");
     for suffix in [
         "_gene.txt",
         "_novel_loci.tsv",
