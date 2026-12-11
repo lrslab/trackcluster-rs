@@ -82,6 +82,14 @@ jobs:
           cp scripts/run_full_flow_rust.sh "$stage/scripts/"
           cp scripts/smoke_release.sh "$stage/scripts/"
           cp -R examples "$stage/"
+          # Keep the validation sources and data linked from the guides readable offline.
+          git archive HEAD -- \
+            tests/golden/real_genes/summary.tsv \
+            tests/independent/simulated_reads_v1 \
+            tests/independent/simulated_truth_v1 \
+            tests/integration_clusterj.rs \
+            tests/integration_real_genes.rs \
+            tests/integration_simulated_reads.rs | tar -xf - -C "$stage"
           python3 - "$stage" <<'PY'
           import re
           import sys
@@ -110,7 +118,7 @@ jobs:
           if failures:
               raise SystemExit("\n".join(failures))
           PY
-          tar -C target/release-stage -czf "$archive.tar.gz" "$archive"
+          COPYFILE_DISABLE=1 tar -C target/release-stage -czf "$archive.tar.gz" "$archive"
           tar -tzf "$archive.tar.gz" > "$archive.contents"
           required=(
             trackcluster

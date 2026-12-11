@@ -126,7 +126,8 @@ Each binary archive contains `trackcluster`, `clusterj_batch`,
 `scripts/run_full_flow_rust.sh`, `scripts/smoke_release.sh`, `README.md`,
 `CHANGELOG.md`, both license files,
 the core CLI/counting/pipeline/poly(A)/format/interchange/Rust-API and behavior documentation,
-and the complete synthetic `examples/` directory. The workflow verifies this
+the complete synthetic `examples/` directory, and the tracked test sources,
+simulation corpora, and recorded scores linked from the guides. The workflow verifies this
 required file set, rejects parent-directory entries, rejects README references
 to repository-only fixtures/internal demos, and smoke-tests the unpacked Linux
 archive, including the packaged full-flow script. The curated changelog section

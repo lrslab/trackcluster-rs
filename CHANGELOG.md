@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.4.1
+
+- Bundle the simulation data, recorded scores, and test sources linked by the
+  README, changelog, and pipeline guide so they can be read offline. This
+  binary release includes the [0.4.0 clustering and counting changes](https://github.com/lrslab/trackcluster-rs/blob/v0.4.0/CHANGELOG.md#040).
+
 ## 0.4.0
 
 - Fix `Too many open files` during preparation of large BED files and sample
