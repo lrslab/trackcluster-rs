@@ -11,7 +11,7 @@ use csv::{Reader, ReaderBuilder, StringRecord, WriterBuilder};
 use crate::model::Strand;
 use crate::modification::EligibilityProfile;
 
-const SITE_COLUMNS: [&str; 31] = [
+const V0_4_1_SITE_COLUMNS: [&str; 31] = [
     "assay_id",
     "analysis_threshold",
     "sample",
@@ -44,6 +44,32 @@ const SITE_COLUMNS: [&str; 31] = [
     "eligibility",
     "eligibility_reason",
 ];
+
+const ASSIGNMENT_COLUMNS: [&str; 17] = [
+    "assignment_basis",
+    "n_excluded_assigned",
+    "n_excluded_covering",
+    "n_excluded_candidate",
+    "n_excluded_callable",
+    "n_excluded_modified",
+    "n_shared_callable",
+    "n_gene_tie_callable",
+    "n_unverified_callable",
+    "n_weak_structure_callable",
+    "all_assigned_mod_fraction",
+    "n_tied_covering",
+    "n_tied_candidate",
+    "n_tied_callable",
+    "n_tied_modified",
+    "sensitivity_low",
+    "sensitivity_high",
+];
+
+pub(super) fn site_columns() -> Vec<&'static str> {
+    let mut columns = V0_4_1_SITE_COLUMNS.to_vec();
+    columns.extend(ASSIGNMENT_COLUMNS);
+    columns
+}
 
 const V0_3_0_SITE_COLUMNS: [&str; 27] = [
     "assay_id",
@@ -78,6 +104,7 @@ const V0_3_0_SITE_COLUMNS: [&str; 27] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SiteTableSchema {
     V0_3_0,
+    V0_4_1,
     Current,
 }
 
@@ -85,12 +112,13 @@ impl SiteTableSchema {
     const fn column_count(self) -> usize {
         match self {
             Self::V0_3_0 => V0_3_0_SITE_COLUMNS.len(),
-            Self::Current => SITE_COLUMNS.len(),
+            Self::V0_4_1 => V0_4_1_SITE_COLUMNS.len(),
+            Self::Current => V0_4_1_SITE_COLUMNS.len() + ASSIGNMENT_COLUMNS.len(),
         }
     }
 }
 
-pub(crate) const SITE_SUMMARY_COLUMNS: [&str; 36] = [
+pub(crate) const SITE_SUMMARY_COLUMNS: [&str; 37] = [
     "assay_id",
     "analysis_threshold",
     "sample",
@@ -127,6 +155,7 @@ pub(crate) const SITE_SUMMARY_COLUMNS: [&str; 36] = [
     "min_eligible_n_covering",
     "min_eligible_n_callable",
     "summary_state",
+    "n_isoforms_unresolved_assignment",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +309,7 @@ struct ParsedSiteRow {
     coverage_basis: ParsedCoverageBasis,
     eligibility_profile: EligibilityProfile,
     n_assigned: u64,
+    n_excluded_assigned: Option<u64>,
     n_covering: Option<u64>,
     n_callable: u64,
     eligibility_reason: ParsedEligibilityReason,
@@ -418,7 +448,7 @@ fn parse_site_values(
                 )?)?,
             })
         }
-        SiteTableSchema::Current => {
+        SiteTableSchema::V0_4_1 | SiteTableSchema::Current => {
             let _mean_probability = parse_optional_unit_interval(record, 26, "mean_probability")?;
             Ok(ParsedSiteValues {
                 eligibility_profile: required(record, 14, "eligibility_profile")?
@@ -446,6 +476,117 @@ fn parse_site_values(
             })
         }
     }
+}
+
+fn validate_assignment_qc(
+    record: &StringRecord,
+    values: &ParsedSiteValues,
+    coverage: ParsedCoverageBasis,
+) -> anyhow::Result<u64> {
+    let basis = required(record, 31, "assignment_basis")?;
+    let assigned = parse_u64(record, 32, "n_excluded_assigned")?;
+    let covering = parse_optional_u64(record, 33, "n_excluded_covering")?;
+    let candidate = parse_u64(record, 34, "n_excluded_candidate")?;
+    let callable = parse_u64(record, 35, "n_excluded_callable")?;
+    let modified = parse_u64(record, 36, "n_excluded_modified")?;
+    let fraction = parse_optional_unit_interval(record, 41, "all_assigned_mod_fraction")?;
+    match (basis, coverage) {
+        ("flow_bed" | "shared_list", ParsedCoverageBasis::Unavailable)
+        | ("flow_bam" | "shared_list_bam" | "bam_rechecked", ParsedCoverageBasis::BamExact) => {}
+        ("provided", ParsedCoverageBasis::Unavailable) if assigned == 0 => {}
+        _ => anyhow::bail!("invalid or inconsistent assignment_basis {basis:?}"),
+    }
+    if covering.is_some() != values.n_covering.is_some()
+        || covering.is_some_and(|n| n > assigned || candidate > n)
+        || candidate > assigned
+        || callable > candidate
+        || modified > callable
+    {
+        anyhow::bail!("inconsistent excluded assignment counts");
+    }
+    let shared_callable = parse_u64(record, 37, "n_shared_callable")?;
+    let mut by_reason = shared_callable;
+    for (index, name) in ASSIGNMENT_COLUMNS.iter().enumerate().take(10).skip(7) {
+        by_reason = by_reason
+            .checked_add(parse_u64(record, 31 + index, name)?)
+            .context("excluded callable counts overflow u64")?;
+    }
+    if by_reason != callable {
+        anyhow::bail!("excluded callable counts by reason must sum to n_excluded_callable");
+    }
+    if let Some(fraction) = fraction {
+        let n = values
+            .n_callable
+            .checked_add(callable)
+            .context("all callable count overflow")?;
+        let m = values
+            .n_modified
+            .checked_add(modified)
+            .context("all modified count overflow")?;
+        if n == 0
+            || values.n_unknown > 0
+            || candidate > callable
+            || (fraction - m as f64 / n as f64).abs() > 1e-12
+        {
+            anyhow::bail!("all_assigned_mod_fraction is inconsistent with integer counts");
+        }
+    }
+    let tied_covering = parse_optional_u64(record, 42, "n_tied_covering")?;
+    let tied_candidate = parse_optional_u64(record, 43, "n_tied_candidate")?;
+    let tied_callable = parse_optional_u64(record, 44, "n_tied_callable")?;
+    let tied_modified = parse_optional_u64(record, 45, "n_tied_modified")?;
+    let low = parse_optional_unit_interval(record, 46, "sensitivity_low")?;
+    let high = parse_optional_unit_interval(record, 47, "sensitivity_high")?;
+    let complete = matches!(basis, "flow_bed" | "flow_bam" | "bam_rechecked");
+    if tied_covering.is_some() != (complete && covering.is_some())
+        || [tied_candidate, tied_callable, tied_modified]
+            .iter()
+            .any(|v| v.is_some() != complete)
+        || tied_covering
+            .zip(tied_candidate)
+            .is_some_and(|(c, n)| c < n)
+        || tied_candidate < tied_callable
+        || tied_callable < tied_modified
+        || tied_callable.is_some_and(|n| n < shared_callable)
+    {
+        anyhow::bail!("inconsistent tied assignment counts");
+    }
+    match (
+        values.mod_fraction,
+        values.n_covering,
+        tied_covering,
+        low,
+        high,
+    ) {
+        (Some(_), Some(c), Some(tc), Some(lo), Some(hi))
+            if c > 0 && values.n_modified <= values.n_callable && values.n_callable <= c =>
+        {
+            let (expected_lo, expected_hi) = super::sensitivity::extremes(
+                values.n_modified,
+                values.n_callable,
+                c,
+                tied_modified.unwrap(),
+                tied_callable.unwrap(),
+                tc,
+            );
+            if (lo - expected_lo).abs() > 1e-12 || (hi - expected_hi).abs() > 1e-12 {
+                anyhow::bail!("assignment sensitivity extremes disagree with counts");
+            }
+        }
+        (Some(_), Some(_), Some(_), _, _) => {
+            anyhow::bail!("missing or invalid sensitivity extremes")
+        }
+        (_, _, _, None, None) => {}
+        _ => anyhow::bail!("unexpected sensitivity extremes"),
+    }
+    if values.eligibility_reason.as_str() == "unresolved_assignment"
+        && (values.n_covering.unwrap_or(values.n_candidate) != 0
+            || (covering.unwrap_or(candidate) == 0
+                && tied_covering.or(tied_candidate).unwrap_or(0) == 0))
+    {
+        anyhow::bail!("unresolved_assignment requires only excluded coverage or candidates");
+    }
+    Ok(assigned)
 }
 
 fn parse_site_row(
@@ -489,6 +630,9 @@ fn parse_site_row(
     let site_state = ParsedSiteState::parse(required(record, 12, "site_state")?)?;
     let coverage_basis = ParsedCoverageBasis::parse(required(record, 13, "coverage_basis")?)?;
     let values = parse_site_values(record, schema)?;
+    let n_excluded_assigned = (schema == SiteTableSchema::Current)
+        .then(|| validate_assignment_qc(record, &values, coverage_basis))
+        .transpose()?;
 
     if values
         .n_modified
@@ -524,7 +668,7 @@ fn parse_site_row(
             }
             _ => {}
         },
-        SiteTableSchema::Current => match (
+        SiteTableSchema::V0_4_1 | SiteTableSchema::Current => match (
             coverage_basis,
             values.n_covering,
             values.n_not_candidate,
@@ -643,6 +787,7 @@ fn parse_site_row(
         coverage_basis,
         eligibility_profile: values.eligibility_profile,
         n_assigned: values.n_assigned,
+        n_excluded_assigned,
         n_covering: values.n_covering,
         n_callable: values.n_callable,
         eligibility_reason: values.eligibility_reason,
@@ -671,16 +816,20 @@ impl SiteStream {
         let actual = reader
             .headers()
             .with_context(|| format!("read site table header {path:?}"))?;
-        let current = StringRecord::from(SITE_COLUMNS.to_vec());
+        let current = StringRecord::from(site_columns());
+        let v041 = StringRecord::from(V0_4_1_SITE_COLUMNS.to_vec());
         let legacy = StringRecord::from(V0_3_0_SITE_COLUMNS.to_vec());
         let schema = if actual == &current {
             SiteTableSchema::Current
+        } else if actual == &v041 {
+            SiteTableSchema::V0_4_1
         } else if actual == &legacy {
             SiteTableSchema::V0_3_0
         } else {
             anyhow::bail!(
-                "site table {path:?} header mismatch; expected current {:?} or v0.3.0 {:?}",
-                SITE_COLUMNS,
+                "site table {path:?} header mismatch; expected current {:?}, v0.4.1 {:?} or v0.3.0 {:?}",
+                site_columns(),
+                V0_4_1_SITE_COLUMNS,
                 V0_3_0_SITE_COLUMNS
             );
         };
@@ -727,13 +876,15 @@ impl SiteStream {
     }
 }
 
+type AssaySampleGeneIsoform = (String, String, String, String);
+
 #[derive(Default)]
 struct GlobalAudit {
     assay_thresholds: BTreeMap<String, f64>,
     assay_profiles: BTreeMap<String, EligibilityProfile>,
     sample_groups: BTreeMap<(String, String), Option<String>>,
     gene_coverage_basis: BTreeMap<(String, String, String), ParsedCoverageBasis>,
-    assigned_counts: BTreeMap<(String, String, String, String), u64>,
+    assigned_counts: BTreeMap<AssaySampleGeneIsoform, (u64, Option<u64>)>,
 }
 
 impl GlobalAudit {
@@ -790,8 +941,9 @@ impl GlobalAudit {
             row.key.gene.clone(),
             row.key.isoform_id.clone(),
         );
-        match self.assigned_counts.insert(assigned_key, row.n_assigned) {
-            Some(existing) if existing != row.n_assigned => anyhow::bail!(
+        let counts = (row.n_assigned, row.n_excluded_assigned);
+        match self.assigned_counts.insert(assigned_key, counts) {
+            Some(existing) if existing != counts => anyhow::bail!(
                 "isoform {:?} has inconsistent n_assigned values",
                 row.key.isoform_id
             ),
@@ -828,6 +980,7 @@ struct SummaryAccumulator {
     n_isoforms_low_callable_rate: u64,
     n_isoforms_provenance_unverified: u64,
     n_isoforms_other_ineligible: u64,
+    n_isoforms_unresolved_assignment: u64,
     min_eligible_n_covering: Option<u64>,
     min_eligible_n_callable: Option<u64>,
 }
@@ -871,6 +1024,7 @@ impl SummaryAccumulator {
             n_isoforms_low_callable_rate: 0,
             n_isoforms_provenance_unverified: 0,
             n_isoforms_other_ineligible: 0,
+            n_isoforms_unresolved_assignment: 0,
             min_eligible_n_covering: None,
             min_eligible_n_callable: None,
         }
@@ -967,6 +1121,10 @@ impl SummaryAccumulator {
                 &mut self.n_isoforms_provenance_unverified,
                 "n_isoforms_provenance_unverified",
             )?,
+            "unresolved_assignment" => increment(
+                &mut self.n_isoforms_unresolved_assignment,
+                "n_isoforms_unresolved_assignment",
+            )?,
             "site_absent" | "context_dependent" | "reference_base_mismatch" | "unprojectable" => {}
             _ => increment(
                 &mut self.n_isoforms_other_ineligible,
@@ -1000,6 +1158,7 @@ impl SummaryAccumulator {
             .and_then(|value| value.checked_add(self.n_isoforms_low_candidate_rate))
             .and_then(|value| value.checked_add(self.n_isoforms_low_callable_rate))
             .and_then(|value| value.checked_add(self.n_isoforms_provenance_unverified))
+            .and_then(|value| value.checked_add(self.n_isoforms_unresolved_assignment))
             .and_then(|value| value.checked_add(self.n_isoforms_other_ineligible))
             .context("present-site eligibility counts overflow u64")?;
         if present_total != self.n_isoforms_present {
@@ -1189,6 +1348,7 @@ pub(crate) fn write_site_summary_tsv<W: Write>(
             SummaryState::from_count(summary.n_isoforms_eligible)
                 .as_str()
                 .to_owned(),
+            summary.n_isoforms_unresolved_assignment.to_string(),
         ])?;
     }
     output.flush().context("flush modification site summary")?;

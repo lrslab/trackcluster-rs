@@ -1,0 +1,5 @@
+sample	panel	library_type	bam	genome	reference	index	preset	condition
+EM01	muscle	drna	bam/EM01.bam	ref/mouse.fa	ref/mouse.bed	ref/mouse.k14.mmi	rna004	exercise
+EM02	muscle	drna	bam/EM02.bam	ref/mouse.fa	ref/mouse.bed	ref/mouse.k14.mmi	rna004	exercise
+SM01	muscle	drna	bam/SM01.bam	ref/mouse.fa	ref/mouse.bed	ref/mouse.k14.mmi	rna004	control
+SM02	muscle	drna	bam/SM02.bam	ref/mouse.fa	ref/mouse.bed	ref/mouse.k14.mmi	rna004	control

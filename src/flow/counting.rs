@@ -20,10 +20,10 @@ use crate::model::Transcript;
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-struct StagingDir(PathBuf);
+pub(crate) struct StagingDir(PathBuf);
 
 impl StagingDir {
-    fn create(destination: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn create(destination: &Path) -> anyhow::Result<Self> {
         let parent = destination
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -48,7 +48,7 @@ impl StagingDir {
         anyhow::bail!("could not reserve a unique derived-output staging directory")
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -146,6 +146,7 @@ pub(super) fn select_unique_read_to_isoform_by_gene(
     counting: CountingConfig,
     recount: bool,
     invalid_read_policy: crate::flow::config::InvalidReadPolicy,
+    mut evidence: Option<&mut crate::count::evidence::EvidenceWriter<'_>>,
 ) -> anyhow::Result<crate::count::UniqueSelection> {
     let mut selected = crate::count::UniqueSelection::default();
     if genes.is_empty() {
@@ -192,12 +193,13 @@ pub(super) fn select_unique_read_to_isoform_by_gene(
                 gene_options.three_prime_offset = recorded.unique_assignment_three_prime_offset;
             }
         }
-        let gene_selection = crate::count::select_unique_assignments_for_mode(
+        let gene_selection = crate::count::select_with_evidence(
             &reads,
             &isoforms,
             &read_to_isoform,
             gene_options,
             cluster_mode,
+            evidence.as_deref_mut(),
         )?;
         selected
             .read_to_isoform

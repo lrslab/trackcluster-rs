@@ -8,6 +8,10 @@ Commands:
   cluster            Cluster long reads against a reference catalog by transcript overlap
   flow               Run preparation, per-gene clustering, merging, counting, and annotation
   flow-gene          Discover, count, annotate and optionally aggregate modifications for one reference gene
+  filter-isoforms    Audit novel splice chains against raw BAM evidence and write a filtered BED
+  rank-isoforms      Rank novel intron chains for review without changing the catalog or counts
+  refine-isoforms    Refine a single-library catalog and assignments using raw BAM evidence in a new directory
+  refine-guided      Refine guided models using one library of BED reads and exact chain support
   count              Count one sample against a fixed catalog or clustered isoforms
   count-multi        Count multiple samples against a fixed catalog or clustered isoforms
   addgene            Assign gene annotations to reads by overlap with reference transcripts

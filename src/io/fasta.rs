@@ -22,10 +22,12 @@ struct FaiRecord {
 #[derive(Debug)]
 pub struct IndexedFasta {
     reader: BufReader<File>,
+    // The buffer is kept unconsumed while sampling nearby splice and end bases.
+    window_start: u64,
     records: BTreeMap<String, FaiRecord>,
 }
 
-fn fai_path(path: &Path) -> PathBuf {
+pub(crate) fn fai_path(path: &Path) -> PathBuf {
     let mut value: OsString = path.as_os_str().to_os_string();
     value.push(".fai");
     PathBuf::from(value)
@@ -85,8 +87,55 @@ impl IndexedFasta {
         let fasta = File::open(path).with_context(|| format!("open FASTA {path:?}"))?;
         Ok(Self {
             reader: BufReader::new(fasta),
+            window_start: 0,
             records,
         })
+    }
+
+    /// Return the length of a named reference contig in bases.
+    pub fn length(&self, chrom: &str) -> anyhow::Result<u64> {
+        self.records
+            .get(chrom)
+            .map(|record| record.length)
+            .with_context(|| format!("reference FASTA has no sequence {chrom:?}"))
+    }
+
+    /// Read a nonempty, zero-based, half-open interval of at most 20 Mb.
+    /// Returns uppercase bases without FASTA line breaks. Supports LF and CRLF.
+    pub fn read_interval(&mut self, chrom: &str, low: u32, high: u32) -> anyhow::Result<Vec<u8>> {
+        let rec = self
+            .records
+            .get(chrom)
+            .with_context(|| format!("unknown contig {chrom}"))?;
+        anyhow::ensure!(
+            low < high && u64::from(high) <= rec.length,
+            "interval outside {chrom}"
+        );
+        anyhow::ensure!(
+            high - low <= 20_000_000 && rec.line_width - rec.line_bases <= 2,
+            "unsupported FASTA line widths or interval"
+        );
+        let offset = |p: u32| -> anyhow::Result<u64> {
+            let i = u64::from(p);
+            (i / rec.line_bases)
+                .checked_mul(rec.line_width)
+                .and_then(|v| v.checked_add(i % rec.line_bases))
+                .and_then(|v| v.checked_add(rec.offset))
+                .context("FASTA offset overflow")
+        };
+        let start = offset(low)?;
+        let mut v = vec![0u8; (offset(high - 1)? - start + 1) as usize];
+        self.reader.seek(SeekFrom::Start(start))?;
+        // Seeking empties the cached base window. Read directly from the file so
+        // no residual read-ahead bytes can be mistaken for that previous window.
+        self.reader.get_mut().read_exact(&mut v)?;
+        v.retain(|x| !matches!(x, b'\n' | b'\r'));
+        anyhow::ensure!(
+            v.len() == (high - low) as usize && v.iter().all(u8::is_ascii_alphabetic),
+            "FASTA and index disagree at {chrom}:{low}-{high}"
+        );
+        v.make_ascii_uppercase();
+        Ok(v)
     }
 
     /// Read one uppercase genomic reference base at a zero-based coordinate.
@@ -105,14 +154,38 @@ impl IndexedFasta {
         let byte_offset = record.offset
             + (pos0 / record.line_bases) * record.line_width
             + pos0 % record.line_bases;
-        self.reader
-            .seek(SeekFrom::Start(byte_offset))
-            .with_context(|| format!("seek FASTA to {chrom}:{pos0}"))?;
-        let mut base = [0u8; 1];
-        self.reader
-            .read_exact(&mut base)
-            .with_context(|| format!("read FASTA base at {chrom}:{pos0}"))?;
-        let base = base[0].to_ascii_uppercase();
+        // Seek once per window, including a little space for reverse-strand
+        // scans. A fresh seek for every base would discard the read-ahead
+        // buffer for each of the 60 bases around every candidate end.
+        let cached = byte_offset
+            .checked_sub(self.window_start)
+            .and_then(|delta| usize::try_from(delta).ok())
+            .and_then(|i| self.reader.buffer().get(i).copied());
+        let base = match cached {
+            Some(b) => b,
+            None => {
+                let start = byte_offset.saturating_sub(64);
+                self.reader
+                    .seek(SeekFrom::Start(start))
+                    .with_context(|| format!("seek FASTA to {chrom}:{pos0}"))?;
+                self.window_start = start;
+                let index = (byte_offset - start) as usize;
+                if let Some(&b) = self.reader.fill_buf()?.get(index) {
+                    b
+                } else {
+                    // A short read need not mean EOF. Fall back to the
+                    // single-byte operation and preserve its error context.
+                    self.reader.seek(SeekFrom::Start(byte_offset))?;
+                    self.window_start = byte_offset.saturating_add(1);
+                    let mut b = [0u8; 1];
+                    self.reader
+                        .read_exact(&mut b)
+                        .with_context(|| format!("read FASTA base at {chrom}:{pos0}"))?;
+                    b[0]
+                }
+            }
+        }
+        .to_ascii_uppercase();
         if !base.is_ascii_alphabetic() {
             anyhow::bail!(
                 "reference FASTA base at {chrom}:{pos0} is not alphabetic: byte {}",
@@ -164,6 +237,49 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn sample_forward_and_reverse_across_windows_lines_and_contigs() {
+        let root = std::env::temp_dir().join(format!(
+            "tc-reference-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("two.fa");
+        let mut fasta = b">a\r\n".to_vec();
+        let mut bases = Vec::new();
+        for i in 0..380 {
+            for j in 0..71 {
+                let base = b"aCutGN"[(i * 5 + j) % 6];
+                bases.push(base.to_ascii_uppercase());
+                fasta.push(base);
+            }
+            fasta.extend_from_slice(b"\r\n");
+        }
+        fasta.extend_from_slice(b">b\n");
+        let offset = fasta.len();
+        fasta.extend_from_slice(b"tG!C\n");
+        fs::write(&path, fasta).unwrap();
+        fs::write(
+            fai_path(&path),
+            format!("a\t{}\t4\t71\t73\nb\t4\t{offset}\t4\t5\n", bases.len()),
+        )
+        .unwrap();
+        let mut fa = IndexedFasta::open(&path).unwrap();
+        for i in (0..bases.len()).chain((0..bases.len()).rev()) {
+            assert_eq!(fa.base("a", i as u32).unwrap(), bases[i]);
+            if i % 7003 == 0 {
+                assert_eq!(fa.base("b", 0).unwrap(), b'T');
+                assert!(fa.base("b", 2).is_err());
+                assert_eq!(fa.oriented_base("b", 3, Strand::Minus).unwrap(), b'G');
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reads_wrapped_fasta_bases_in_both_orientations() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -186,6 +302,20 @@ mod tests {
         );
         assert!(reader.base("chr1", 8).is_err());
         assert!(reader.base("missing", 0).is_err());
+        assert_eq!(reader.read_interval("chr1", 2, 6).unwrap(), b"GTNA");
+        assert_eq!(reader.base("chr1", 0).unwrap(), b'A');
+        assert_eq!(reader.read_interval("chr1", 7, 8).unwrap(), b"C");
+        assert_eq!(reader.base("chr1", 6).unwrap(), b'T');
+        assert!(reader.read_interval("chr1", 2, 2).is_err());
+        assert!(reader.read_interval("chr1", 2, 9).is_err());
+        assert!(reader.read_interval("missing", 0, 1).is_err());
+        let crlf = root.join("crlf.fa");
+        fs::write(&crlf, b">x\r\nacgt\r\ngcta\r\n").unwrap();
+        fs::write(fai_path(&crlf), b"x\t8\t4\t4\t6\n").unwrap();
+        let mut crlf = IndexedFasta::open(&crlf).unwrap();
+        assert_eq!(crlf.base("x", 2).unwrap(), b'G');
+        assert_eq!(crlf.read_interval("x", 1, 7).unwrap(), b"CGTGCT");
+        assert_eq!(crlf.base("x", 0).unwrap(), b'A');
 
         fs::remove_dir_all(root).unwrap();
     }

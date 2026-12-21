@@ -9,6 +9,7 @@ use csv::WriterBuilder;
 use crate::io::manifest::SampleRow;
 use crate::io::mod_calls::ObservationReadResult;
 use crate::model::{Coord, Strand, Transcript};
+use crate::modification::evidence::{Audit, CatalogEvents, Exclusion};
 use crate::modification::{
     AssayMetadata, CoverageBasis, EligibilityProfile, EligibilityReason, ImplicitSkipPolicy,
     ModSiteKey, ObservationState, ProvenanceStatus, SiteState,
@@ -29,17 +30,53 @@ pub struct ModSampleInput {
     pub coverage: Option<crate::io::coverage::BamCoverageResult>,
 }
 
-fn validate_observation_coverage(
-    observations: &ObservationReadResult,
-    coverage: &crate::io::coverage::BamCoverageResult,
+// Validate all originally assigned molecules before excluding any from measurement.
+// An ambiguity decision must never mask a corrupt read/site join.
+fn validated_coverage<'a>(
+    input: &'a ModSampleInput,
     assignments: &HashMap<String, String>,
-) -> anyhow::Result<()> {
-    let by_read = coverage
-        .reads
-        .iter()
-        .map(|read| (read.read_id.as_str(), read))
-        .collect::<HashMap<_, _>>();
-    for observation in &observations.observations {
+) -> anyhow::Result<HashMap<&'a str, &'a crate::io::coverage::ReadCoverage>> {
+    let Some(coverage) = &input.coverage else {
+        return Ok(HashMap::new());
+    };
+    let mut by_read = HashMap::with_capacity(coverage.reads.len());
+    for read in &coverage.reads {
+        let (sample, _) =
+            crate::sample::split_tagged_read_name(&read.read_id).with_context(|| {
+                format!(
+                    "coverage read id {:?} must use <sample>::<read_id>",
+                    read.read_id
+                )
+            })?;
+        if sample != input.sample {
+            anyhow::bail!(
+                "coverage read id {:?} has sample prefix {sample:?}, expected {:?}",
+                read.read_id,
+                input.sample
+            );
+        }
+        if by_read.insert(read.read_id.as_str(), read).is_some() {
+            anyhow::bail!("duplicate coverage read id {:?}", read.read_id);
+        }
+        if read.strand == Strand::Unknown || read.match_blocks.is_empty() {
+            anyhow::bail!(
+                "coverage read {:?} must have a known strand and at least one match block",
+                read.read_id
+            );
+        }
+        if read
+            .match_blocks
+            .windows(2)
+            .any(|pair| pair[0].end > pair[1].start)
+        {
+            anyhow::bail!(
+                "coverage read {:?} has overlapping match blocks",
+                read.read_id
+            );
+        }
+    }
+
+    for observation in &input.observations.observations {
         if !assignments.contains_key(&observation.key.read_id) {
             continue;
         }
@@ -63,7 +100,25 @@ fn validate_observation_coverage(
                 observation.key.read_id, site.chrom, site.pos0);
         }
     }
-    Ok(())
+
+    let mut missing_assignments = 0usize;
+    let mut first_missing = None;
+    for read_id in assignments.keys() {
+        let (sample, _) = crate::sample::split_tagged_read_name(read_id)
+            .expect("assignment read IDs validated above");
+        if sample == input.sample && !by_read.contains_key(read_id.as_str()) {
+            missing_assignments += 1;
+            first_missing.get_or_insert_with(|| read_id.clone());
+        }
+    }
+    if missing_assignments > 0 {
+        anyhow::bail!(
+            "coverage BAM for sample {:?} is missing {missing_assignments} uniquely assigned reads; first missing read is {:?}",
+            input.sample,
+            first_missing.expect("count is positive")
+        );
+    }
+    Ok(by_read)
 }
 
 /// Scientific and QC gates for V1 modification aggregation.
@@ -81,7 +136,7 @@ pub struct AggregateOptions {
     pub min_candidate_rate: f64,
     /// Minimum fraction of covering molecules contributing a callable state in strict mode.
     pub min_callable_rate: f64,
-    /// Minimum unique-read join rate for each sample/assay.
+    /// Minimum join rate for assigned reads and for the retained subset per sample/assay.
     pub min_read_join_rate: f64,
     /// Keep low-join rows as ineligible output instead of failing the command.
     pub allow_low_join: bool,
@@ -102,6 +157,35 @@ impl Default for AggregateOptions {
             allow_low_join: false,
             reference_bases: None,
         }
+    }
+}
+
+/// Reason-specific molecule counts, mutually exclusive within an audit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExcludedCounts {
+    /// Multiple isoforms have the best fit.
+    pub shared: u64,
+    /// Multiple annotated genes have equal support.
+    pub gene_tie: u64,
+    /// The molecule's structure is missing or inconsistent with its assignment.
+    pub unverified: u64,
+    /// Insufficient local evidence for splicing or retention.
+    pub weak_structure: u64,
+}
+
+impl ExcludedCounts {
+    fn add(&mut self, reason: Exclusion) {
+        let count = match reason {
+            Exclusion::Shared => &mut self.shared,
+            Exclusion::GeneTie => &mut self.gene_tie,
+            Exclusion::Unverified => &mut self.unverified,
+            Exclusion::WeakStructure => &mut self.weak_structure,
+        };
+        *count += 1;
+    }
+
+    fn total(self) -> u64 {
+        self.shared + self.gene_tie + self.unverified + self.weak_structure
     }
 }
 
@@ -128,6 +212,16 @@ pub struct JoinQcRow {
     pub assigned_reads: usize,
     /// Fraction of assigned molecules that joined a modification observation.
     pub read_join_rate: f64,
+    /// Evidence used to select the molecule population for quantification.
+    pub assignment_basis: &'static str,
+    /// Assigned molecules removed from quantification, with or without calls.
+    pub excluded_reads: ExcludedCounts,
+    /// Molecules remaining after assignment checks.
+    pub retained_reads: u64,
+    /// Retained molecules with at least one observation.
+    pub retained_joined_reads: u64,
+    /// Join rate in the measurement population, absent when it is empty.
+    pub retained_read_join_rate: Option<f64>,
     /// Fraction of validated observation rows whose read is in the assignment table.
     pub observation_join_rate: f64,
     /// Observation rows with no read assignment.
@@ -171,6 +265,46 @@ pub struct SiteJoinQcRow {
     pub passes_min_join_rate: bool,
 }
 
+/// Audit of excluded measurements. Exclusion counts use the chosen abundance
+/// assignment. Tied counts cover every best model, so they overlap across models.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssignmentQc {
+    /// Source of the molecule-level decisions.
+    pub basis: &'static str,
+    /// Excluded assigned molecules in the sample and isoform, across all sites.
+    pub n_excluded_assigned: u64,
+    /// Excluded molecules with exact coverage at this site.
+    pub n_excluded_covering: Option<u64>,
+    /// Excluded caller candidates.
+    pub n_excluded_candidate: u64,
+    /// Excluded candidates with an interpretable hard call.
+    pub n_excluded_callable: u64,
+    /// Excluded calls above the threshold.
+    pub n_excluded_modified: u64,
+    /// Callable exclusions caused by an equal fit to multiple isoforms.
+    pub n_shared_callable: u64,
+    /// Callable exclusions caused by a tie between genes.
+    pub n_gene_tie_callable: u64,
+    /// Callable exclusions with incomplete or conflicting assignment evidence.
+    pub n_unverified_callable: u64,
+    /// Callable exclusions without adequate local splice or retention support.
+    pub n_weak_structure_callable: u64,
+    /// Descriptive fraction that would result from using all abundance assignments.
+    pub all_assigned_mod_fraction: Option<f64>,
+    /// Shared molecules covering the site for which this model is any best fit.
+    pub n_tied_covering: Option<u64>,
+    /// Candidate observations among all such ties, including those allocated elsewhere.
+    pub n_tied_candidate: Option<u64>,
+    /// Callable observations among all such ties.
+    pub n_tied_callable: Option<u64>,
+    /// Modified calls among all such ties.
+    pub n_tied_modified: Option<u64>,
+    /// Lower extreme under adverse missing calls and optional tied assignments.
+    pub sensitivity_low: Option<f64>,
+    /// Upper extreme under adverse missing calls and optional tied assignments.
+    pub sensitivity_high: Option<f64>,
+}
+
 /// Complete sample/isoform/site audit row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IsoformModSiteRow {
@@ -198,7 +332,7 @@ pub struct IsoformModSiteRow {
     pub coverage_basis: CoverageBasis,
     /// Eligibility policy applied to this row.
     pub eligibility_profile: EligibilityProfile,
-    /// Molecules uniquely assigned to the sample/isoform.
+    /// Molecules retained for measurement after assignment checks.
     pub n_assigned: u64,
     /// Assigned molecules covering the genomic base, when available.
     pub n_covering: Option<u64>,
@@ -226,6 +360,8 @@ pub struct IsoformModSiteRow {
     pub ci_low: Option<f64>,
     /// Wilson 95% interval upper bound.
     pub ci_high: Option<f64>,
+    /// Excluded molecule counts and a sensitivity estimate.
+    pub assignment_qc: AssignmentQc,
     /// Stable eligibility reason; `ok` is the only eligible value.
     pub eligibility_reason: EligibilityReason,
 }
@@ -259,13 +395,28 @@ pub struct IsoformModDesignRow {
     pub eligibility_reason: EligibilityReason,
 }
 
-/// All deterministic V1 aggregation outputs.
+/// One excluded molecule, keyed for a join to the two-column assignment file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExcludedRead {
+    /// Assay identifier.
+    pub assay_id: String,
+    /// Sample identifier.
+    pub sample: String,
+    /// Full sample-tagged molecule ID.
+    pub read_id: String,
+    /// Why this molecule cannot support an isoform-specific measurement.
+    pub reason: &'static str,
+}
+
+/// All deterministic aggregation outputs.
 #[derive(Clone, Debug, Default)]
 pub struct AggregateResult {
     /// Join audit rows.
     pub join_qc: Vec<JoinQcRow>,
     /// Site-local join audit rows, including sites with zero joined observations.
     pub site_join_qc: Vec<SiteJoinQcRow>,
+    /// Excluded molecules, including those with no caller observation.
+    pub excluded_reads: Vec<ExcludedRead>,
     /// Complete sample/isoform/site rows.
     pub sites: Vec<IsoformModSiteRow>,
     /// Compact analysis-design rows.
@@ -310,6 +461,27 @@ struct ObservationCounts {
     explicit_probability_sum: f64,
     implicit: u64,
     unknown: u64,
+}
+
+#[derive(Default)]
+struct GroupCounts {
+    included: ObservationCounts,
+    excluded: ObservationCounts,
+    // Callable exclusions by reason, before structural site-state validation.
+    callable_by_reason: ExcludedCounts,
+}
+
+#[derive(Default)]
+struct CoverageCounts {
+    included: u64,
+    excluded: u64,
+}
+
+fn implicit_is_callable(metadata: &AssayMetadata, threshold: f64) -> bool {
+    metadata.implicit_skip_policy == ImplicitSkipPolicy::LowProbability
+        && metadata
+            .source_emission_threshold
+            .is_some_and(|emission| threshold >= emission)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -498,6 +670,7 @@ pub fn aggregate_modifications(
         mod_inputs,
         options,
         false,
+        None,
     )
 }
 
@@ -508,6 +681,7 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
     mod_inputs: &[ModSampleInput],
     options: &AggregateOptions,
     report_empty_assignments: bool,
+    evidence_path: Option<&std::path::Path>,
 ) -> anyhow::Result<AggregateResult> {
     validate_options(options)?;
     if samples.is_empty() {
@@ -528,6 +702,10 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
         anyhow::bail!("sample manifest contains duplicate sample identifiers");
     }
 
+    // Abutting BED blocks have no splice junction. Normalize once for both
+    // motif context and the structural evidence checks, without editing the input.
+    let catalog = crate::count::assignment_catalog(isoforms);
+    let isoforms = catalog.as_ref();
     let mut isoforms_by_id: HashMap<&str, (&Transcript, String)> = HashMap::new();
     let mut isoforms_by_gene: BTreeMap<String, Vec<&Transcript>> = BTreeMap::new();
     for isoform in isoforms {
@@ -574,6 +752,14 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
         }
     }
 
+    let evidence = evidence_path
+        .map(|path| {
+            crate::count::evidence::read_evidence(path, &assignments, &isoforms_by_id)
+                .with_context(|| format!("read assignment evidence {path:?}"))
+        })
+        .transpose()?;
+    let events = CatalogEvents::new(isoforms);
+    let mut audits = HashMap::new();
     let expected_assays = mod_inputs
         .iter()
         .map(|input| input.assay_id.clone())
@@ -650,11 +836,21 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
     let mut join_qc = Vec::new();
     let mut low_join = HashSet::new();
     let mut universe: BTreeMap<SiteUniverseKey, Option<String>> = BTreeMap::new();
-    let mut observation_groups: BTreeMap<ObservationGroupKey, ObservationCounts> = BTreeMap::new();
+    let mut observation_groups: BTreeMap<ObservationGroupKey, GroupCounts> = BTreeMap::new();
     let mut site_join_counts: BTreeMap<SiteJoinKey, SiteJoinCounts> = BTreeMap::new();
 
     for input in mod_inputs {
         let threshold = options.analysis_thresholds[&input.assay_id];
+        let by_read = validated_coverage(input, &assignments)?;
+        let mut audit = Audit::build(
+            input,
+            &assignments,
+            isoforms,
+            &events,
+            evidence.as_ref(),
+            &by_read,
+        )?;
+        let implicit_callable = implicit_is_callable(&input.metadata, threshold);
         let assigned_reads = n_assigned
             .iter()
             .filter(|((sample, _), _)| sample == &input.sample)
@@ -723,6 +919,27 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                     site: observation.key.site.clone(),
                 })
                 .or_default();
+            let group = if let Some(&reason) = audit.excluded.get(observation.key.read_id.as_str())
+            {
+                let modified = match observation.observation_state {
+                    ObservationState::ExplicitProbability => {
+                        observation.probability.map(|p| p >= threshold)
+                    }
+                    ObservationState::ImplicitBelowEmissionThreshold if implicit_callable => {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                if modified.is_some() {
+                    group.callable_by_reason.add(reason);
+                }
+                if let (Exclusion::Shared, Some(tied)) = (reason, &mut audit.tied) {
+                    tied.observe(&observation.key.read_id, &observation.key.site, modified);
+                }
+                &mut group.excluded
+            } else {
+                &mut group.included
+            };
             match observation.observation_state {
                 ObservationState::ExplicitProbability => {
                     let probability = observation
@@ -739,19 +956,35 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
             }
         }
 
+        // Check the original join and the retained population separately. Well
+        // covered ambiguous reads must not hide a bad join among retained reads.
+        let mut excluded_reads = ExcludedCounts::default();
+        for &reason in audit.excluded.values() {
+            excluded_reads.add(reason);
+        }
+        let retained_reads = assigned_reads - excluded_reads.total();
+        let retained_joined_reads = joined_reads
+            .iter()
+            .filter(|&&read| !audit.excluded.contains_key(read))
+            .count() as u64;
+        let retained_read_join_rate =
+            (retained_reads > 0).then(|| join_rate(retained_joined_reads, retained_reads));
         let read_join_rate = join_rate(joined_reads.len() as u64, assigned_reads);
         let observation_join_rate =
             join_rate(joined_rows, input.observations.observations.len() as u64);
-        if read_join_rate < options.min_read_join_rate
+        let lowest_join =
+            retained_read_join_rate.map_or(read_join_rate, |rate| rate.min(read_join_rate));
+        if lowest_join < options.min_read_join_rate
             && !(report_empty_assignments && assigned_reads == 0)
         {
             low_join.insert((input.sample.clone(), input.assay_id.clone()));
             if !options.allow_low_join {
                 anyhow::bail!(
-                    "sample {:?}, assay {:?} read join rate {:.6} is below minimum {:.6}; use --allow-low-global-join to emit ineligible rows",
+                    "sample {:?}, assay {:?} {}read join rate {:.6} is below minimum {:.6}; use --allow-low-global-join to emit ineligible rows",
                     input.sample,
                     input.assay_id,
-                    read_join_rate,
+                    if lowest_join < read_join_rate { "retained " } else { "" },
+                    lowest_join,
                     options.min_read_join_rate
                 );
             }
@@ -767,6 +1000,11 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
             joined_reads: joined_reads.len(),
             assigned_reads: assigned_reads as usize,
             read_join_rate,
+            assignment_basis: audit.basis,
+            excluded_reads,
+            retained_reads,
+            retained_joined_reads,
+            retained_read_join_rate,
             observation_join_rate,
             unknown_read,
             unknown_sample: 0,
@@ -777,6 +1015,10 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
             invalid_probability: 0,
             candidate_observations_complete: input.metadata.candidate_observations_complete,
         });
+        if let Some(tied) = &mut audit.tied {
+            tied.finish();
+        }
+        audits.insert((input.sample.clone(), input.assay_id.clone()), audit);
     }
     join_qc.sort_by(|left, right| {
         left.assay_id
@@ -801,7 +1043,7 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
         .collect::<Vec<_>>();
 
     let mut exact_coverage_inputs = HashSet::new();
-    let mut coverage_counts: HashMap<ObservationGroupKey, u64> = HashMap::new();
+    let mut coverage_counts: HashMap<ObservationGroupKey, CoverageCounts> = HashMap::new();
     let mut coverage_site_index: BTreeMap<CoverageSiteIndexKey, Vec<ModSiteKey>> = BTreeMap::new();
     for key in universe.keys() {
         coverage_site_index
@@ -823,67 +1065,12 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
             continue;
         };
         exact_coverage_inputs.insert((input.sample.clone(), input.assay_id.clone()));
-        let mut coverage_read_ids = HashSet::new();
-        for read in &coverage.reads {
-            let (sample, _) =
-                crate::sample::split_tagged_read_name(&read.read_id).with_context(|| {
-                    format!(
-                        "coverage read id {:?} must use <sample>::<read_id>",
-                        read.read_id
-                    )
-                })?;
-            if sample != input.sample {
-                anyhow::bail!(
-                    "coverage read id {:?} has sample prefix {sample:?}, expected {:?}",
-                    read.read_id,
-                    input.sample
-                );
-            }
-            if !coverage_read_ids.insert(read.read_id.as_str()) {
-                anyhow::bail!("duplicate coverage read id {:?}", read.read_id);
-            }
-            if read.strand == Strand::Unknown || read.match_blocks.is_empty() {
-                anyhow::bail!(
-                    "coverage read {:?} must have a known strand and at least one match block",
-                    read.read_id
-                );
-            }
-            if read
-                .match_blocks
-                .windows(2)
-                .any(|pair| pair[0].end > pair[1].start)
-            {
-                anyhow::bail!(
-                    "coverage read {:?} has overlapping match blocks",
-                    read.read_id
-                );
-            }
-        }
-
-        validate_observation_coverage(&input.observations, coverage, &assignments)?;
-
-        let mut missing_assignments = 0usize;
-        let mut first_missing = None;
-        for read_id in assignments.keys() {
-            let (sample, _) = crate::sample::split_tagged_read_name(read_id)
-                .expect("assignment read IDs validated above");
-            if sample == input.sample && !coverage_read_ids.contains(read_id.as_str()) {
-                missing_assignments += 1;
-                first_missing.get_or_insert_with(|| read_id.clone());
-            }
-        }
-        if missing_assignments > 0 {
-            anyhow::bail!(
-                "coverage BAM for sample {:?} is missing {missing_assignments} uniquely assigned reads; first missing read is {:?}",
-                input.sample,
-                first_missing.expect("count is positive")
-            );
-        }
-
+        let audit = &audits[&(input.sample.clone(), input.assay_id.clone())];
         for read in &coverage.reads {
             let Some(isoform_id) = assignments.get(&read.read_id) else {
                 continue;
             };
+            let excluded = audit.excluded.contains_key(read.read_id.as_str());
             let (isoform, gene) = isoforms_by_id
                 .get(isoform_id.as_str())
                 .expect("assignment isoforms validated above");
@@ -911,7 +1098,7 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                 let start = sites.partition_point(|site| site.pos0 < block.start.get());
                 let end = sites.partition_point(|site| site.pos0 < block.end.get());
                 for site in &sites[start..end] {
-                    *coverage_counts
+                    let counts = coverage_counts
                         .entry(ObservationGroupKey {
                             assay_id: input.assay_id.clone(),
                             sample: input.sample.clone(),
@@ -919,11 +1106,27 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                             isoform_id: isoform_id.clone(),
                             site: site.clone(),
                         })
-                        .or_default() += 1;
+                        .or_default();
+                    if excluded {
+                        counts.excluded += 1;
+                    } else {
+                        counts.included += 1;
+                    }
                 }
             }
         }
     }
+
+    let mut excluded_reads = Vec::new();
+    for ((sample, assay_id), audit) in &mut audits {
+        excluded_reads.extend(audit.excluded.drain().map(|(id, reason)| ExcludedRead {
+            assay_id: assay_id.clone(),
+            sample: sample.clone(),
+            read_id: id.to_owned(),
+            reason: reason.as_str(),
+        }));
+    }
+    excluded_reads.sort_unstable();
 
     let mut sites = Vec::new();
     for (universe_key, context) in universe {
@@ -935,6 +1138,7 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
             let sample_row = samples_by_id[sample.as_str()];
             let sample_metadata =
                 metadata_by_sample_assay[&(sample.clone(), universe_key.assay_id.clone())];
+            let audit = &audits[&(sample.clone(), universe_key.assay_id.clone())];
             for isoform in gene_isoforms {
                 let group_key = ObservationGroupKey {
                     assay_id: universe_key.assay_id.clone(),
@@ -943,7 +1147,8 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                     isoform_id: isoform.name.clone(),
                     site: universe_key.site.clone(),
                 };
-                let counts = observation_groups.get(&group_key);
+                let group = observation_groups.get(&group_key);
+                let counts = group.map(|g| &g.included);
                 let structural_state = classify_site(isoform, &universe_key.site, flank);
                 let reference_mismatch = options
                     .reference_bases
@@ -982,8 +1187,10 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                 let n_candidate = explicit + implicit + source_unknown;
                 let has_exact_coverage = exact_coverage_inputs
                     .contains(&(sample.clone(), universe_key.assay_id.clone()));
-                let n_covering = has_exact_coverage
-                    .then(|| coverage_counts.get(&group_key).copied().unwrap_or_default());
+                let coverage = coverage_counts.get(&group_key);
+                let n_covering = has_exact_coverage.then(|| coverage.map_or(0, |n| n.included));
+                let n_excluded_covering =
+                    has_exact_coverage.then(|| coverage.map_or(0, |n| n.excluded));
                 if n_covering.is_some_and(|covering| n_candidate > covering) {
                     anyhow::bail!(
                         "candidate observations exceed exact coverage for sample {:?}, isoform {:?}, site {:?}: candidates={n_candidate}, covering={}",
@@ -996,11 +1203,8 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
 
                 let site_can_be_called =
                     matches!(site_state, SiteState::Present | SiteState::ContextDependent);
-                let implicit_callable = site_can_be_called
-                    && sample_metadata.implicit_skip_policy == ImplicitSkipPolicy::LowProbability
-                    && sample_metadata
-                        .source_emission_threshold
-                        .is_some_and(|emission| threshold >= emission);
+                let implicit_callable =
+                    site_can_be_called && implicit_is_callable(sample_metadata, threshold);
                 let (n_modified, explicit_unmodified) = if site_can_be_called {
                     (explicit_modified, explicit - explicit_modified)
                 } else {
@@ -1028,6 +1232,82 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                     low_join.contains(&(sample.clone(), universe_key.assay_id.clone()));
                 let denominator_is_known =
                     source_unknown == 0 && (implicit == 0 || implicit_callable);
+                let excluded = group.map(|g| &g.excluded);
+                let n_excluded_assigned = audit
+                    .excluded_by_isoform
+                    .get(isoform.name.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                let n_excluded_candidate =
+                    excluded.map_or(0, |c| c.explicit + c.implicit + c.unknown);
+                if n_excluded_covering.is_some_and(|n| n_excluded_candidate > n) {
+                    anyhow::bail!("excluded candidates exceed exact coverage for {group_key:?}");
+                }
+                let callable_by_reason = if site_can_be_called {
+                    group.map_or_else(ExcludedCounts::default, |g| g.callable_by_reason)
+                } else {
+                    ExcludedCounts::default()
+                };
+                let n_excluded_callable = callable_by_reason.total();
+                let n_excluded_modified = if site_can_be_called {
+                    excluded.map_or(0, |c| c.explicit_modified)
+                } else {
+                    0
+                };
+                let all_callable = n_callable + n_excluded_callable;
+                let all_assigned_mod_fraction = (all_callable > 0
+                    && denominator_is_known
+                    && n_excluded_callable == n_excluded_candidate
+                    && sample_metadata.candidate_observations_complete)
+                    .then(|| (n_modified + n_excluded_modified) as f64 / all_callable as f64);
+                let fraction_is_defined = n_callable > 0
+                    && sample_metadata.candidate_observations_complete
+                    && denominator_is_known
+                    && site_can_be_called;
+                let tied = audit
+                    .tied
+                    .as_ref()
+                    .map(|index| index.at(&isoform.name, &universe_key.site, site_can_be_called));
+                let n_tied_covering = tied.and_then(|(n, _)| has_exact_coverage.then_some(n));
+                let n_tied_candidate = tied.map(|(_, calls)| calls.candidate);
+                if n_tied_candidate
+                    .zip(n_tied_covering)
+                    .is_some_and(|(n, c)| n > c)
+                {
+                    anyhow::bail!("tied candidates exceed exact coverage for {group_key:?}");
+                }
+                let sensitivity = match (fraction_is_defined, n_covering, tied) {
+                    (true, Some(covering), Some((tied_covering, calls))) => {
+                        Some(super::sensitivity::extremes(
+                            n_modified,
+                            n_callable,
+                            covering,
+                            calls.modified,
+                            calls.callable,
+                            tied_covering,
+                        ))
+                    }
+                    _ => None,
+                };
+                let assignment_qc = AssignmentQc {
+                    basis: audit.basis,
+                    n_excluded_assigned,
+                    n_excluded_covering,
+                    n_excluded_candidate,
+                    n_excluded_callable,
+                    n_excluded_modified,
+                    n_shared_callable: callable_by_reason.shared,
+                    n_gene_tie_callable: callable_by_reason.gene_tie,
+                    n_unverified_callable: callable_by_reason.unverified,
+                    n_weak_structure_callable: callable_by_reason.weak_structure,
+                    all_assigned_mod_fraction,
+                    n_tied_covering,
+                    n_tied_candidate,
+                    n_tied_callable: tied.map(|(_, calls)| calls.callable),
+                    n_tied_modified: tied.map(|(_, calls)| calls.modified),
+                    sensitivity_low: sensitivity.map(|v| v.0),
+                    sensitivity_high: sensitivity.map(|v| v.1),
+                };
                 let strict = options.eligibility_profile == EligibilityProfile::Strict;
                 let reason = match site_state {
                     SiteState::StructurallyAbsent => EligibilityReason::SiteAbsent,
@@ -1056,6 +1336,13 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                         EligibilityReason::ProvenanceUnverified
                     }
                     SiteState::Present
+                        if n_covering.unwrap_or(n_candidate) == 0
+                            && (n_excluded_covering.unwrap_or(n_excluded_candidate) > 0
+                                || n_tied_covering.or(n_tied_candidate).unwrap_or(0) > 0) =>
+                    {
+                        EligibilityReason::UnresolvedAssignment
+                    }
+                    SiteState::Present
                         if strict
                             && n_covering.expect("strict exact coverage checked above")
                                 < options.min_covering =>
@@ -1081,10 +1368,6 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                     }
                     SiteState::Present => EligibilityReason::Ok,
                 };
-                let fraction_is_defined = n_callable > 0
-                    && sample_metadata.candidate_observations_complete
-                    && denominator_is_known
-                    && site_can_be_called;
                 let mod_fraction =
                     fraction_is_defined.then(|| n_modified as f64 / n_callable as f64);
                 let (ci_low, ci_high) = if fraction_is_defined {
@@ -1114,7 +1397,8 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                     n_assigned: n_assigned
                         .get(&(sample.clone(), isoform.name.clone()))
                         .copied()
-                        .unwrap_or(0),
+                        .unwrap_or(0)
+                        - n_excluded_assigned,
                     n_covering,
                     n_not_candidate,
                     n_candidate,
@@ -1128,6 +1412,7 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
                     mean_probability,
                     ci_low,
                     ci_high,
+                    assignment_qc,
                     eligibility_reason: reason,
                 });
             }
@@ -1166,6 +1451,7 @@ pub(crate) fn aggregate_with_empty_assignment_policy(
     Ok(AggregateResult {
         join_qc,
         site_join_qc,
+        excluded_reads,
         sites,
         design,
     })
@@ -1216,6 +1502,16 @@ pub(crate) fn write_join_qc_with_scope<W: Write>(
     if scope.is_some() {
         header.extend(["input_scope", "join_status", "qc_schema_version"]);
     }
+    header.extend([
+        "assignment_basis",
+        "retained_reads",
+        "retained_joined_reads",
+        "retained_read_join_rate",
+        "excluded_shared_reads",
+        "excluded_gene_tie_reads",
+        "excluded_unverified_reads",
+        "excluded_weak_structure_reads",
+    ]);
     output.write_record(header)?;
     for row in rows {
         let mut values = vec![
@@ -1248,15 +1544,31 @@ pub(crate) fn write_join_qc_with_scope<W: Write>(
                 scope.to_owned(),
                 if row.assigned_reads == 0 {
                     "no_assigned_reads"
-                } else if row.read_join_rate < minimum {
+                } else if row.read_join_rate < minimum
+                    || row
+                        .retained_read_join_rate
+                        .is_some_and(|rate| rate < minimum)
+                {
                     "low_join"
+                } else if row.retained_reads == 0 {
+                    "no_retained_reads"
                 } else {
                     "ok"
                 }
                 .to_owned(),
-                "1".to_owned(),
+                "2".to_owned(),
             ]);
         }
+        values.extend([
+            row.assignment_basis.to_owned(),
+            row.retained_reads.to_string(),
+            row.retained_joined_reads.to_string(),
+            optional(row.retained_read_join_rate),
+            row.excluded_reads.shared.to_string(),
+            row.excluded_reads.gene_tie.to_string(),
+            row.excluded_reads.unverified.to_string(),
+            row.excluded_reads.weak_structure.to_string(),
+        ]);
         output.write_record(values)?;
     }
     output.flush().context("flush modification join QC")?;
@@ -1303,6 +1615,16 @@ pub fn write_site_join_qc_tsv<W: Write>(writer: W, rows: &[SiteJoinQcRow]) -> an
     Ok(())
 }
 
+/// Write one row for every excluded molecule and assay, including reads without observations.
+pub fn write_excluded_reads_tsv<W: Write>(writer: W, rows: &[ExcludedRead]) -> anyhow::Result<()> {
+    let mut output = WriterBuilder::new().delimiter(b'\t').from_writer(writer);
+    output.write_record(["assay_id", "sample", "read_id", "reason"])?;
+    for row in rows {
+        output.write_record([&row.assay_id, &row.sample, &row.read_id, row.reason])?;
+    }
+    output.flush().context("flush modification exclusions")
+}
+
 /// Write complete sample/isoform/site rows as deterministic TSV.
 pub fn write_isoform_mod_sites_tsv<W: Write>(
     writer: W,
@@ -1312,39 +1634,7 @@ pub fn write_isoform_mod_sites_tsv<W: Write>(
         .delimiter(b'\t')
         .has_headers(false)
         .from_writer(writer);
-    output.write_record([
-        "assay_id",
-        "analysis_threshold",
-        "sample",
-        "group",
-        "gene",
-        "isoform_id",
-        "site_id",
-        "chrom",
-        "pos0",
-        "strand",
-        "mod_code",
-        "context",
-        "site_state",
-        "coverage_basis",
-        "eligibility_profile",
-        "n_assigned",
-        "n_covering",
-        "n_not_candidate",
-        "n_candidate",
-        "candidate_rate",
-        "n_callable",
-        "callable_rate",
-        "n_modified",
-        "n_unmodified",
-        "n_unknown",
-        "mod_fraction",
-        "mean_probability",
-        "ci_low",
-        "ci_high",
-        "eligibility",
-        "eligibility_reason",
-    ])?;
+    output.write_record(super::site_summary::site_columns())?;
     for row in rows {
         output.write_record([
             row.assay_id.clone(),
@@ -1383,6 +1673,23 @@ pub fn write_isoform_mod_sites_tsv<W: Write>(
             }
             .to_owned(),
             row.eligibility_reason.to_string(),
+            row.assignment_qc.basis.to_owned(),
+            row.assignment_qc.n_excluded_assigned.to_string(),
+            optional(row.assignment_qc.n_excluded_covering),
+            row.assignment_qc.n_excluded_candidate.to_string(),
+            row.assignment_qc.n_excluded_callable.to_string(),
+            row.assignment_qc.n_excluded_modified.to_string(),
+            row.assignment_qc.n_shared_callable.to_string(),
+            row.assignment_qc.n_gene_tie_callable.to_string(),
+            row.assignment_qc.n_unverified_callable.to_string(),
+            row.assignment_qc.n_weak_structure_callable.to_string(),
+            optional(row.assignment_qc.all_assigned_mod_fraction),
+            optional(row.assignment_qc.n_tied_covering),
+            optional(row.assignment_qc.n_tied_candidate),
+            optional(row.assignment_qc.n_tied_callable),
+            optional(row.assignment_qc.n_tied_modified),
+            optional(row.assignment_qc.sensitivity_low),
+            optional(row.assignment_qc.sensitivity_high),
         ])?;
     }
     output.flush().context("flush isoform modification sites")?;
@@ -1612,12 +1919,14 @@ mod tests {
                     chrom: "chr1".to_owned(),
                     strand: Strand::Plus,
                     match_blocks: vec![Interval::new(Coord::new(100), Coord::new(120)).unwrap()],
+                    aligned_exons: vec![Interval::new(Coord::new(100), Coord::new(120)).unwrap()],
                 },
                 ReadCoverage {
                     read_id: "S1::r2".to_owned(),
                     chrom: "chr1".to_owned(),
                     strand: Strand::Plus,
                     match_blocks: vec![Interval::new(Coord::new(105), Coord::new(115)).unwrap()],
+                    aligned_exons: vec![Interval::new(Coord::new(105), Coord::new(115)).unwrap()],
                 },
             ],
             total_records: 2,
@@ -2170,6 +2479,7 @@ mod tests {
                     chrom: "chr1".to_owned(),
                     strand: Strand::Plus,
                     match_blocks: vec![Interval::new(Coord::new(100), Coord::new(120)).unwrap()],
+                    aligned_exons: vec![Interval::new(Coord::new(100), Coord::new(120)).unwrap()],
                 })
                 .collect(),
             total_records: 100,

@@ -226,6 +226,8 @@ Under `--output-root`:
 - `sample_read_to_isoform.unique.tsv` (unique assignment mode; selected mapping used for final counts)
 - `sample_unassigned_reads.tsv` (unique assignment mode; clustered reads that fit no isoform, with the reason for each)
 - `sample_shared_reads.tsv` (unique assignment mode; assigned reads that fit several isoforms equally well and were shared among them)
+- `sample_gene_id_ties.tsv` (molecules that needed a gene ID tie-break)
+- `sample_assignment_evidence.tsv` (one row per uniquely assigned read, including all equally good alternatives)
 - `sample_unique_assignment.provenance.tsv` (unique mode; effective junction tolerance and one-to-one/no-collapse matching policy)
 - `sample_isoform_count.csv`
 - `sample_desc.txt`, `sample_class4.txt`, `sample_class12.txt`, `sample_fusion.txt`
@@ -341,7 +343,7 @@ trackcluster flow \
 
 The optional stage completes a hash-verified generation under
 `<prefix>.mod.generations/<run_id>/`, synchronizes the flat compatibility files
-`<prefix>.mod_join_qc.tsv`, `<prefix>.mod_site_join_qc.tsv`,
+`<prefix>.mod_join_qc.tsv`, `<prefix>.mod_site_join_qc.tsv`, `<prefix>.mod_excluded_reads.tsv`,
 `<prefix>.isoform_mod_sites.tsv`, and `<prefix>.isoform_mod_design.tsv`, then
 publishes `<prefix>.mod.current.json` last. Pass `--mod-contrasts contrasts.tsv`
 to also write `<prefix>.isoform_mod_contrasts.tsv`. A rerun invalidates the
@@ -349,12 +351,28 @@ current pointer before core outputs can change; if the modification stage then
 fails, surviving flat files are stale and downstream site-summary/contrast
 commands reject them. Historical generation directories remain for audit.
 The same aggregation can be run standalone with `trackcluster mod-aggregate`
-when clustering/counting is already complete. The stage inside `flow` uses
-every assigned read, including reads that fit several isoforms equally well
-and were shared among them. To compare modification between isoforms on reads
-known to come from each, run `mod-aggregate` on a mapping without the reads in
-`<prefix>_shared_reads.tsv`; see
-[reads shared among isoforms](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv).
+when clustering/counting is already complete. Keep the mapping, assignment
+evidence and unique-assignment provenance together. Use a new output prefix
+for a standalone run.
+
+The expression step may allocate an ambiguous fragment to an isoform.
+Both modification profiles exclude that fragment from site coverage,
+candidate counts, callable depth, modified counts and intervals. They also
+exclude gene ID ties, unverified assignments and reads whose only evidence
+against a competing retained or spliced model is too weak. A read extending
+one base into an intron cannot establish retention by itself. The
+[assignment checks](FORMATS.md#assignment-evidence-for-modifications) use
+the aligned exons and, when available, the exact BAM match blocks.
+
+Review `mod_excluded_reads.tsv` and `n_excluded_callable` before interpreting
+an effect. `all_assigned_mod_fraction` shows how much the result would change
+if all assigned reads were used. Only the retained counts enter the design
+and contrasts. With complete assignment evidence and BAM coverage,
+`sensitivity_low` and `sensitivity_high` also consider every compatible
+shared read, including those assigned elsewhere, and missing observations.
+If every covering read was excluded, the retained fraction is
+`NA`. The eligible subset can favor longer reads or reads with cleaner
+alignments. It estimates the fraction among those molecules in this catalog.
 
 V1 requires exact unique assignment and keeps caller/model/chemistry strata
 separate. Missing or unknown observations are not silently classified as
@@ -416,8 +434,10 @@ trackcluster flow-gene \
   --mod-analysis-threshold a1=0.5
 ```
 
-This synthetic example produces a count of 1 and a modification fraction of 1
-for the assigned isoform at chr1:125 on the plus strand. An unrelated source
+This synthetic example assigns one molecule to `ref_a` for expression.
+It fits both models equally well. At `chr1:125:+` the all-assigned fraction
+is 1, while the retained fraction is `NA` with reason `unresolved_assignment`.
+An unrelated source
 observation is counted in the region-filter audit. No biological performance
 claim is implied by these tiny inputs. Omit the modification options for core
 discovery/counting; use a one-row sample manifest even for single-sample
@@ -515,8 +535,11 @@ Neither test can separate a gene nested in a host gene, or two overlapping
 same-strand genes, so a read with several candidates goes to the gene whose
 annotation it matches best. The candidates are narrowed in this order:
 
-1. Keep the genes with the most read splice sites within 10 bp of one of their
-   annotated splice sites.
+1. For each transcript, count whole introns in order with both boundaries
+   within 10 bp, using each intron once. Compare the best transcript per gene
+   by this count, then by the number of exact pairs on that transcript.
+   Break remaining ties by the number of individual read splice sites within
+   10 bp of an annotated site of the same kind in the gene.
 2. Drop a gene whose annotated exons cover clearly less of the read than the
    best remaining gene: less by more than one fifth of the read's exonic
    length. Smaller differences are ignored, because annotated transcript ends
@@ -532,7 +555,9 @@ Every molecule is therefore clustered and counted in exactly one gene folder.
 Releases up to 0.3.2 copied such a read into every overlapping gene, which
 divided its count and could report its structure as a novel isoform of the
 neighbour. The preparation log reports `multi_gene_reads` (reads that had
-several candidates) and `gene_id_ties` (those decided by rule 5). A gene that
+several candidates) and `gene_id_ties` (those decided by rule 5). The latter
+are listed in `<prefix>_gene_id_ties.tsv` and excluded from modification
+measurements. A gene that
 receives no read gets no folder. `trackcluster addgene` is unchanged and still
 labels a read with every overlapping gene.
 
@@ -560,6 +585,7 @@ After running, `tracktest/` contains:
 - `tracktest/sample_dedup.bed`
 - `tracktest/sample_gene.txt`
 - `tracktest/sample_gene_paths.tsv`
+- `tracktest/sample_gene_id_ties.tsv`
 - `tracktest/sample_novel.bed`
 - `tracktest/sample_rejected_reads.tsv`
 - `tracktest/<gene-path-key>/<gene-path-key>_nano.bed`
@@ -735,14 +761,19 @@ A read shorter than an isoform at the 5' end is not held against that isoform.
 Most long reads are truncated there, so where a read stops says little about
 where its transcript started.
 
+When all assigned read IDs have the form `sample::read`, the following
+abundance fit, choice of representatives and rounding run separately for
+each sample. This includes manifest runs and pre-tagged BEDs. A mixture of
+tagged and untagged IDs is treated as a single set of reads.
+
 Many reads still fit several isoforms equally well: a fragment of the last
 two exons fits every isoform that ends with them. Those reads are **shared in
 proportion to isoform abundance**. Abundance is the number of reads an isoform
 receives, so the two are solved together, by expectation-maximisation from
 equal starting abundances, carried on until the abundances no longer change.
 In effect the reads that can tell isoforms apart decide how the reads that
-cannot are divided. An isoform no read identifies ends with no shared reads
-either.
+cannot are divided. When no read separates a set of isoforms, the
+representative rule below applies.
 
 Two more rules complete this:
 
@@ -764,7 +795,9 @@ Two more rules complete this:
 - **Isoforms no read tells apart** fit exactly the same reads. Dividing reads
   between them would scatter single reads over isoforms without evidence for
   more than one, so one receives them all: the one the reads were clustered
-  with, then the one with the nearest ends, then the smaller ID.
+  with most often, then the one with the nearest ends, then the one whose
+  exon boundaries come first in transcript order. Identical structures use
+  the smaller ID.
 
 Each read still receives exactly one isoform, so the reads that fit one set of
 isoforms are divided into whole reads: every isoform takes the whole reads of
@@ -778,7 +811,7 @@ were clustered with, then to the one that begins further 5'.
 
 Among reads that fit the same set of isoforms, which read goes to which
 isoform is arbitrary but fixed: the reads are taken in a pseudo-random order
-derived from the read ID, so every sample gets its share and reruns give the
+derived from the read ID within each sample, so reruns give the
 same file. The division goes neither by genomic position nor by isoform ID,
 which holds the coordinates of an isoform made from reads, so a gene and its
 mirror image on the other strand are divided alike. The log reports how many
@@ -789,9 +822,9 @@ decided.
 
 Limits to keep in mind:
 
-- Shares come from the pooled reads of the run. A sample whose isoform usage
-  differs from the pool is pulled towards the pooled shares for its shared
-  reads; reads that identify an isoform are unaffected.
+- Samples still share a discovered catalog. Changing the sample set can
+  change that catalog or the reads retained under a per-gene cap. Within a
+  fixed catalog, the abundance fit uses only the sample's own assignments.
 - An isoform that differs from a longer one only by starting later receives
   reads only when reads pile up at its start: more than 1 in 50 of the reads
   that reach it. This fails in both directions. An expressed isoform with
@@ -821,9 +854,9 @@ Limits to keep in mind:
   RPL4. An annotated isoform whose reads begin further inside than the offset
   gets no extra weight for them. An isoform built from reads starts where its
   reads begin and is not affected.
-- A shared read carries no evidence for the isoform it was given. Keep shared
-  reads in counts, but consider leaving them out when comparing a per-read
-  measurement such as poly(A) length or modification between isoforms;
+- A shared read cannot identify which of its best matches produced it.
+  Flow excludes these reads from modification measurements. For other
+  per-read measurements such as poly(A) length,
   [`<prefix>_shared_reads.tsv`](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv)
   lists them and shows how.
 

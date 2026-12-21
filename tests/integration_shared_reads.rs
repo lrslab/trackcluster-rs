@@ -371,6 +371,8 @@ fn the_list_follows_the_assignment_mode_and_survives_a_recount() {
     flow(&input, &out, &[]);
     let list = out.join("s_shared_reads.tsv");
     let first = fs::read(&list).unwrap();
+    let evidence = out.join("s_assignment_evidence.tsv");
+    let original = fs::read(&evidence).unwrap();
 
     let recount = |mode: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
@@ -387,8 +389,10 @@ fn the_list_follows_the_assignment_mode_and_survives_a_recount() {
     // Fractional counting gives no read a single isoform, so there is no list.
     recount("fractional");
     assert!(!list.exists());
+    assert!(!evidence.exists());
     recount("unique");
     assert_eq!(fs::read(&list).unwrap(), first);
+    assert_eq!(fs::read(&evidence).unwrap(), original);
 }
 
 #[test]
@@ -508,8 +512,8 @@ fn every_sample_gets_its_share_of_the_shared_reads() {
         .unwrap();
     assert_success(&output, "manifest flow");
 
-    // Pooled: 6 reads show `keep` and 2 show `skip`, so the 40 fragments are shared
-    // 30 to 10.
+    // In each sample 3 reads show `keep` and 1 shows `skip`, so the 20 fragments
+    // are shared 15 to 5 independently in each sample.
     assert_eq!(
         lines(&out.join("s_isoform_count.csv")),
         ["gene,isoform_id,count", "G,keep,36", "G,skip,12"]
@@ -527,8 +531,7 @@ fn every_sample_gets_its_share_of_the_shared_reads() {
         .collect();
     let (skip_s1, skip_s2) = matrix["skip"];
     assert_eq!(skip_s1 + skip_s2, 12.0);
-    // One read per sample shows `skip`; the ten shared ones are split between them.
-    assert!(skip_s1 >= 3.0 && skip_s2 >= 3.0, "{matrix:?}");
+    assert_eq!((skip_s1, skip_s2), (6.0, 6.0));
     let (keep_s1, keep_s2) = matrix["keep"];
     assert_eq!(keep_s1 + skip_s1, 24.0);
     assert_eq!(keep_s2 + skip_s2, 24.0);

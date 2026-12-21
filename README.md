@@ -175,6 +175,36 @@ Relative read paths are resolved against the manifest directory. The run builds
 one catalog and writes per-sample counts, within-gene isoform usage and group
 summaries. Add `--emit-pooled-reads` to retain the pooled read tracks.
 
+### Prioritize novel splice chains
+
+After single-library direct RNA discovery, use [`rank-isoforms`](docs/RANKING.md)
+to export every novel spliced chain in review order and optionally a BED
+for a fixed review budget. Choose the incomplete-guide or comprehensive-guide
+profile in advance. For 1,000 review slots, use `--review-bed first.bed --top-k 1000`.
+Omit `--top-k` to get the broad tier. Use `--core-bed` for a nested shortlist.
+Adding `--rescue-bed` nominates additional chains supported by repeated whole reads.
+
+The priority-v4 order distinguishes assigned support from exact uncorrected
+whole-chain observations. Rows marked `no_exact_chain` stay out of core.
+A missed splice or a stronger competing path can lower priority even when
+the assigned count is high. Clean novel chains observed with different end
+pairs can gain priority. Neither ranking nor recovery changes discovery or
+counts. See the [model card](docs/RANKING.md#model-card-for-priority-v4)
+for evidence requirements, limitations and the meaning of each tier.
+
+### Explore alternative counts
+
+Use [single-library refinement](docs/REFINEMENT.md) in a separate directory
+to examine dropped reads or revised assignments. Use `refine-guided` with BED
+reads or `refine-isoforms` with BAM evidence. Keep the native catalog and
+assignment evidence for ranking, modification and poly(A) analysis.
+
+Two additional experiments require a source checkout. The optional
+`tools/long-introns` companion runs minimap2 and samtools **before** discovery.
+Its README covers installation and paired comparisons. The
+[short-chain protection feature](docs/EXPERIMENTAL_SUBCHAINS.md) changes
+the native merge policy and is disabled in the default build.
+
 ### Include novel genes
 
 Novel-gene discovery is opt-in, as in the original TrackCluster:
@@ -205,6 +235,10 @@ trackcluster flow-gene \
   --mod-manifest examples/single_gene.mod_samples.tsv \
   --mod-analysis-threshold a1=0.5
 ```
+
+The example's single truncated read fits both isoforms. Its expression count
+is 1 for `ref_a`, and its modification is listed as shared. Neither model
+has a resolved site fraction.
 
 Use `--reads all_reads.bigg` for discovery/counting without a sample manifest.
 Selected-read snapshots support repeated parameter comparisons; see the
@@ -276,6 +310,8 @@ For the discovery examples above, start with these files:
 | `out/single/sample_read_to_isoform.unique.tsv` | Exact selected assignments used for unique-mode counts |
 | `out/single/sample_unassigned_reads.tsv` | Clustered reads that fit no isoform, with a reason; they are not counted |
 | `out/single/sample_shared_reads.tsv` | Counted reads that fit several isoforms equally well and were shared among them |
+| `out/single/sample_assignment_evidence.tsv` | Chosen isoform, equally good alternatives, gene ties and aligned exons for each counted molecule |
+| `out/single/sample_gene_id_ties.tsv` | Reads whose gene was decided by ID after all annotation evidence tied |
 | `out/single/sample_class12.txt` | Legacy structural classification: 11 event labels plus `reference`, and `novel_gene` with `--find-novel-genes` |
 | `out/single/sample_unused.bed` | Reads not retained in the catalog mapping |
 | `out/pooled/pooled.isoform_counts.matrix.tsv` | Isoform-by-sample count matrix |
@@ -285,7 +321,9 @@ For the discovery examples above, start with these files:
 Raw clustering memberships remain in `*_read_to_isoform.tsv`; the `.unique.tsv`
 file records the selected assignments actually used for counting. Novel isoforms
 have deterministic structural IDs. Aggregate pooled counts are derived from the
-same per-sample matrix. See [file formats](docs/FORMATS.md) for provenance tables,
+same per-sample matrix. When all assigned reads carry `sample::read` IDs,
+abundance fitting and whole-read allocation run independently in each sample.
+See [file formats](docs/FORMATS.md) for provenance tables,
 identity rules and exact schemas.
 
 Export the resulting catalog for downstream tools:
@@ -299,10 +337,12 @@ trackcluster export \
 
 ## Isoform-level RNA modifications
 
-The optional modification workflow connects external read-level calls to
-transcript structure using the **same final unique assignments as expression
-counting**. It reports sample/isoform/site counts, modified fractions, Wilson
-intervals, coverage QC and descriptive isoform/condition effect sizes.
+One expression count per molecule does not establish which isoform produced it.
+The optional modification workflow starts from those assignments and uses
+**only reads with a resolved assignment** in each flow-derived site fraction,
+Wilson interval and contrast. It excludes equally good isoform matches, gene
+ID ties, unverified assignments and insufficient support for competing
+intron-retention models. Expression counts still include shared molecules.
 
 Normalize caller output with `mod-import-dorado` or `mod-import-m6anet`, then
 create a modification manifest linking each sample to its observations, assay
@@ -322,8 +362,10 @@ trackcluster flow \
 ```
 
 The assay ID and threshold above are examples; use the ID in your modification
-manifest and a threshold appropriate to that assay. `mod-aggregate` can also
-join calls to an existing catalog and its final unique mapping.
+manifest and a threshold appropriate to that assay. For a standalone
+`mod-aggregate` run, keep the assignment evidence next to the unique mapping
+or supply `--assignment-evidence`. Inspect `assignment_basis` for external and
+legacy inputs. Without either evidence or BAM, exploratory mode trusts the input mapping.
 
 Modified fractions use callable molecules as the denominator. Unknown calls,
 missing observations and structural absence are tracked explicitly; callers,
@@ -331,6 +373,18 @@ models and chemistries remain in separate compatible assay strata. The default
 eligibility profile is `exploratory`; `strict` adds exact BAM coverage, an indexed
 reference FASTA, source-provenance checks and configurable coverage/callability
 gates. Flow-managed results are current only when `*.mod.current.json` validates.
+
+Check `*.mod_excluded_reads.tsv` for individual exclusions. Compare
+`mod_fraction` with the descriptive `all_assigned_mod_fraction` in
+`*.isoform_mod_sites.tsv`. A site covered only by excluded molecules has no
+resolved estimate. For a sensitivity check, `sensitivity_low` and
+`sensitivity_high` show how far a fraction could move under extreme
+assignments of tied reads and missing calls. These limits require exact BAM
+coverage and the identities of all tied models.
+The retained subset can favor longer reads, and a single
+best match in a catalog does not guarantee full-length transcript identity.
+The default discovery cap can also affect which reads enter the analysis.
+Use `--max-reads-per-gene 0` to assess that sensitivity.
 
 Contrasts currently report **effect sizes only** (`p_value` and `q_value` are
 `NA`). Technical partitions from `mod-subsample` are not biological replicates.

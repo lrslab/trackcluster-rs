@@ -58,6 +58,11 @@ pub struct Args {
     /// Final unique read-to-isoform TSV.
     #[arg(long = "read-to-isoform")]
     pub read_to_isoform: PathBuf,
+    /// Molecule-level fit evidence. Automatically paired with flow and mod-subsample
+    /// mappings when present. External assignments are rechecked from the BAM if available.
+    /// Also accepts a legacy shared-reads TSV.
+    #[arg(long, visible_alias = "shared-reads")]
+    pub assignment_evidence: Option<PathBuf>,
     /// Modification samples manifest.
     #[arg(long = "mod-manifest")]
     pub mod_manifest: PathBuf,
@@ -67,8 +72,8 @@ pub struct Args {
     /// Per-assay hard-call threshold as ASSAY_ID=PROBABILITY; repeat for each assay.
     #[arg(long = "analysis-threshold", required = true, value_parser = parse_analysis_threshold)]
     analysis_thresholds: Vec<AnalysisThreshold>,
-    /// Eligibility policy: exploratory preserves V1 counting behavior; strict requires coverage,
-    /// reference validation, and molecule-representation guardrails.
+    /// Both profiles check assignment evidence. Strict also requires coverage,
+    /// reference validation and minimum candidate and callable rates.
     #[arg(long, default_value_t = EligibilityProfile::Exploratory)]
     pub eligibility_profile: EligibilityProfile,
     /// Minimum independently covering molecules in strict mode.
@@ -84,13 +89,13 @@ pub struct Args {
     /// Minimum callable/covering molecule fraction in strict mode.
     #[arg(long, default_value = "0.8", value_parser = parse_rate)]
     pub min_callable_rate: f64,
-    /// Minimum assigned-read join rate for each sample/assay.
+    /// Minimum join rate for assigned reads and for the retained subset per sample/assay.
     #[arg(long, default_value = "0.9", value_parser = parse_rate)]
     pub min_read_join_rate: f64,
     /// Emit low-join rows as ineligible instead of failing.
     #[arg(long = "allow-low-global-join", visible_alias = "allow-low-join")]
     pub allow_low_join: bool,
-    /// Output prefix for the four modification aggregate TSV files.
+    /// Output prefix for the modification aggregate TSV files.
     #[arg(short, long)]
     pub out: PathBuf,
 }
@@ -105,6 +110,7 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
 pub(crate) struct AggregateOutputPaths {
     pub(crate) join_qc: PathBuf,
     pub(crate) site_join_qc: PathBuf,
+    pub(crate) excluded_reads: PathBuf,
     pub(crate) sites: PathBuf,
     pub(crate) design: PathBuf,
 }
@@ -114,15 +120,17 @@ impl AggregateOutputPaths {
         Self {
             join_qc: append_suffix(prefix, ".mod_join_qc.tsv"),
             site_join_qc: append_suffix(prefix, ".mod_site_join_qc.tsv"),
+            excluded_reads: append_suffix(prefix, ".mod_excluded_reads.tsv"),
             sites: append_suffix(prefix, ".isoform_mod_sites.tsv"),
             design: append_suffix(prefix, ".isoform_mod_design.tsv"),
         }
     }
 
-    fn labeled(&self) -> [(&'static str, &Path); 4] {
+    fn labeled(&self) -> [(&'static str, &Path); 5] {
         [
             ("join QC output", self.join_qc.as_path()),
             ("site join QC output", self.site_join_qc.as_path()),
+            ("excluded molecule output", self.excluded_reads.as_path()),
             ("isoform modification sites output", self.sites.as_path()),
             ("isoform modification design output", self.design.as_path()),
         ]
@@ -189,6 +197,7 @@ pub(crate) fn run_with_output_paths(
     manifest: &Path,
     isoforms: &Path,
     read_to_isoform: &Path,
+    assignment_evidence: Option<&Path>,
     mod_manifest: &Path,
     reference_fasta: Option<&Path>,
     thresholds: BTreeMap<String, f64>,
@@ -209,6 +218,9 @@ pub(crate) fn run_with_output_paths(
         ("read-to-isoform", read_to_isoform),
         ("mod manifest", mod_manifest),
     ];
+    if let Some(path) = assignment_evidence {
+        inputs.push(("assignment evidence", path));
+    }
     if let Some(path) = reference_fasta {
         inputs.push(("reference FASTA", path));
     }
@@ -327,6 +339,7 @@ pub(crate) fn run_with_output_paths(
             reference_bases,
         },
         scope.is_some(),
+        assignment_evidence,
     )?;
 
     crate::flow::artifact_manifest::atomic_write_with(&outputs.join_qc, |writer| {
@@ -339,6 +352,9 @@ pub(crate) fn run_with_output_paths(
     })?;
     crate::flow::artifact_manifest::atomic_write_with(&outputs.site_join_qc, |writer| {
         write_site_join_qc_tsv(writer, &result.site_join_qc)
+    })?;
+    crate::flow::artifact_manifest::atomic_write_with(&outputs.excluded_reads, |writer| {
+        crate::modification::aggregate::write_excluded_reads_tsv(writer, &result.excluded_reads)
     })?;
     crate::flow::artifact_manifest::atomic_write_with(&outputs.sites, |writer| {
         write_isoform_mod_sites_tsv(writer, &result.sites)
@@ -358,6 +374,7 @@ pub(crate) fn run_with_paths(
     manifest: &Path,
     isoforms: &Path,
     read_to_isoform: &Path,
+    assignment_evidence: Option<&Path>,
     mod_manifest: &Path,
     reference_fasta: Option<&Path>,
     thresholds: BTreeMap<String, f64>,
@@ -374,6 +391,7 @@ pub(crate) fn run_with_paths(
         manifest,
         isoforms,
         read_to_isoform,
+        assignment_evidence,
         mod_manifest,
         reference_fasta,
         thresholds,
@@ -396,10 +414,13 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let min_callable = args
         .min_callable
         .unwrap_or_else(|| args.eligibility_profile.default_min_callable());
+    let evidence =
+        crate::count::evidence::resolve(&args.read_to_isoform, args.assignment_evidence)?;
     let result = run_with_paths(
         &args.manifest,
         &args.isoforms,
         &args.read_to_isoform,
+        evidence.as_deref(),
         &args.mod_manifest,
         args.reference_fasta.as_deref(),
         thresholds,

@@ -37,7 +37,8 @@ const SUMMARY_HEADER: &str = concat!(
     "n_isoforms_low_covering\tn_isoforms_low_callable\t",
     "n_isoforms_low_candidate_rate\tn_isoforms_low_callable_rate\t",
     "n_isoforms_provenance_unverified\tn_isoforms_other_ineligible\t",
-    "min_eligible_n_covering\tmin_eligible_n_callable\tsummary_state\n"
+    "min_eligible_n_covering\tmin_eligible_n_callable\tsummary_state\t",
+    "n_isoforms_unresolved_assignment\n"
 );
 
 #[derive(Clone, Debug)]
@@ -383,9 +384,9 @@ fn summarizes_sites_deterministically_with_all_qc_states() {
     assert_eq!(first_text, second_text);
     assert!(first_text.starts_with(SUMMARY_HEADER));
     assert_eq!(first_text.lines().count(), 6);
-    assert!(first_text.contains("\tshared_eligible\n"));
-    assert!(first_text.contains("\tsingle_eligible\n"));
-    assert!(first_text.contains("\tno_eligible_isoform\n"));
+    assert!(first_text.contains("\tshared_eligible\t0\n"));
+    assert!(first_text.contains("\tsingle_eligible\t0\n"));
+    assert!(first_text.contains("\tno_eligible_isoform\t0\n"));
 }
 
 #[test]

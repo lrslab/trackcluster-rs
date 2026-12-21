@@ -8,13 +8,14 @@
 //!
 //! Candidates are narrowed in this order:
 //!
-//! 1. most read splice sites that are annotated in the gene;
-//! 2. exons that cover about as much of the read as the best candidate's;
-//! 3. the nearest annotated transcript 3' end, then 5' end;
-//! 4. the most exonic overlap;
-//! 5. the smallest gene ID.
+//! 1. most ordered donor-acceptor pairs on one transcript, then most exact pairs;
+//! 2. most read splice sites that are annotated in the gene;
+//! 3. exons that cover about as much of the read as the best candidate's;
+//! 4. the nearest annotated transcript 3' end, then 5' end;
+//! 5. the most exonic overlap;
+//! 6. the smallest gene ID.
 //!
-//! Step 2 keeps near-equal candidates on purpose. Annotated transcript ends are
+//! Step 3 keeps near-equal candidates on purpose. Annotated transcript ends are
 //! approximate and read ends are ragged, so a read of a small gene lying inside an
 //! exon of a larger one usually sticks out of the small gene by a few bases. Counting
 //! those bases would hand every such read to the larger gene. Reads are anchored at
@@ -45,6 +46,8 @@ fn gene_tokens(field: &str) -> impl Iterator<Item = &str> {
 struct GeneLocus {
     chrom: String,
     strand: Strand,
+    /// Distinct ordered junction chains, one per annotated splice pattern.
+    chains: Vec<Vec<Interval>>,
     /// Left intron boundaries, sorted and distinct.
     intron_starts: Vec<u32>,
     /// Right intron boundaries, sorted and distinct.
@@ -60,6 +63,7 @@ impl GeneLocus {
         Self {
             chrom: chrom.to_owned(),
             strand,
+            chains: Vec::new(),
             intron_starts: Vec::new(),
             intron_ends: Vec::new(),
             exons: Vec::new(),
@@ -71,13 +75,19 @@ impl GeneLocus {
         self.spans
             .push((transcript.tx_start.get(), transcript.tx_end.get()));
         self.exons.extend(transcript.exons.iter().copied());
-        for intron in transcript.introns() {
+        let introns = transcript.introns();
+        for intron in &introns {
             self.intron_starts.push(intron.start.get());
             self.intron_ends.push(intron.end.get());
+        }
+        if !introns.is_empty() {
+            self.chains.push(introns);
         }
     }
 
     fn finish(&mut self) {
+        self.chains.sort_unstable();
+        self.chains.dedup();
         for sites in [&mut self.intron_starts, &mut self.intron_ends] {
             sites.sort_unstable();
             sites.dedup();
@@ -95,8 +105,20 @@ impl GeneLocus {
     }
 
     fn evidence(&self, read: &Transcript) -> Evidence {
+        let introns = read.introns();
+        let paired = self
+            .chains
+            .iter()
+            .map(|chain| {
+                (
+                    paired_sites(&introns, chain, SHARED_SITE_OFFSET),
+                    paired_sites(&introns, chain, 0),
+                )
+            })
+            .max()
+            .unwrap_or_default();
         let mut shared_sites = 0usize;
-        for intron in read.introns() {
+        for intron in introns {
             shared_sites += usize::from(has_site_near(&self.intron_starts, intron.start.get()));
             shared_sites += usize::from(has_site_near(&self.intron_ends, intron.end.get()));
         }
@@ -130,11 +152,38 @@ impl GeneLocus {
             .unwrap_or(Evidence::NONE.end_distance);
 
         Evidence {
+            paired,
             shared_sites,
             exon_overlap,
             end_distance,
         }
     }
+}
+
+/// Count whole junctions on a single transcript. Both coordinates increase
+/// together, so the earliest compatible pair always leaves the longest remaining
+/// suffix. A boundary can be used just once, even for closely spaced introns.
+fn paired_sites(read: &[Interval], chain: &[Interval], offset: u32) -> usize {
+    let mut remaining = chain;
+    let mut matched = 0;
+    for intron in read {
+        while let Some((candidate, rest)) = remaining.split_first() {
+            if candidate.start.get().saturating_add(offset) < intron.start.get()
+                || candidate.end.get().saturating_add(offset) < intron.end.get()
+            {
+                remaining = rest;
+                continue;
+            }
+            if candidate.start.get() <= intron.start.get().saturating_add(offset)
+                && candidate.end.get() <= intron.end.get().saturating_add(offset)
+            {
+                matched += 1;
+                remaining = rest;
+            }
+            break;
+        }
+    }
+    matched
 }
 
 fn has_site_near(sorted_sites: &[u32], position: u32) -> bool {
@@ -147,6 +196,8 @@ fn has_site_near(sorted_sites: &[u32], position: u32) -> bool {
 /// How one gene's annotation relates to a read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Evidence {
+    /// Number of paired junctions within tolerance and exactly, on one transcript.
+    paired: (usize, usize),
     /// Read splice sites that are annotated in the gene.
     shared_sites: usize,
     /// Read exon bases inside the gene's annotated exons.
@@ -160,6 +211,7 @@ struct Evidence {
 impl Evidence {
     /// A candidate with no annotation on the read's chromosome and strand.
     const NONE: Self = Self {
+        paired: (0, 0),
         shared_sites: 0,
         exon_overlap: 0,
         end_distance: (u64::MAX, u64::MAX),
@@ -167,11 +219,11 @@ impl Evidence {
 }
 
 /// The gene chosen for a read that had several candidates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GeneChoice<'a> {
     pub gene: &'a str,
-    /// Another candidate matched exactly as well, so gene ID order decided.
-    pub tied: bool,
+    /// Other genes with equal evidence, ordered by ID.
+    pub alternatives: Vec<&'a str>,
 }
 
 /// Per-gene annotation summaries used to choose between candidate genes.
@@ -229,8 +281,9 @@ impl GeneModels {
         scored.sort_unstable_by_key(|&(gene, _)| gene);
         scored.dedup_by_key(|&mut (gene, _)| gene);
 
-        let most_sites = scored.iter().map(|(_, e)| e.shared_sites).max()?;
-        scored.retain(|(_, e)| e.shared_sites == most_sites);
+        let splice_score = |e: &Evidence| (e.paired, e.shared_sites);
+        let best_splice = scored.iter().map(|(_, e)| splice_score(e)).max()?;
+        scored.retain(|(_, e)| splice_score(e) == best_splice);
 
         let read_exon_len: u64 = read.exons.iter().map(|exon| u64::from(exon.len())).sum();
         let slack = read_exon_len / COVERAGE_TIE_DIVISOR;
@@ -246,7 +299,7 @@ impl GeneModels {
         // `scored` is ordered by gene ID.
         scored.first().map(|&(gene, _)| GeneChoice {
             gene,
-            tied: scored.len() > 1,
+            alternatives: scored[1..].iter().map(|&(gene, _)| gene).collect(),
         })
     }
 }
@@ -288,7 +341,7 @@ mod tests {
         let choice = GeneModels::build(references)
             .choose(read, candidates)
             .unwrap();
-        (choice.gene.to_owned(), choice.tied)
+        (choice.gene.to_owned(), !choice.alternatives.is_empty())
     }
 
     #[test]
@@ -313,6 +366,23 @@ mod tests {
             choose(&references, &nested_read, &["HOST", "NESTED"]),
             ("NESTED".to_owned(), false)
         );
+    }
+
+    #[test]
+    fn junctions_from_separate_transcripts_do_not_make_a_matching_chain() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let chain = [(100, 200), (300, 400), (500, 600)];
+            let references = [
+                tx("left", strand, &[(100, 200), (300, 600)], "A"),
+                tx("right", strand, &[(100, 400), (500, 600)], "A"),
+                tx("both", strand, &chain, "B"),
+            ];
+            let read = tx("r", strand, &chain, "none");
+            assert_eq!(
+                choose(&references, &read, &["A", "B"]),
+                ("B".to_owned(), false)
+            );
+        }
     }
 
     #[test]
@@ -514,6 +584,7 @@ mod tests {
         assert_eq!(
             models.evidence(&read, "A"),
             Evidence {
+                paired: (1, 1),
                 shared_sites: 2,
                 exon_overlap: 200,
                 end_distance: (0, 0),

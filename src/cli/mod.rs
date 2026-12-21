@@ -6,6 +6,7 @@ pub mod count;
 pub mod count_multi;
 pub mod desc;
 pub mod export;
+pub mod filter_isoforms;
 pub mod flow;
 pub mod flow_gene;
 pub mod gff2bigg;
@@ -17,7 +18,11 @@ pub mod mod_site_summary;
 pub mod mod_subsample;
 pub mod polya_aggregate;
 pub mod preparedir;
+pub mod rank_isoforms;
+pub mod refine_guided;
+pub mod refine_isoforms;
 pub mod validate_bed;
+mod verified_dir;
 
 use clap::{Parser, Subcommand};
 
@@ -199,6 +204,14 @@ pub enum Commands {
     Flow(Box<flow::Args>),
     /// Discover, count, annotate and optionally aggregate modifications for one reference gene.
     FlowGene(Box<flow_gene::Args>),
+    /// Audit novel splice chains against raw BAM evidence and write a filtered BED.
+    FilterIsoforms(filter_isoforms::Args),
+    /// Rank novel intron chains for review without changing the catalog or counts.
+    RankIsoforms(rank_isoforms::Args),
+    /// Refine a single-library catalog and assignments using raw BAM evidence in a new directory.
+    RefineIsoforms(Box<refine_isoforms::Args>),
+    /// Refine guided models using one library of BED reads and exact chain support.
+    RefineGuided(refine_guided::Args),
     /// Count one sample against a fixed catalog or clustered isoforms.
     Count(count::Args),
     /// Count multiple samples against a fixed catalog or clustered isoforms.
@@ -250,6 +263,10 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Cluster(args) => cluster::run(args),
         Commands::Flow(args) => flow::run(*args),
         Commands::FlowGene(args) => flow_gene::run(*args),
+        Commands::FilterIsoforms(args) => filter_isoforms::run(args),
+        Commands::RankIsoforms(args) => rank_isoforms::run(args),
+        Commands::RefineIsoforms(args) => refine_isoforms::run(*args),
+        Commands::RefineGuided(args) => refine_guided::run(args),
         Commands::Count(args) => count::run(args),
         Commands::CountMulti(args) => count_multi::run(args),
         Commands::AddGene(args) => addgene::run(args),

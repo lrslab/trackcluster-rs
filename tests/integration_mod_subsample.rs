@@ -53,7 +53,7 @@ fn observation(read_name: &str, modified: bool) -> ModObservation {
     }
 }
 
-fn write_modbam(path: &Path, read_names: &[String]) {
+fn write_modbam(path: &Path, read_names: &[String], spliced: bool) {
     let header = sam::Header::builder()
         .add_reference_sequence(
             "chr1",
@@ -62,15 +62,24 @@ fn write_modbam(path: &Path, read_names: &[String]) {
         .build();
     let mut writer = bam::io::Writer::new(fs::File::create(path).unwrap());
     writer.write_header(&header).unwrap();
-    for read_name in read_names {
-        let cigar: Cigar = [Op::new(Kind::Match, 20)].into_iter().collect();
+    for (i, read_name) in read_names.iter().enumerate() {
+        let mut operations = vec![Op::new(Kind::Match, 20)];
+        if spliced {
+            operations.push(Op::new(Kind::Skip, if i % 2 == 0 { 80 } else { 180 }));
+            operations.push(Op::new(Kind::Match, 20));
+        }
+        let length = if spliced { 40 } else { 20 };
+        let cigar: Cigar = operations.into_iter().collect();
         let data: Data = [
             (Tag::BASE_MODIFICATIONS, BufValue::from("A+a.,0;")),
             (
                 Tag::BASE_MODIFICATION_PROBABILITIES,
                 BufValue::Array(BufArray::UInt8(vec![255])),
             ),
-            (Tag::BASE_MODIFICATION_SEQUENCE_LENGTH, BufValue::UInt32(20)),
+            (
+                Tag::BASE_MODIFICATION_SEQUENCE_LENGTH,
+                BufValue::UInt32(length),
+            ),
         ]
         .into_iter()
         .collect();
@@ -81,7 +90,7 @@ fn write_modbam(path: &Path, read_names: &[String]) {
             .set_alignment_start("101".parse().unwrap())
             .set_mapping_quality(sam::alignment::record::MappingQuality::new(60).unwrap())
             .set_cigar(cigar)
-            .set_sequence(Sequence::from(vec![b'A'; 20]))
+            .set_sequence(Sequence::from(vec![b'A'; length as usize]))
             .set_data(data)
             .build();
         writer.write_alignment_record(&header, &record).unwrap();
@@ -89,7 +98,7 @@ fn write_modbam(path: &Path, read_names: &[String]) {
     writer.try_finish().unwrap();
 }
 
-fn write_fixture(root: &Path, read_count: usize, assigned_count: usize) -> Fixture {
+fn write_fixture(root: &Path, read_count: usize, assigned_count: usize, spliced: bool) -> Fixture {
     assert!(assigned_count <= read_count);
     let isoforms = root.join("isoforms.bed");
     fs::write(
@@ -107,7 +116,18 @@ fn write_fixture(root: &Path, read_count: usize, assigned_count: usize) -> Fixtu
     let reads = root.join("parent.reads.bed");
     let reads_text = read_names
         .iter()
-        .map(|read_name| format!("chr1\t100\t120\t{read_name}\t0\t+\t100\t120\t0\t1\t20,\t0,\n"))
+        .enumerate()
+        .map(|(i, read_name)| {
+            if spliced {
+                let offset = if i % 2 == 0 { 100 } else { 200 };
+                let end = offset + 120;
+                format!(
+                    "chr1\t100\t{end}\t{read_name}\t0\t+\t100\t{end}\t0\t2\t20,20,\t0,{offset},\n"
+                )
+            } else {
+                format!("chr1\t100\t120\t{read_name}\t0\t+\t100\t120\t0\t1\t20,\t0,\n")
+            }
+        })
         .collect::<String>();
     fs::write(&reads, reads_text).unwrap();
     let samples = root.join("samples.tsv");
@@ -158,7 +178,7 @@ fn write_fixture(root: &Path, read_count: usize, assigned_count: usize) -> Fixtu
     let assay_metadata = root.join("parent.assay.json");
     write_assay_metadata_to_writer(fs::File::create(&assay_metadata).unwrap(), &metadata).unwrap();
     let coverage_bam = root.join("parent.modbam.bam");
-    write_modbam(&coverage_bam, &read_names);
+    write_modbam(&coverage_bam, &read_names, spliced);
     let mod_manifest = root.join("mod_samples.tsv");
     fs::write(
         &mod_manifest,
@@ -212,6 +232,18 @@ fn run_subsample(fixture: &Fixture, out_dir: &Path, reads_per_sample: usize) {
 }
 
 fn run_aggregate(fixture: &Fixture, bundle: &Path, prefix: &Path, allow_low_join: bool) {
+    let output = aggregate_command(fixture, bundle, prefix, allow_low_join)
+        .output()
+        .unwrap();
+    assert_success(&output, "aggregate pseudo-samples");
+}
+
+fn aggregate_command(
+    fixture: &Fixture,
+    bundle: &Path,
+    prefix: &Path,
+    allow_low_join: bool,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
     command
         .args(["mod-aggregate", "--manifest"])
@@ -233,8 +265,8 @@ fn run_aggregate(fixture: &Fixture, bundle: &Path, prefix: &Path, allow_low_join
     if allow_low_join {
         command.arg("--allow-low-join");
     }
-    let output = command.arg("--out").arg(prefix).output().unwrap();
-    assert_success(&output, "aggregate pseudo-samples");
+    command.arg("--out").arg(prefix);
+    command
 }
 
 fn tsv_rows(path: &Path) -> Vec<csv::StringRecord> {
@@ -250,7 +282,7 @@ fn tsv_rows(path: &Path) -> Vec<csv::StringRecord> {
 #[test]
 fn disjoint_pseudo_samples_run_through_isoform_quantification_and_contrast() {
     let root = TestDir::new("mod-subsample-quant");
-    let fixture = write_fixture(root.path(), 20, 20);
+    let fixture = write_fixture(root.path(), 20, 20, true);
     let bundle = root.join("bundle");
     run_subsample(&fixture, &bundle, 10);
 
@@ -295,7 +327,7 @@ fn disjoint_pseudo_samples_run_through_isoform_quantification_and_contrast() {
             .unwrap()
             .lines()
             .count(),
-        201
+        401
     );
 
     let repeat_bundle = root.join("bundle-repeat");
@@ -346,7 +378,7 @@ fn disjoint_pseudo_samples_run_through_isoform_quantification_and_contrast() {
 #[test]
 fn selected_unassigned_observations_remain_visible_to_the_join_gate() {
     let root = TestDir::new("mod-subsample-unassigned");
-    let fixture = write_fixture(root.path(), 4, 3);
+    let fixture = write_fixture(root.path(), 4, 3, true);
     let bundle = root.join("bundle");
     run_subsample(&fixture, &bundle, 2);
 
@@ -386,4 +418,58 @@ fn selected_unassigned_observations_remain_visible_to_the_join_gate() {
             assert_eq!(read_join_rate, 1.0);
         }
     }
+}
+
+#[test]
+fn pseudo_samples_keep_original_ambiguity_and_rewrite_evidence_ids() {
+    let root = TestDir::new("mod-subsample-evidence");
+    let fixture = write_fixture(root.path(), 20, 20, false);
+    let mut evidence = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .from_path(root.join("assignment_evidence.tsv"))
+        .unwrap();
+    evidence
+        .write_record([
+            "read_id",
+            "isoform_id",
+            "other_best_isoforms",
+            "gene_id_tie",
+            "aligned_exons",
+        ])
+        .unwrap();
+    for line in fs::read_to_string(&fixture.mapping).unwrap().lines() {
+        let (read, id) = line.split_once('\t').unwrap();
+        let other = if id == "iso1" {
+            r#"["iso2"]"#
+        } else {
+            r#"["iso1"]"#
+        };
+        evidence
+            .write_record([read, id, other, "false", "[[100,120]]"])
+            .unwrap();
+    }
+    evidence.flush().unwrap();
+    let bundle = root.join("bundle");
+    run_subsample(&fixture, &bundle, 10);
+    let rows = tsv_rows(&bundle.join("assignment_evidence.tsv"));
+    assert_eq!(rows.len(), 20);
+    assert!(rows.iter().all(|r| r[0].starts_with("pseudo_")));
+    assert!(fs::read_to_string(bundle.join("SHA256SUMS"))
+        .unwrap()
+        .contains("  assignment_evidence.tsv\n"));
+    run_aggregate(&fixture, &bundle, &root.join("quant"), false);
+    let excluded = tsv_rows(&root.join("quant.mod_excluded_reads.tsv"));
+    assert_eq!(excluded.len(), 20);
+    assert!(excluded.iter().all(|r| &r[3] == "shared"));
+    let sites = tsv_rows(&root.join("quant.isoform_mod_sites.tsv"));
+    assert!(sites
+        .iter()
+        .all(|r| &r[20] == "0" && &r[25] == "NA" && &r[29] == "ineligible"));
+    fs::remove_file(bundle.join("assignment_evidence.tsv")).unwrap();
+    let missing = aggregate_command(&fixture, &bundle, &root.join("lost"), false)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("read recorded assignment evidence"));
+    assert!(!root.join("lost.isoform_mod_sites.tsv").exists());
 }

@@ -70,6 +70,9 @@ jobs:
             docs/MODIFICATION_VALIDATION.md \
             docs/PIPELINE.md \
             docs/POLYA.md \
+            docs/RANKING.md \
+            docs/REFINEMENT.md \
+            docs/EXPERIMENTAL_SUBCHAINS.md \
             docs/RUST_API.md \
             "$stage/docs/"
           cp docs/behavior/cluster.md docs/behavior/desc.md "$stage/docs/behavior/"
@@ -84,6 +87,7 @@ jobs:
           cp -R examples "$stage/"
           # Keep the validation sources and data linked from the guides readable offline.
           git archive HEAD -- \
+            src/cluster/priority \
             tests/golden/real_genes/summary.tsv \
             tests/independent/simulated_reads_v1 \
             tests/independent/simulated_truth_v1 \
@@ -134,6 +138,10 @@ jobs:
             docs/MODIFICATION_VALIDATION.md
             docs/PIPELINE.md
             docs/POLYA.md
+            docs/RANKING.md
+            docs/REFINEMENT.md
+            docs/EXPERIMENTAL_SUBCHAINS.md
+            src/cluster/priority/review.rs
             docs/RUST_API.md
             docs/behavior/cluster.md
             docs/behavior/desc.md
@@ -303,6 +311,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: RELEASE_NOTES.md
           generate_release_notes: true
           files: |

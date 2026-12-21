@@ -51,8 +51,16 @@ fn write_coverage_bam(path: &Path, read_names: &[&str]) {
         .build();
     let mut writer = bam::io::Writer::new(fs::File::create(path).unwrap());
     writer.write_header(&header).unwrap();
-    for name in read_names {
-        let cigar: Cigar = [Op::new(Kind::Match, 20)].into_iter().collect();
+    for (index, name) in read_names.iter().enumerate() {
+        // Both forms cover the assayed first exon. The junction identifies
+        // which form produced each molecule independently of the mapping.
+        let cigar: Cigar = [
+            Op::new(Kind::Match, 20),
+            Op::new(Kind::Skip, if index == 0 { 80 } else { 180 }),
+            Op::new(Kind::Match, 20),
+        ]
+        .into_iter()
+        .collect();
         let record = sam::alignment::RecordBuf::builder()
             .set_name(*name)
             .set_flags(sam::alignment::record::Flags::empty())
@@ -60,7 +68,7 @@ fn write_coverage_bam(path: &Path, read_names: &[&str]) {
             .set_alignment_start("101".parse().unwrap())
             .set_mapping_quality(sam::alignment::record::MappingQuality::new(60).unwrap())
             .set_cigar(cigar)
-            .set_sequence(Sequence::from(vec![b'A'; 20]))
+            .set_sequence(Sequence::from(vec![b'A'; 40]))
             .build();
         writer.write_alignment_record(&header, &record).unwrap();
     }
@@ -93,12 +101,14 @@ fn aggregate_and_effect_only_contrast_run_end_to_end() {
     let s2_reads = root.join("S2.reads.bed");
     fs::write(
         &s1_reads,
-        "chr1\t100\t120\tr1\t0\t+\t100\t120\t0\t1\t20,\t0,\n",
+        "chr1\t100\t220\tr1\t0\t+\t100\t220\t0\t2\t20,20,\t0,100,\n\
+         chr1\t100\t320\tr2\t0\t+\t100\t320\t0\t2\t20,20,\t0,200,\n",
     )
     .unwrap();
     fs::write(
         &s2_reads,
-        "chr1\t100\t120\tr3\t0\t+\t100\t120\t0\t1\t20,\t0,\n",
+        "chr1\t100\t220\tr3\t0\t+\t100\t220\t0\t2\t20,20,\t0,100,\n\
+         chr1\t100\t320\tr4\t0\t+\t100\t320\t0\t2\t20,20,\t0,200,\n",
     )
     .unwrap();
     let samples = root.join("samples.tsv");
@@ -218,9 +228,13 @@ fn aggregate_and_effect_only_contrast_run_end_to_end() {
     for line in join_qc.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
         assert_eq!(
-            &fields[3..],
+            &fields[3..19],
             &["2", "2", "2", "2", "2", "2", "1", "1", "0", "0", "0", "0", "0", "0", "0", "true"],
             "{line}"
+        );
+        assert_eq!(
+            &fields[19..],
+            &["bam_rechecked", "2", "2", "1", "0", "0", "0", "0"]
         );
     }
     let site_join_qc = fs::read_to_string(root.join("result.mod_site_join_qc.tsv")).unwrap();

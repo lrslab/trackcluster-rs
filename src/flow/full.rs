@@ -204,6 +204,8 @@ pub struct FullFlowResult {
     pub multi_sample: Option<MultiSampleOutputPaths>,
     /// Final unique mapping, present only when unique assignment was selected.
     pub unique_read_to_isoform_tsv: Option<PathBuf>,
+    /// Per-molecule evidence corresponding to the final unique mapping.
+    pub assignment_evidence_tsv: Option<PathBuf>,
 }
 
 fn remove_optional_output(path: &Path, kind: &str) -> anyhow::Result<()> {
@@ -1755,6 +1757,12 @@ pub(crate) fn run_full_flow_with_single_gene(
         }
     }
     if opts.count_only {
+        if opts.counting.assignment_mode == crate::count::AssignmentMode::Unique {
+            crate::count::evidence::check_recorded_ties(
+                &layout.unique_assignment_provenance_tsv,
+                &layout.gene_id_ties_tsv,
+            )?;
+        }
         preflight_gene_artifacts(
             &opts.output_root,
             &selected_genes,
@@ -1907,14 +1915,21 @@ pub(crate) fn run_full_flow_with_single_gene(
         == crate::count::AssignmentMode::Unique
     {
         eprintln!("flow: unique assignment from per-gene folders");
-        let selection = select_unique_read_to_isoform_by_gene(
-            &opts.output_root,
-            &merge_genes,
-            opts.cluster_mode,
-            opts.counting,
-            opts.count_only,
-            opts.runtime.invalid_read_policy,
-        )?;
+        let selection = atomic_write_with(&layout.assignment_evidence_tsv, |file| {
+            let mut evidence =
+                crate::count::evidence::EvidenceWriter::new(file, &layout.gene_id_ties_tsv)?;
+            let selection = select_unique_read_to_isoform_by_gene(
+                &opts.output_root,
+                &merge_genes,
+                opts.cluster_mode,
+                opts.counting,
+                opts.count_only,
+                opts.runtime.invalid_read_policy,
+                Some(&mut evidence),
+            )?;
+            evidence.finish()?;
+            Ok(selection)
+        })?;
         selected_read_to_isoform = selection.read_to_isoform;
         // Clustered reads that fit no isoform get no count. List each one with its
         // reason so the difference from the clustered total is never silent.
@@ -1961,11 +1976,18 @@ pub(crate) fn run_full_flow_with_single_gene(
         })?;
         atomic_write_with(&unique_assignment_provenance_tsv, |file| {
             crate::count::write_clustered_assignment_provenance_for_mode(
-                file,
+                &mut *file,
                 &selection.applied_options,
                 opts.cluster_mode,
-            )
-            .map_err(anyhow::Error::from)
+            )?;
+            let digest =
+                crate::flow::artifact_manifest::sha256_file(&layout.assignment_evidence_tsv)?;
+            writeln!(file, "assignment_evidence_sha256\t{digest}")?;
+            if layout.gene_id_ties_tsv.try_exists()? {
+                let ties = crate::flow::artifact_manifest::sha256_file(&layout.gene_id_ties_tsv)?;
+                writeln!(file, "gene_id_ties_sha256\t{ties}")?;
+            }
+            Ok(())
         })
         .with_context(|| {
             format!(
@@ -2023,6 +2045,7 @@ pub(crate) fn run_full_flow_with_single_gene(
         )?;
         remove_optional_output(&unassigned_reads_tsv, "unassigned reads")?;
         remove_optional_output(&shared_reads_tsv, "shared reads")?;
+        remove_optional_output(&layout.assignment_evidence_tsv, "assignment evidence")?;
     }
 
     Ok((
@@ -2036,6 +2059,9 @@ pub(crate) fn run_full_flow_with_single_gene(
             unique_read_to_isoform_tsv: (opts.counting.assignment_mode
                 == crate::count::AssignmentMode::Unique)
                 .then_some(unique_read_to_isoform_tsv),
+            assignment_evidence_tsv: (opts.counting.assignment_mode
+                == crate::count::AssignmentMode::Unique)
+                .then_some(layout.assignment_evidence_tsv),
         },
         prepared_gene,
     ))
@@ -2431,6 +2457,7 @@ mod tests {
             CountingConfig::default(),
             false,
             InvalidReadPolicy::Skip,
+            None,
         )
         .expect_err("missing per-gene reads must fail strict assignment");
         assert!(format!("{error:#}").contains("requires every selected gene artifact"));
@@ -2472,6 +2499,7 @@ mod tests {
             CountingConfig::default(),
             false,
             InvalidReadPolicy::Skip,
+            None,
         )
         .expect_err("one molecule cannot be uniquely assigned in two genes");
         let message = format!("{error:#}");
@@ -2565,6 +2593,7 @@ mod tests {
             CountingConfig::default(),
             false,
             InvalidReadPolicy::Skip,
+            None,
         )
         .expect("unique assignment should run per gene folder");
         assert!(selected.unplaced_reads.is_empty());

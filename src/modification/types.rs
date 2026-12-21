@@ -228,6 +228,8 @@ impl fmt::Display for CoverageBasis {
 pub enum EligibilityReason {
     /// Every V1 eligibility condition is satisfied.
     Ok,
+    /// All molecules at this site were excluded for lack of isoform evidence.
+    UnresolvedAssignment,
     /// Too few callable molecules passed the configured minimum.
     LowCallable,
     /// Independent exact coverage was not supplied under the strict profile.
@@ -267,6 +269,7 @@ impl EligibilityReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::UnresolvedAssignment => "unresolved_assignment",
             Self::LowCallable => "low_callable",
             Self::CoverageUnavailable => "coverage_unavailable",
             Self::ReferenceUnvalidated => "reference_unvalidated",

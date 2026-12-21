@@ -22,6 +22,9 @@ pub struct ReadCoverage {
     pub strand: Strand,
     /// Half-open blocks covered by `M`, `=`, or `X` CIGAR operations.
     pub match_blocks: Vec<Interval>,
+    /// BED-like alignment blocks, split only at CIGAR `N`. Deletions consume
+    /// reference span here but supply no observed bases in `match_blocks`.
+    pub aligned_exons: Vec<Interval>,
 }
 
 /// Deterministic primary-alignment coverage scan.
@@ -192,11 +195,16 @@ pub(crate) fn read_primary_bam_coverage_for_reads(
         let mut reference_pos0 = u32::try_from(usize::from(alignment_start) - 1)
             .context("coverage BAM alignment start exceeds u32")?;
         let mut match_blocks = Vec::new();
+        let mut exon_start = reference_pos0;
+        let mut aligned_exons = Vec::new();
         for operation in record.cigar().iter() {
             let operation = operation.with_context(|| {
                 format!("parse CIGAR for coverage BAM record {ordinal} ({source_name:?})")
             })?;
             let start = reference_pos0;
+            if operation.is_empty() {
+                anyhow::bail!("coverage BAM record {ordinal} has a zero-length CIGAR operation");
+            }
             if operation.kind().consumes_reference() {
                 reference_pos0 = checked_advance(reference_pos0, operation.len())?;
             }
@@ -205,6 +213,15 @@ pub(crate) fn read_primary_bam_coverage_for_reads(
                 Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch
             ) {
                 push_match_block(&mut match_blocks, start, reference_pos0)?;
+            } else if operation.kind() == Kind::Skip {
+                if match_blocks
+                    .last()
+                    .is_none_or(|block| block.end.get() <= exon_start)
+                {
+                    anyhow::bail!("coverage BAM record {ordinal} has a splice without a preceding aligned exon");
+                }
+                aligned_exons.push(Interval::new(Coord::new(exon_start), Coord::new(start))?);
+                exon_start = reference_pos0;
             }
         }
         if match_blocks.is_empty() {
@@ -217,6 +234,15 @@ pub(crate) fn read_primary_bam_coverage_for_reads(
                 "coverage BAM record {ordinal} ({source_name:?}) ends at {reference_pos0} beyond reference {chrom:?} length {reference_length}"
             );
         }
+        if exon_start < reference_pos0 {
+            if match_blocks.last().unwrap().end.get() <= exon_start {
+                anyhow::bail!("coverage BAM record {ordinal} ends in a deletion-only exon");
+            }
+            aligned_exons.push(Interval::new(
+                Coord::new(exon_start),
+                Coord::new(reference_pos0),
+            )?);
+        }
         result.reads.push(ReadCoverage {
             read_id,
             chrom,
@@ -226,6 +252,7 @@ pub(crate) fn read_primary_bam_coverage_for_reads(
                 Strand::Plus
             },
             match_blocks,
+            aligned_exons,
         });
     }
     result
@@ -297,6 +324,14 @@ mod tests {
         assert_eq!(result.total_records, 1);
         assert_eq!(result.reads.len(), 1);
         assert_eq!(result.reads[0].read_id, "S1::read1");
+        assert_eq!(
+            result.reads[0]
+                .aligned_exons
+                .iter()
+                .map(|block| (block.start.get(), block.end.get()))
+                .collect::<Vec<_>>(),
+            vec![(100, 109), (114, 115)]
+        );
         assert_eq!(
             result.reads[0]
                 .match_blocks

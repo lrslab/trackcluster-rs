@@ -11,6 +11,7 @@ use crate::annotate::addgene::{
     overlaps_reference, update_best_alignment, AddGeneOpts,
 };
 use crate::annotate::gene_choice::GeneModels;
+use crate::count::evidence::{tie_writer, GENE_TIES_SUFFIX};
 use crate::flow::artifact_layout::validate_pipeline_gene_namespace;
 use crate::flow::artifact_manifest::{atomic_copy, atomic_write_with};
 use crate::flow::config::InvalidReadPolicy;
@@ -158,28 +159,37 @@ struct GeneChoiceCounts {
 /// Leave `read` with at most one gene. A read whose span matched several genes keeps
 /// the one its structure matches best, so every molecule is clustered and counted in
 /// exactly one gene folder.
-fn keep_best_gene(read: &mut Transcript, models: &GeneModels, counts: &mut GeneChoiceCounts) {
+fn keep_best_gene(
+    read: &mut Transcript,
+    models: &GeneModels,
+    counts: &mut GeneChoiceCounts,
+    ties: &mut csv::Writer<impl Write>,
+) -> anyhow::Result<()> {
     let field = assigned_gene_field(read);
     if !field.contains("||") {
-        return;
+        return Ok(());
     }
     let mut candidates: Vec<&str> = genes(field).collect();
     candidates.sort_unstable();
     candidates.dedup();
     let chosen = match candidates.as_slice() {
-        [] => return,
-        [only] if *only == field => return,
+        [] => return Ok(()),
+        [only] if *only == field => return Ok(()),
         [only] => (*only).to_owned(),
         _ => {
             let Some(choice) = models.choose(read, &candidates) else {
-                return;
+                return Ok(());
             };
             counts.multi_gene_reads += 1;
-            counts.gene_id_ties += usize::from(choice.tied);
+            if !choice.alternatives.is_empty() {
+                counts.gene_id_ties += 1;
+                ties.write_record([&read.name, choice.gene, &choice.alternatives.join("||")])?;
+            }
             choice.gene.to_owned()
         }
     };
     read.metadata_mut().set_gene_id(chosen);
+    Ok(())
 }
 
 fn prefixed_output_path(
@@ -335,9 +345,11 @@ fn prepare_dir(
     let mut reads_annotated = add_gene_no_dedup(&reads_dedup, refs, addgene_opts);
     let gene_models = GeneModels::build(refs);
     let mut gene_choices = GeneChoiceCounts::default();
+    let mut ties = tie_writer(Vec::new())?;
     for read in &mut reads_annotated {
-        keep_best_gene(read, &gene_models, &mut gene_choices);
+        keep_best_gene(read, &gene_models, &mut gene_choices, &mut ties)?;
     }
+    ties.flush()?;
 
     let mut ref_by_gene: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, tx) in refs.iter().enumerate() {
@@ -379,6 +391,8 @@ fn prepare_dir(
     // publishing any replacement and restore it only after every other artifact succeeds.
     invalidate_prepared_gene_list(output_root, &prefix)?;
 
+    let ties_path = prefixed_output_path(output_root, &prefix, GENE_TIES_SUFFIX)?;
+    atomic_write_with(&ties_path, |file| Ok(file.write_all(ties.get_ref())?))?;
     let dedup_path = prefixed_output_path(output_root, &prefix, "_dedup.bed")?;
     atomic_write_with(&dedup_path, |file| {
         write_bed12_to_writer(file, reads_dedup.iter()).map_err(anyhow::Error::from)
@@ -873,6 +887,8 @@ fn prepare_dir_from_buckets(
 
     let staged_dedup_path = stage_global_root.join("dedup.bed");
     let staged_novel_path = stage_global_root.join("novel.bed");
+    let staged_ties_path = stage_global_root.join("gene_id_ties.tsv");
+    let mut ties = tie_writer(File::create(&staged_ties_path)?)?;
     let mut dedup_writer = BufWriter::new(
         File::create(&staged_dedup_path)
             .with_context(|| format!("write staged dedup {staged_dedup_path:?}"))?,
@@ -949,7 +965,7 @@ fn prepare_dir_from_buckets(
             if !gene_name_buf.is_empty() {
                 let joined = gene_name_buf.join("||");
                 tx.metadata_mut().set_gene_id(joined);
-                keep_best_gene(tx, &gene_models, &mut gene_choices);
+                keep_best_gene(tx, &gene_models, &mut gene_choices, &mut ties)?;
             }
 
             let field = assigned_gene_field(tx);
@@ -993,6 +1009,8 @@ fn prepare_dir_from_buckets(
         .flush()
         .with_context(|| format!("flush staged novel {staged_novel_path:?}"))?;
     gene_writer_cache.flush_all()?;
+    ties.flush()?;
+    drop(ties);
     drop(dedup_writer);
     drop(novel_writer);
     drop(gene_writer_cache);
@@ -1020,6 +1038,8 @@ fn prepare_dir_from_buckets(
     }
 
     invalidate_prepared_gene_list(output_root, &prefix)?;
+    let ties_path = prefixed_output_path(output_root, &prefix, GENE_TIES_SUFFIX)?;
+    atomic_copy(&staged_ties_path, &ties_path)?;
     let dedup_path = prefixed_output_path(output_root, &prefix, "_dedup.bed")?;
     atomic_copy(&staged_dedup_path, &dedup_path)
         .with_context(|| format!("publish staged dedup {dedup_path:?}"))?;
@@ -2254,6 +2274,10 @@ mod tests {
             assert_eq!(result.genes, ["GENEA"]);
             assert_eq!(result.multi_gene_reads, 1);
             assert_eq!(result.gene_id_ties, 1);
+            assert_eq!(
+                fs::read_to_string(root.join("sample_gene_id_ties.tsv")).unwrap(),
+                "read_id\tgene\tother_tied_genes\nmulti_gene_read\tGENEA\tGENEB\n"
+            );
             assert_eq!(result.novel_reads, 0);
             assert_eq!(gene_read_names(&root, "GENEA"), ["multi_gene_read"]);
             assert!(!root.join("GENEB").exists());

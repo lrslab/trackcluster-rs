@@ -81,7 +81,7 @@ pub struct InvalidRecordStats {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
-struct InvalidRecordError {
+pub(crate) struct InvalidRecordError {
     reason: InvalidRecordReason,
     message: String,
 }
@@ -211,7 +211,7 @@ fn validate_group(group: &str) -> anyhow::Result<&str> {
     Ok(group)
 }
 
-fn record_to_transcript(
+pub(crate) fn record_to_transcript(
     record: &bam::Record,
     header: &sam::Header,
     group: &str,
@@ -466,13 +466,13 @@ fn record_to_transcript(
 /// The converter preserves one BED record per retained BAM alignment instance.
 /// Insertions and clipping do not consume reference coordinates, deletions stay
 /// within exons, and only CIGAR `N` splits exon blocks.
-fn scan_bam<F>(
+pub(crate) fn scan_bam<F>(
     path: &Path,
     options: &BamToBiggOptions,
     mut emit: F,
 ) -> anyhow::Result<BamToBiggSummary>
 where
-    F: FnMut(Transcript) -> anyhow::Result<()>,
+    F: FnMut(Transcript, &bam::Record) -> anyhow::Result<()>,
 {
     let group = validate_group(&options.group)?;
     let file = File::open(path).with_context(|| format!("open BAM input {path:?}"))?;
@@ -516,8 +516,8 @@ where
                     .context(format!("convert BAM record {record_ordinal} from {path:?}")));
             }
         };
-        emit(transcript).with_context(|| {
-            format!("write BAM record {record_ordinal} converted from {path:?}")
+        emit(transcript, &record).with_context(|| {
+            format!("process BAM record {record_ordinal} converted from {path:?}")
         })?;
         summary.converted_records += 1;
     }
@@ -556,7 +556,7 @@ pub fn write_bam_to_bed_writer<W: std::io::Write>(
     options: &BamToBiggOptions,
     writer: &mut W,
 ) -> anyhow::Result<BamToBiggSummary> {
-    scan_bam(path, options, |transcript| {
+    scan_bam(path, options, |transcript, _| {
         crate::io::bed::write_bed12_to_writer(writer, std::iter::once(&transcript))
             .map_err(Into::into)
     })
@@ -568,7 +568,7 @@ pub fn write_bam_to_bed_writer<W: std::io::Write>(
 /// large BAM files.
 pub fn read_bam(path: &Path, options: &BamToBiggOptions) -> anyhow::Result<BamToBiggResult> {
     let mut transcripts = Vec::new();
-    let summary = scan_bam(path, options, |transcript| {
+    let summary = scan_bam(path, options, |transcript, _| {
         transcripts.push(transcript);
         Ok(())
     })?;

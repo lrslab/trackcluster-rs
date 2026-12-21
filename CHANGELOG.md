@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.5.0-rc.5
+
+- Add [single-library refinement](docs/REFINEMENT.md) with `refine-guided`
+  for BED inputs and `refine-isoforms` for BAM evidence. Each writes a
+  separate catalog, assignment audit and count table. Native `flow` outputs
+  remain available for ranking, modification and poly(A) analyses.
+- Add optional reports for splice chains, cassette events and possible
+  fragments. Cross-library confirmation requires an explicit second pass.
+- Add the standalone `trackcluster-long-introns` tool in the source tree
+  for selective realignment with minimap2 and samtools. The main CLI keeps
+  its native Rust runtime.
+- Add [experimental short-chain protection](docs/EXPERIMENTAL_SUBCHAINS.md).
+  It is disabled by default. Switching the feature invalidates cached
+  gene results so both builds use the correct merge policy.
+- Add `filter-isoforms` to audit novel splice chains against raw BAM evidence.
+- Add `rank-isoforms` with the priority-v4 model. Flag assigned chains
+  without an exact raw observation and exclude them from core. Check local
+  omissions, directional truncation and nearby shifted paths. Prioritize
+  replicated, clean novel chains and allow extra low-support nominations
+  with `--rescue-bed`. The TSV keeps the previous within-tier margin and
+  reports the new contributions. See the [model card](docs/RANKING.md).
+- Reuse the indexed FASTA read buffer for nearby base queries in either
+  genomic direction. This avoids a separate seek per base.
+
+- Separate expression allocation from isoform modification measurements.
+  Flow records the equally good isoforms, aligned exons and gene ties of each
+  assigned read. Site counts, Wilson intervals and contrasts exclude unresolved
+  reads and require local support for competing retention events. New audit
+  columns and a per-read report show which evidence was excluded. Marginal
+  sensitivity limits quantify the effect of tied reads and missing calls.
+- Fit shared-read abundances and round counts within each sample for tagged
+  reads. Break ties between indistinguishable models in transcript order.
+  Prefer complete ordered splice junctions on one annotated transcript when
+  choosing between overlapping genes.
+- Carry assignment evidence through `mod-subsample`, standalone aggregation and
+  managed generations. `mod-site-summary` accepts the new 48-column site table
+  and the previous 31- and 27-column formats.
+
 ## 0.4.1
 
 - Bundle the simulation data, recorded scores, and test sources linked by the

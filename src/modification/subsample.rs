@@ -65,6 +65,8 @@ pub struct SubsampleOptions {
     pub manifest: PathBuf,
     /// Final unique read-to-isoform assignment TSV.
     pub read_to_isoform: PathBuf,
+    /// Optional explicit companion table for a mapping with a nonstandard name.
+    pub assignment_evidence: Option<PathBuf>,
     /// Modification manifest containing one or more assays for the source sample.
     pub mod_manifest: PathBuf,
     /// Source sample identifier.
@@ -114,6 +116,8 @@ struct BundleProvenance {
     intended_use: &'static str,
     source_manifest: String,
     source_read_to_isoform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_assignment_evidence: Option<String>,
     source_mod_manifest: String,
 }
 
@@ -416,6 +420,57 @@ fn write_assignments(
         .with_context(|| format!("write pseudo-sample assignments {path:?}"))
 }
 
+/// Preserve the original ambiguity decisions even when the sampled bundle no
+/// longer contains any of the reads distinguishing two isoforms.
+fn write_sample_evidence(
+    source: &Path,
+    destination: &Path,
+    source_sample: &str,
+    assignments: &BTreeMap<String, String>,
+    membership: &HashMap<&str, Vec<usize>>,
+    sample_names: &[String],
+) -> anyhow::Result<()> {
+    use crate::count::evidence::{evidence_reader, Format};
+    let (mut input, format) = evidence_reader(source)?;
+    let destination = destination.join(match format {
+        Format::Full => "assignment_evidence.tsv",
+        Format::Shared => "shared_reads.tsv",
+    });
+    let mut output = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .from_path(destination)?;
+    output.write_record(input.headers()?)?;
+    let mut seen = HashSet::new();
+    for row in input.records() {
+        let row = row?;
+        let (sample, raw) =
+            split_tagged_read_name(&row[0]).context("invalid assignment evidence ID")?;
+        if sample != source_sample {
+            continue;
+        }
+        let (read, isoform) = assignments
+            .get_key_value(raw)
+            .with_context(|| format!("assignment evidence for unmapped read {:?}", &row[0]))?;
+        if isoform != format.isoform(&row)? || !seen.insert(read) {
+            anyhow::bail!(
+                "mismatched or duplicate assignment evidence for {:?}",
+                &row[0]
+            );
+        }
+        if let Some(indices) = membership.get(raw) {
+            for &index in indices {
+                let id = tagged_read_name(&sample_names[index], raw);
+                output.write_record(std::iter::once(id.as_str()).chain(row.iter().skip(1)))?;
+            }
+        }
+    }
+    if format == Format::Full && seen.len() != assignments.len() {
+        anyhow::bail!("incomplete assignment evidence for source sample {source_sample:?}");
+    }
+    output.flush()?;
+    Ok(())
+}
+
 fn write_sample_manifest(path: &Path, sample_names: &[String]) -> anyhow::Result<()> {
     let mut writer = BufWriter::new(
         File::create(path).with_context(|| format!("create sample manifest {path:?}"))?,
@@ -612,6 +667,10 @@ pub fn create_subsample_bundle(options: &SubsampleOptions) -> anyhow::Result<Sub
     }
 
     let assignments = read_source_assignments(&options.read_to_isoform, &options.source_sample)?;
+    let evidence = crate::count::evidence::resolve(
+        &options.read_to_isoform,
+        options.assignment_evidence.clone(),
+    )?;
     let (source_tracks, source_track_names) = read_source_tracks(&source_row.reads)?;
     if let Some(missing) = assignments
         .keys()
@@ -666,6 +725,16 @@ pub fn create_subsample_bundle(options: &SubsampleOptions) -> anyhow::Result<Sub
         &selected,
         &sample_names,
     )?;
+    if let Some(path) = &evidence {
+        write_sample_evidence(
+            path,
+            &stage.path,
+            &options.source_sample,
+            &assignments,
+            &membership,
+            &sample_names,
+        )?;
+    }
     write_sample_manifest(&stage.path.join("samples.tsv"), &sample_names)?;
     write_sample_provenance(
         &stage.path.join("sample_provenance.tsv"),
@@ -907,6 +976,7 @@ pub fn create_subsample_bundle(options: &SubsampleOptions) -> anyhow::Result<Sub
         intended_use: "technical_coverage_stability_only",
         source_manifest: options.manifest.display().to_string(),
         source_read_to_isoform: options.read_to_isoform.display().to_string(),
+        source_assignment_evidence: evidence.map(|path| path.display().to_string()),
         source_mod_manifest: options.mod_manifest.display().to_string(),
     };
     let provenance_path = stage.path.join("subsample_provenance.json");

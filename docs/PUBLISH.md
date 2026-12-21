@@ -7,6 +7,10 @@ will be tagged.
 ## 1. Freeze the release contents
 
 - Choose the release version and update `Cargo.toml` and `Cargo.lock` together.
+- Keep the companion's version and path dependency in
+  `tools/long-introns/Cargo.toml` and its lockfile in sync with the main crate.
+  Build the release binaries with default features. The optional short-chain
+  policy changes the native catalog and is enabled by `--all-features`.
 - Update `tests/golden/cli/trackcluster-version.txt` and
   `tests/golden/cli/clusterj-batch-version.txt` to that same version.
 - Move the relevant `CHANGELOG.md` entries out of `Unreleased` into the new
@@ -21,6 +25,9 @@ will be tagged.
   - `docs/COUNTING.md`
   - `docs/PIPELINE.md`
   - `docs/POLYA.md`
+  - `docs/RANKING.md`
+  - `docs/REFINEMENT.md`
+  - `docs/EXPERIMENTAL_SUBCHAINS.md`
   - `docs/FORMATS.md`
   - `docs/MODIFICATION_VALIDATION.md`
   - `docs/INTERCHANGE.md`

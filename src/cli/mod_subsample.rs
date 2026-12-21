@@ -30,6 +30,10 @@ pub struct Args {
     /// Final unique read-to-isoform assignment TSV.
     #[arg(long = "read-to-isoform")]
     pub read_to_isoform: PathBuf,
+    /// Matching molecule-level fit evidence. Automatically detected for flow mappings.
+    /// Also accepts a legacy shared-reads TSV.
+    #[arg(long, visible_alias = "shared-reads")]
+    pub assignment_evidence: Option<PathBuf>,
     /// Modification manifest containing source observations, metadata, and coverage BAM.
     #[arg(long = "mod-manifest")]
     pub mod_manifest: PathBuf,
@@ -60,6 +64,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let result = create_subsample_bundle(&SubsampleOptions {
         manifest: args.manifest,
         read_to_isoform: args.read_to_isoform,
+        assignment_evidence: args.assignment_evidence,
         mod_manifest: args.mod_manifest,
         source_sample: args.source_sample,
         sample_prefix: args.sample_prefix,

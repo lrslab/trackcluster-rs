@@ -117,6 +117,7 @@ fn flow_runs_end_to_end_and_matches_goldens() {
     for suffix in [
         ".mod_join_qc.tsv",
         ".mod_site_join_qc.tsv",
+        ".mod_excluded_reads.tsv",
         ".isoform_mod_sites.tsv",
         ".isoform_mod_design.tsv",
         ".isoform_mod_contrasts.tsv",
@@ -202,6 +203,7 @@ fn flow_runs_end_to_end_and_matches_goldens() {
     for suffix in [
         ".mod_join_qc.tsv",
         ".mod_site_join_qc.tsv",
+        ".mod_excluded_reads.tsv",
         ".isoform_mod_sites.tsv",
         ".isoform_mod_design.tsv",
         ".isoform_mod_contrasts.tsv",
@@ -352,10 +354,35 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
     assert!(join.contains("\tS1\t1\t1\t1\t1\t1\t1\t1\t1\t0\t"), "{join}");
     let sites = fs::read_to_string(out_dir.join("pooled.isoform_mod_sites.tsv")).unwrap();
     assert!(sites.contains("\tchr1\t125\t+\tA+a\t"), "{sites}");
-    assert!(
-        sites.contains("\texploratory\t1\tNA\tNA\t1\tNA\t1\tNA\t1\t0\t0\t1\t0.9\t"),
-        "{sites}"
-    );
+    // read_trunc consists of the last two exons common to ref_a and ref_b.
+    // It joins the abundance mapping and stays in the sensitivity estimate, but
+    // cannot supply a callable molecule for an isoform-specific comparison.
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .from_reader(sites.as_bytes());
+    let rows = reader
+        .deserialize::<std::collections::HashMap<String, String>>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row["n_callable"] == "0" && row["mod_fraction"] == "NA"));
+    let assigned = rows
+        .iter()
+        .find(|row| row["n_excluded_assigned"] == "1")
+        .unwrap();
+    assert_eq!(assigned["assignment_basis"], "flow_bed");
+    assert_eq!(assigned["n_shared_callable"], "1");
+    assert_eq!(assigned["all_assigned_mod_fraction"], "1");
+    assert_eq!(assigned["eligibility_reason"], "unresolved_assignment");
+    // Even the model receiving zero expression reads is an equally good fit.
+    assert!(rows.iter().all(|r| r["n_tied_covering"] == "NA"
+        && r["n_tied_callable"] == "1"
+        && r["n_tied_modified"] == "1"
+        && r["sensitivity_low"] == "NA"
+        && r["sensitivity_high"] == "NA"
+        && r["eligibility_reason"] == "unresolved_assignment"));
     assert!(out_dir.join("pooled.isoform_mod_design.tsv").exists());
     assert!(!out_dir.join("pooled.isoform_mod_contrasts.tsv").exists());
     assert!(out_dir.join("pooled_read_to_isoform.unique.tsv").exists());

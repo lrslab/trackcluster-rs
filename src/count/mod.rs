@@ -9,7 +9,10 @@ use crate::model::{Coord, Interval, Strand, Transcript};
 
 /// Quantify every input read against a fixed isoform catalog without discovery.
 pub mod catalog;
+pub(crate) mod evidence;
+pub(crate) mod guided;
 pub mod multi;
+pub(crate) mod reassign;
 
 pub const DEFAULT_UNIQUE_ASSIGNMENT_JUNCTION_OFFSET: u32 = 15;
 
@@ -385,7 +388,7 @@ fn transcript_exon_len(tx: &Transcript) -> u64 {
 }
 
 /// Compare biological exons while keeping the BED blocks of the input catalog intact.
-fn assignment_catalog(isoforms: &[Transcript]) -> Cow<'_, [Transcript]> {
+pub(crate) fn assignment_catalog(isoforms: &[Transcript]) -> Cow<'_, [Transcript]> {
     if !isoforms.iter().any(Transcript::has_abutting_exons) {
         return Cow::Borrowed(isoforms);
     }
@@ -517,10 +520,18 @@ fn lower_bound_introns_by_start(introns: &[Interval], start: Coord) -> usize {
     left
 }
 
-fn retained_regions_by_isoform(isoforms: &[Transcript]) -> Vec<Vec<Interval>> {
+pub(crate) fn retained_regions_by_isoform(isoforms: &[Transcript]) -> Vec<Vec<Interval>> {
+    retained_regions_for(isoforms, 0..isoforms.len())
+}
+
+fn retained_regions_for(
+    isoforms: &[Transcript],
+    included: impl IntoIterator<Item = usize>,
+) -> Vec<Vec<Interval>> {
     let mut out = vec![Vec::new(); isoforms.len()];
     let mut domains: HashMap<CatalogKey, Vec<usize>> = HashMap::new();
-    for (isoform_idx, isoform) in isoforms.iter().enumerate() {
+    for isoform_idx in included {
+        let isoform = &isoforms[isoform_idx];
         domains
             .entry(CatalogKey::new(
                 gene_name(isoform),
@@ -1169,11 +1180,15 @@ struct ReadFits<'a> {
     fits: Vec<Fit>,
 }
 
+impl<'a> ReadFits<'a> {
+    fn sample(&self) -> Option<&'a str> {
+        crate::sample::split_tagged_read_name(self.id).map(|(sample, _)| sample)
+    }
+}
+
 /// A fixed pseudo-random number for a read ID (FNV-1a with a final mix).
 ///
-/// Interchangeable reads are dealt out in this order. Read IDs often sort by sample, so
-/// dealing them out in name order would give the first sample the first isoform in
-/// every small group of reads.
+/// Interchangeable reads are dealt out in this order within each sample.
 fn read_order_key(read_id: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for &byte in read_id.as_bytes() {
@@ -1193,10 +1208,12 @@ fn read_order_key(read_id: &str) -> u64 {
 /// by any read. Dividing reads between them would spread single reads over isoforms
 /// with no evidence for more than one, so one of them stands for the group: the one
 /// most of those reads were clustered with (`originally_mapped`), then the one with
-/// the nearest ends, then the smaller ID. Every other isoform stands for itself.
+/// the nearest ends, then the first along the transcript. Every other isoform
+/// stands for itself.
 fn indistinguishable_isoforms(
     reads: &[ReadFits<'_>],
     isoforms: &[Transcript],
+    place: &[usize],
     originally_mapped: &impl Fn(&str, &str) -> bool,
 ) -> Vec<usize> {
     let mut classes: BTreeMap<&[Fit], Vec<usize>> = BTreeMap::new();
@@ -1256,7 +1273,7 @@ fn indistinguishable_isoforms(
                 clustered_with(b)
                     .cmp(&clustered_with(a))
                     .then_with(|| end_distance(a).cmp(&end_distance(b)))
-                    .then_with(|| isoforms[a].name.cmp(&isoforms[b].name))
+                    .then_with(|| place[a].cmp(&place[b]))
             })
             .expect("a group has members");
         for isoform in group {
@@ -1291,9 +1308,10 @@ fn indistinguishable_isoforms(
 fn share_reads(
     reads: &[ReadFits<'_>],
     isoforms: &[Transcript],
+    place: &[usize],
     originally_mapped: impl Fn(&str, &str) -> bool,
 ) -> Vec<usize> {
-    let stands_for = indistinguishable_isoforms(reads, isoforms, &originally_mapped);
+    let stands_for = indistinguishable_isoforms(reads, isoforms, place, &originally_mapped);
     let fits_by_read: Vec<Vec<Fit>> = reads
         .iter()
         .map(|read| {
@@ -1393,7 +1411,6 @@ fn share_reads(
         let first = reads[order[0]].id;
         (read_order_key(first), first)
     });
-    let place = places_along_the_transcript(isoforms);
     // What every isoform has been dealt short of its share in the classes so far.
     let mut owed = vec![0.0f64; isoforms.len()];
     for (fits, order) in &shared {
@@ -1659,6 +1676,8 @@ pub fn select_unique_best_read_to_isoform_with_options(
 /// considered. Each one is assigned to its closest compatible isoform, drawn from the
 /// isoforms it was clustered with and from the rest of its gene's catalog. A read that is
 /// compatible with no isoform is returned in `unplaced_reads` instead of being counted.
+/// When all molecule IDs are sample-tagged, each sample has its own abundance fit,
+/// representative isoforms and rounding. The candidate catalog is still shared.
 pub fn select_unique_assignments(
     reads: &[Transcript],
     isoforms: &[Transcript],
@@ -1681,11 +1700,33 @@ pub(crate) fn select_unique_assignments_for_mode(
     options: UniqueAssignmentOptions,
     cluster_mode: ClusterMode,
 ) -> anyhow::Result<UniqueSelection> {
-    let joined_reads = joined_read_blocks(reads);
-    let reads_by_name = read_structures_by_name(reads, &joined_reads)?;
-    let catalog = assignment_catalog(isoforms);
-    let isoforms = catalog.as_ref();
+    select_with_evidence(
+        reads,
+        isoforms,
+        read_to_isoform,
+        options,
+        cluster_mode,
+        None,
+    )
+}
 
+/// The common structural decision before expression allocation. The BAM
+/// recheck must see every equally good match, irrespective of abundance.
+struct RankedFits<'a> {
+    assigned_reads: Vec<ReadFits<'a>>,
+    unplaced_reads: Vec<UnplacedRead>,
+    seen_pairs: HashSet<(&'a str, &'a str)>,
+}
+
+fn rank_fits<'a>(
+    reads: &'a [Transcript],
+    joined_reads: &'a HashMap<usize, Transcript>,
+    isoforms: &'a [Transcript],
+    read_to_isoform: &'a [(String, String)],
+    options: UniqueAssignmentOptions,
+    cluster_mode: ClusterMode,
+) -> anyhow::Result<RankedFits<'a>> {
+    let reads_by_name = read_structures_by_name(reads, joined_reads)?;
     let mut isoforms_by_name: HashMap<&str, usize> = HashMap::with_capacity(isoforms.len());
     for (isoform_idx, isoform) in isoforms.iter().enumerate() {
         if let Some(previous_idx) = isoforms_by_name.insert(isoform.name.as_str(), isoform_idx) {
@@ -1920,9 +1961,90 @@ provide the matching --reads/manifest reads BED"
         });
     }
 
-    let chosen = share_reads(&assigned_reads, isoforms, |read_id, isoform_id| {
-        seen_pairs.contains(&(read_id, isoform_id))
-    });
+    Ok(RankedFits {
+        assigned_reads,
+        unplaced_reads,
+        seen_pairs,
+    })
+}
+
+/// Return catalog indices for each assigned read without fitting abundances.
+/// Abutting exons are already joined in the modification catalog and BAMs.
+pub(crate) fn best_fit_indices(
+    reads: &[Transcript],
+    isoforms: &[Transcript],
+    pairs: &[(String, String)],
+) -> anyhow::Result<HashMap<String, Vec<usize>>> {
+    let joined = joined_read_blocks(reads);
+    let ranked = rank_fits(
+        reads,
+        &joined,
+        isoforms,
+        pairs,
+        UniqueAssignmentOptions::default(),
+        ClusterMode::Clusterj,
+    )?;
+    Ok(ranked
+        .assigned_reads
+        .into_iter()
+        .map(|read| {
+            (
+                read.id.to_owned(),
+                read.fits.into_iter().map(|f| f.isoform).collect(),
+            )
+        })
+        .chain(
+            ranked
+                .unplaced_reads
+                .into_iter()
+                .map(|r| (r.read_id, Vec::new())),
+        )
+        .collect())
+}
+
+pub(crate) fn select_with_evidence(
+    reads: &[Transcript],
+    isoforms: &[Transcript],
+    read_to_isoform: &[(String, String)],
+    options: UniqueAssignmentOptions,
+    cluster_mode: ClusterMode,
+    evidence: Option<&mut evidence::EvidenceWriter<'_>>,
+) -> anyhow::Result<UniqueSelection> {
+    let joined_reads = joined_read_blocks(reads);
+    let catalog = assignment_catalog(isoforms);
+    let isoforms = catalog.as_ref();
+    let RankedFits {
+        assigned_reads,
+        unplaced_reads,
+        seen_pairs,
+    } = rank_fits(
+        reads,
+        &joined_reads,
+        isoforms,
+        read_to_isoform,
+        options,
+        cluster_mode,
+    )?;
+
+    // The read-ID order places each <sample>:: prefix in one contiguous run. Split
+    // *before* identifying indistinguishable isoforms and solving the abundances.
+    // Otherwise adding a second sample can give the first one an unexpressed isoform.
+    let tagged = assigned_reads.iter().all(|read| read.sample().is_some());
+    let place = places_along_the_transcript(isoforms);
+    let mut chosen = Vec::with_capacity(assigned_reads.len());
+    for group in assigned_reads.chunk_by(|a, b| !tagged || a.sample() == b.sample()) {
+        chosen.extend(share_reads(
+            group,
+            isoforms,
+            &place,
+            |read_id, isoform_id| seen_pairs.contains(&(read_id, isoform_id)),
+        ));
+    }
+    if let Some(writer) = evidence {
+        for (read, &selected) in assigned_reads.iter().zip(&chosen) {
+            writer.record(read, selected, isoforms)?;
+        }
+    }
     let unique_pairs: Vec<(String, String)> = assigned_reads
         .iter()
         .zip(chosen)
@@ -1991,7 +2113,7 @@ pub fn write_shared_reads_tsv_to_writer<W: std::io::Write>(
     let mut tsv = csv::WriterBuilder::new()
         .delimiter(b'\t')
         .from_writer(writer);
-    tsv.write_record(["read_id", "gene", "isoform_id", "isoforms_fit"])?;
+    tsv.write_record(evidence::SHARED_HEADER)?;
     for read in shared_reads {
         tsv.write_record([
             read.read_id.as_str(),
@@ -2157,6 +2279,7 @@ unique_assignment_three_prime_offset\t{three_prime_offset}\n\
 three_prime_end_tolerance\tunique_assignment_three_prime_offset\n\
 five_prime_end_tolerance\tunique_assignment_junction_offset\n\
 reads_fitting_several_isoforms\tshared_in_proportion_to_isoform_abundance\n\
+abundance_scope\tper_sample_for_tagged_reads\n\
 complete_read_weight\t{COMPLETE_READ_WEIGHT}\n\
 sl_evidence_sw_score\t{sl_evidence}\n"
     )
@@ -4504,6 +4627,39 @@ mod tests {
         for strand in [Strand::Plus, Strand::Minus] {
             for names in [["incl", "skip"], ["second", "first"]] {
                 assert_eq!(dealt(strand, names), expected, "{strand:?} {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn indistinguishable_models_use_the_same_representative_on_both_strands() {
+        // No read in sample S reaches the alternative middle exons. Its only
+        // read has equal membership and end distances, even if IDs are swapped.
+        for strand in [Strand::Plus, Strand::Minus] {
+            for names in [["a", "b"], ["b", "a"]] {
+                let isoforms = [
+                    read(
+                        names[0],
+                        strand,
+                        &on_strand(strand, &[(100, 200), (300, 400), (500, 600)]),
+                    ),
+                    read(
+                        names[1],
+                        strand,
+                        &on_strand(strand, &[(100, 200), (500, 600)]),
+                    ),
+                ];
+                let reads = [read("S::tail", strand, &on_strand(strand, &[(520, 600)]))];
+                let pairs = names.map(|id| ("S::tail".to_owned(), id.to_owned()));
+                let selected = select_unique_assignments(
+                    &reads,
+                    &isoforms,
+                    &pairs,
+                    UniqueAssignmentOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(selected.shared_reads.len(), 1);
+                assert_eq!(selected.read_to_isoform, [pairs[0].clone()]);
             }
         }
     }

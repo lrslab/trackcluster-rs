@@ -1,6 +1,6 @@
 [package]
 name = "trackcluster-rs"
-version = "0.4.1"
+version = "0.5.0-rc.5"
 edition = "2021"
 rust-version = "1.90"
 autobins = false
@@ -17,6 +17,7 @@ categories = ["science", "command-line-utilities"]
 exclude = [
     "out/**",
     "output/**",
+    "outputs/**",
     "rust-toolchain.toml",
     "todo*.md",
     "docs/PUBLISH.md",
@@ -43,6 +44,8 @@ thiserror = "2.0.11"
 
 [features]
 index-binned = []
+# Experimental native clustering rule. Does not change counting or filtering.
+protect-supported-subchains = []
 
 [dev-dependencies]
 proptest = "1.6.0"

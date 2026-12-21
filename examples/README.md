@@ -33,8 +33,13 @@ trackcluster flow-gene \
   --mod-analysis-threshold a1=0.5
 ```
 
-The assigned isoform `ref_a` has count 1. Its chr1:125:+ site has one callable,
-modified molecule and modification fraction 1. The unrelated chr1:500:+ record
+Expression assigns `read_trunc` to `ref_a` for a count of 1. Both models fit
+its aligned exons equally well. At `chr1:125:+`, `ref_a` therefore has
+`n_shared_callable=1`, `all_assigned_mod_fraction=1`, `n_callable=0`,
+`mod_fraction=NA` and `eligibility_reason=unresolved_assignment`. The read
+appears in `gene.mod_excluded_reads.tsv`. Both models report
+`n_tied_callable=1` for the same molecule, even though expression assigns
+it only to `ref_a`. The unrelated chr1:500:+ record
 appears in `gene.mod_region_filter.tsv` as an out-of-scope observation. This is
 a synthetic exploratory example, without coverage BAM or a strict-profile
 claim. `gene.mod.current.json` identifies the complete modification generation.

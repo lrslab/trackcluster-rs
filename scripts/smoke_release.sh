@@ -19,6 +19,9 @@ test "$("$bin_dir/clusterj_batch" --version)" = "clusterj-batch $version"
 "$trackcluster" --help > "$work_dir/trackcluster-help.txt"
 "$bin_dir/clusterj_batch" --help > "$work_dir/clusterj-batch-help.txt"
 grep -F 'polya-aggregate' "$work_dir/trackcluster-help.txt"
+for command in filter-isoforms rank-isoforms refine-isoforms refine-guided; do
+  "$trackcluster" "$command" --help > "$work_dir/$command-help.txt"
+done
 
 "$trackcluster" validate-bed --input "$asset_root/examples/minimal.bed"
 "$trackcluster" gff2bigg \
@@ -28,6 +31,13 @@ grep -F 'polya-aggregate' "$work_dir/trackcluster-help.txt"
 "$trackcluster" flow \
   --reads "$asset_root/examples/reads.bed" --reference "$asset_root/examples/ref.bed" \
   --output-root "$work_dir/single" --prefix sample --threads 1 --heartbeat-seconds 0
+"$trackcluster" refine-guided \
+  --reads "$asset_root/examples/reads.bed" \
+  --models "$work_dir/single/sample_isoform.bed" \
+  --assignments "$work_dir/single/sample_read_to_isoform.unique.tsv" \
+  --out-dir "$work_dir/refined"
+test -s "$work_dir/refined/counts.csv"
+test -s "$work_dir/refined/run.json"
 "$trackcluster" flow \
   --manifest "$asset_root/examples/samples.tsv" --reference "$asset_root/examples/ref.bed" \
   --output-root "$work_dir/pooled" --prefix pooled --threads 1 --heartbeat-seconds 0
@@ -129,11 +139,25 @@ assert rows("gene_rna004/gene_isoform_count.csv", ",") == gene_counts
 gene_sites = {row["isoform_id"]: row for row in rows("gene/gene.isoform_mod_sites.tsv")}
 assert set(gene_sites) == {"ref_a", "ref_b"}
 assert gene_sites["ref_a"]["pos0"] == "125"
-assert gene_sites["ref_a"]["n_callable"] == "1"
-assert gene_sites["ref_a"]["n_modified"] == "1"
-assert gene_sites["ref_a"]["mod_fraction"] == "1"
+assert gene_sites["ref_a"]["assignment_basis"] == "flow_bed"
+assert gene_sites["ref_a"]["n_callable"] == "0"
+assert gene_sites["ref_a"]["n_modified"] == "0"
+assert gene_sites["ref_a"]["mod_fraction"] == "NA"
+assert gene_sites["ref_a"]["eligibility_reason"] == "unresolved_assignment"
+assert gene_sites["ref_a"]["n_shared_callable"] == "1"
+assert gene_sites["ref_a"]["n_excluded_modified"] == "1"
+assert gene_sites["ref_a"]["all_assigned_mod_fraction"] == "1"
+assert rows("gene/gene.mod_excluded_reads.tsv") == [
+    {"assay_id": "a1", "sample": "S1", "read_id": "S1::read_trunc", "reason": "shared"}
+]
+evidence = rows("gene/gene_assignment_evidence.tsv")
+assert len(evidence) == 1 and json.loads(evidence[0]["other_best_isoforms"]) == ["ref_b"]
 assert gene_sites["ref_b"]["n_assigned"] == "0"
 assert gene_sites["ref_b"]["mod_fraction"] == "NA"
+for row in gene_sites.values():
+    assert row["n_tied_callable"] == "1"
+    assert row["eligibility_reason"] == "unresolved_assignment"
+    assert row["sensitivity_low"] == row["sensitivity_high"] == "NA"
 gene_filter = rows("gene/gene.mod_region_filter.tsv")[0]
 assert gene_filter["source_rows"] == "2"
 assert gene_filter["in_scope_rows"] == "1"

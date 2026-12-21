@@ -612,6 +612,18 @@ pub(crate) fn prepare(
         opts.output_root
             .join(format!("{}_rejected_reads.tsv", opts.prefix)),
     ));
+    // There is no competing gene in this reference. Replace any earlier full-flow
+    // tie report at the same prefix, including for a later count-only replay.
+    let ties = staging.0.join("gene_id_ties.tsv");
+    crate::count::evidence::tie_writer(File::create(&ties)?)?.flush()?;
+    publications.push((
+        ties,
+        opts.output_root.join(format!(
+            "{}{}",
+            opts.prefix,
+            crate::count::evidence::GENE_TIES_SUFFIX
+        )),
+    ));
     let normalized_reference = artifact_at_destination(&publications[0])?;
     let selected_reads = artifact_at_destination(
         publications

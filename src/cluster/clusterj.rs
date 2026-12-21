@@ -26,6 +26,9 @@ struct Track {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TerminalClusterSupport {
+    /// Frozen before any membership transfer. Never inferred from assigned counts.
+    #[cfg(feature = "protect-supported-subchains")]
+    supported_suffix: bool,
     /// The centre of the 3' site at which this track ends ([`ends::end_sites`]): where
     /// most of the reads with its splice chain that end around it end. `None` for a
     /// reference, for a track without introns, and for a read that ends at no site.
@@ -1134,6 +1137,8 @@ fn freeze_terminal_cluster_support(
     {
         let sl_evidence = is_sl_supported_read(track, sw_score);
         track.terminal_support = TerminalClusterSupport {
+            #[cfg(feature = "protect-supported-subchains")]
+            supported_suffix: false,
             three_prime_site,
             five_prime_site,
             protected_five_prime: five_prime_site
@@ -1444,6 +1449,14 @@ impl MergeContext<'_> {
             };
             kind
         };
+
+        #[cfg(feature = "protect-supported-subchains")]
+        if kind == MergeKind::FivePrimeTruncation
+            && self.tracks[source_idx].terminal_support.supported_suffix
+            && self.tracks[target_idx].is_read()
+        {
+            return false;
+        }
 
         if kind == MergeKind::FivePrimeTruncation
             && self
@@ -2627,6 +2640,10 @@ fn merge_frozen_tracks(
     }
 }
 
+#[cfg(feature = "protect-supported-subchains")]
+#[path = "supported_suffix.rs"]
+mod supported_suffix;
+
 /// Make isoforms of the tracks of one corrected locus.
 ///
 /// Spliced reads are merged first, and the isoforms they make are given their ends
@@ -2655,6 +2672,16 @@ fn cluster_locus(
     introns: &IntronSupport,
 ) -> Vec<Track> {
     freeze_terminal_cluster_support(&mut tracks, sw_score, sl_options, three_prime_options);
+    #[cfg(feature = "protect-supported-subchains")]
+    supported_suffix::freeze(
+        &mut tracks,
+        original_reads,
+        sl_options.five_prime_cluster_offset,
+        three_prime_options.three_prime_cluster_offset,
+        three_prime_options
+            .min_three_prime_cluster_support
+            .max(introns.independent_support() as usize),
+    );
     let merge = |tracks: Vec<Track>| {
         merge_frozen_tracks(
             tracks,
@@ -3634,6 +3661,132 @@ mod tests {
     use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
 
     use super::*;
+
+    // Strong, compact raw chain behind a much weaker 5' extension. Test the
+    // actual merge and memberships rather than just the count predicate.
+    #[test]
+    fn supported_suffix_keeps_two_chains_only_when_enabled() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            for batch in [0, 4] {
+                let orient = |x: &[(u32, u32)]| -> Vec<(u32, u32)> {
+                    if strand == Strand::Plus {
+                        x.to_vec()
+                    } else {
+                        x.iter().rev().map(|&(a, b)| (1000 - b, 1000 - a)).collect()
+                    }
+                };
+                let short = orient(&[(296, 400), (500, 600), (700, 800)]);
+                let long = orient(&[(100, 107), (300, 400), (500, 600), (700, 800)]);
+                let mut originals: Vec<_> = (0..55)
+                    .map(|i| {
+                        let mut exons = if i < 50 { short.clone() } else { long.clone() };
+                        // Several distinct spans force merging across batches.
+                        if strand == Strand::Plus {
+                            exons.last_mut().unwrap().1 -= i % 7;
+                        } else {
+                            exons[0].0 += i % 7;
+                        }
+                        make_tx(&format!("r{i}"), strand, &exons, "nanopore_read", 1)
+                    })
+                    .collect();
+                if batch > 0 {
+                    originals.reverse();
+                }
+                let raw: Vec<_> = originals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| Track::read(t.clone(), i))
+                    .collect();
+                let shapes = read_shapes(&raw);
+                let introns = intron_support(&raw, 5);
+                let mut outside = HashSet::new();
+                let keep = cluster_locus(
+                    raw,
+                    &originals,
+                    &mut outside,
+                    &shapes,
+                    DEFAULT_SW_SCORE,
+                    batch,
+                    100,
+                    SlMergeOptions::default(),
+                    ThreePrimeMergeOptions::default(),
+                    10,
+                    &introns,
+                );
+                assert!(outside.is_empty());
+                let mut by_size = HashMap::new();
+                for track in &keep {
+                    for r in &track.subreads {
+                        if cfg!(feature = "protect-supported-subchains") {
+                            assert_eq!(originals[r.index].introns(), track.tx.introns());
+                        }
+                    }
+                    *by_size.entry(track.tx.exons.len()).or_insert(0usize) += track.subreads.len();
+                }
+                if cfg!(feature = "protect-supported-subchains") {
+                    assert_eq!(by_size, HashMap::from([(3, 50), (4, 5)]));
+                } else {
+                    assert_eq!(by_size, HashMap::from([(4, 55)]));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "protect-supported-subchains")]
+    #[test]
+    fn supported_suffix_rejects_correction_only_votes_and_pools_containers() {
+        let a = make_tx(
+            "a",
+            Strand::Plus,
+            &[(296, 400), (500, 600)],
+            "nanopore_read",
+            1,
+        );
+        let b = make_tx(
+            "b",
+            Strand::Plus,
+            &[(100, 107), (300, 400), (500, 600)],
+            "nanopore_read",
+            1,
+        );
+        let c = make_tx(
+            "c",
+            Strand::Plus,
+            &[(110, 123), (300, 400), (500, 600)],
+            "nanopore_read",
+            1,
+        );
+        let different = make_tx(
+            "d",
+            Strand::Plus,
+            &[(296, 402), (500, 600)],
+            "nanopore_read",
+            1,
+        );
+        let ok = |n: usize, corrected: usize, second: bool, reference: bool| {
+            let mut originals = vec![a.clone(); n];
+            let mut raw: Vec<_> = (0..n).map(|i| Track::read(a.clone(), i)).collect();
+            for orig in originals.iter_mut().take(corrected) {
+                *orig = different.clone();
+            }
+            raw.push(Track::read(b.clone(), originals.len()));
+            originals.push(b.clone());
+            if second {
+                raw.push(Track::read(c.clone(), originals.len()));
+                originals.push(c.clone());
+            }
+            if reference {
+                raw.push(Track::reference(c.clone()));
+            }
+            supported_suffix::freeze(&mut raw, &originals, 15, 10, 5);
+            raw[0].terminal_support.supported_suffix
+        };
+        assert!(ok(10, 0, false, false));
+        assert!(!ok(10, 1, false, false));
+        assert!(!ok(10, 0, true, false));
+        assert!(ok(20, 0, true, false));
+        assert!(!ok(100, 0, false, true));
+    }
 
     #[test]
     fn name2_coverage_sum_is_independent_of_hash_iteration_order() {

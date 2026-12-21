@@ -30,6 +30,9 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
 pub(crate) struct GenerationOptions {
     pub(crate) analysis_thresholds: BTreeMap<String, f64>,
     pub(crate) eligibility_profile: String,
+    /// Absent in generations created before molecule-level assignment filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) assignment_policy: Option<String>,
     pub(crate) min_covering: u64,
     pub(crate) min_callable: u64,
     pub(crate) min_candidate_rate: f64,
@@ -59,6 +62,7 @@ impl GenerationOptions {
         Self {
             analysis_thresholds,
             eligibility_profile: eligibility_profile.to_string(),
+            assignment_policy: Some(super::evidence::POLICY.to_owned()),
             min_covering,
             min_callable,
             min_candidate_rate,
@@ -79,6 +83,7 @@ pub(crate) struct GenerationPaths {
     pub(crate) directory: PathBuf,
     pub(crate) join_qc: PathBuf,
     pub(crate) site_join_qc: PathBuf,
+    pub(crate) excluded_reads: PathBuf,
     pub(crate) sites: PathBuf,
     pub(crate) design: PathBuf,
     pub(crate) contrasts: PathBuf,
@@ -210,6 +215,7 @@ pub(crate) fn begin(prefix: &Path) -> anyhow::Result<GenerationPaths> {
                     run_id,
                     join_qc: directory.join("mod_join_qc.tsv"),
                     site_join_qc: directory.join("mod_site_join_qc.tsv"),
+                    excluded_reads: directory.join("mod_excluded_reads.tsv"),
                     sites: directory.join("isoform_mod_sites.tsv"),
                     design: directory.join("isoform_mod_design.tsv"),
                     contrasts: directory.join("isoform_mod_contrasts.tsv"),
@@ -237,6 +243,7 @@ pub(crate) fn collect_inputs(
     sample_manifest: &Path,
     isoforms: &Path,
     read_to_isoform: &Path,
+    assignment_evidence: &Path,
     mod_manifest: &Path,
     reference_fasta: Option<&Path>,
     contrasts: Option<&Path>,
@@ -245,6 +252,7 @@ pub(crate) fn collect_inputs(
         InputArtifact::from_file("sample_manifest", sample_manifest)?,
         InputArtifact::from_file("isoform_bed", isoforms)?,
         InputArtifact::from_file("read_to_isoform", read_to_isoform)?,
+        InputArtifact::from_file("assignment_evidence", assignment_evidence)?,
         InputArtifact::from_file("mod_manifest", mod_manifest)?,
     ];
     if let Some(reference) = reference_fasta {
@@ -297,7 +305,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     })
 }
 
-fn flat_outputs(prefix: &Path) -> [(PathBuf, &'static str); 6] {
+fn flat_outputs(prefix: &Path) -> [(PathBuf, &'static str); 7] {
     [
         (append_suffix(prefix, ".mod_join_qc.tsv"), "mod_join_qc"),
         (
@@ -307,6 +315,10 @@ fn flat_outputs(prefix: &Path) -> [(PathBuf, &'static str); 6] {
         (
             append_suffix(prefix, ".mod_site_join_qc.tsv"),
             "mod_site_join_qc",
+        ),
+        (
+            append_suffix(prefix, ".mod_excluded_reads.tsv"),
+            "mod_excluded_reads",
         ),
         (
             append_suffix(prefix, ".isoform_mod_sites.tsv"),
@@ -347,6 +359,7 @@ pub(crate) fn publish(
     let mut outputs = vec![
         GenerationOutput::from_file("mod_join_qc", &paths.join_qc)?,
         GenerationOutput::from_file("mod_site_join_qc", &paths.site_join_qc)?,
+        GenerationOutput::from_file("mod_excluded_reads", &paths.excluded_reads)?,
         GenerationOutput::from_file("isoform_mod_sites", &paths.sites)?,
         GenerationOutput::from_file("isoform_mod_design", &paths.design)?,
     ];
@@ -379,6 +392,7 @@ pub(crate) fn publish(
         ("mod_join_qc", paths.join_qc.as_path()),
         ("mod_region_filter", paths.region_filter.as_path()),
         ("mod_site_join_qc", paths.site_join_qc.as_path()),
+        ("mod_excluded_reads", paths.excluded_reads.as_path()),
         ("isoform_mod_sites", paths.sites.as_path()),
         ("isoform_mod_design", paths.design.as_path()),
         ("isoform_mod_contrasts", paths.contrasts.as_path()),
@@ -479,7 +493,14 @@ pub(crate) fn validate_current_flat(path: &Path, suffix: &str, role: &str) -> an
     for (input_role, input_suffix) in [
         ("isoform_bed", "_isoform.bed"),
         ("read_to_isoform", "_read_to_isoform.unique.tsv"),
+        (
+            "assignment_evidence",
+            crate::count::evidence::EVIDENCE_SUFFIX,
+        ),
     ] {
+        if input_role == "assignment_evidence" && manifest.options.assignment_policy.is_none() {
+            continue; // Generations before the evidence table was introduced.
+        }
         let recorded = manifest
             .inputs
             .iter()
@@ -592,6 +613,7 @@ mod tests {
         for output in [
             &paths.join_qc,
             &paths.site_join_qc,
+            &paths.excluded_reads,
             &paths.sites,
             &paths.design,
         ] {

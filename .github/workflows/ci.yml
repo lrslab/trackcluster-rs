@@ -30,6 +30,14 @@ jobs:
             exit 1
           fi
       - run: cargo test --locked --all --all-features
+      - name: Check the default short-chain merge policy
+        run: cargo test --locked --lib supported_suffix_keeps_two_chains_only_when_enabled
+      - name: Check the standalone long-intron tool
+        run: |
+          manifest=tools/long-introns/Cargo.toml
+          cargo fmt --manifest-path "$manifest" --all -- --check
+          cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+          cargo test --manifest-path "$manifest" --locked
       - run: cargo bench --locked --all-features --no-run
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
       - run: cargo package --locked

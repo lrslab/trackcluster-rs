@@ -21,6 +21,10 @@ pub(crate) struct ToolIdentity {
     pub git_commit: String,
     #[serde(default = "legacy_source_fingerprint")]
     pub source_fingerprint: String,
+    // The same commit can produce different native catalogs under this feature.
+    // Legacy manifests and the default build both mean disabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protect_supported_subchains: bool,
 }
 
 fn legacy_source_fingerprint() -> String {
@@ -30,6 +34,7 @@ fn legacy_source_fingerprint() -> String {
 impl ToolIdentity {
     pub(crate) fn current() -> Self {
         Self {
+            protect_supported_subchains: cfg!(feature = "protect-supported-subchains"),
             package_name: env!("CARGO_PKG_NAME").to_owned(),
             package_version: env!("CARGO_PKG_VERSION").to_owned(),
             git_commit: option_env!("TRACKCLUSTER_GIT_COMMIT")
@@ -755,6 +760,26 @@ mod tests {
         path
     }
 
+    #[test]
+    fn subchain_feature_is_recorded_and_legacy_manifests_mean_disabled() {
+        let current = ToolIdentity::current();
+        let mut identity = serde_json::to_value(&current).unwrap();
+        assert_eq!(
+            identity.get("protect_supported_subchains").is_some(),
+            cfg!(feature = "protect-supported-subchains")
+        );
+        identity
+            .as_object_mut()
+            .unwrap()
+            .remove("protect_supported_subchains");
+        let legacy: ToolIdentity = serde_json::from_value(identity).unwrap();
+        assert!(!legacy.protect_supported_subchains);
+        assert_eq!(
+            legacy == current,
+            !cfg!(feature = "protect-supported-subchains")
+        );
+    }
+
     fn request(root: &Path) -> RunRequest {
         let reads = root.join("reads.bed");
         let reference = root.join("reference.bed");
@@ -956,6 +981,13 @@ mod tests {
 
         let mut changed = request.clone();
         changed.tool.package_version = "999.0.0".to_owned();
+        assert_eq!(
+            assess_cache(&manifest, &changed, &specs).reason(),
+            "tool_version_changed"
+        );
+
+        let mut changed = request.clone();
+        changed.tool.protect_supported_subchains = !changed.tool.protect_supported_subchains;
         assert_eq!(
             assess_cache(&manifest, &changed, &specs).reason(),
             "tool_version_changed"

@@ -215,6 +215,28 @@ published last as the conversion commit point; they are not a single
 multi-file transaction. On success, stderr reports written transcripts,
 rejected source records, and quarantined transcript models.
 
+### `trackcluster rank-isoforms`
+
+Rank multi-exon chains absent from the original guide for one
+direct RNA library. Provide `--isoform`, `--counts`, `--reference`, `--genome`,
+`--bam`, `--profile incomplete|complete` and `--out`. Optional `--review-bed`
+exports one representative per chain in the high-recall tier. Use `--top-k K`
+with that option for a fixed budget. `--features` exports all numeric inputs.
+Use `--core-bed FILE` for the smaller shortlist calibrated for support by both
+assays. Its scope is independent of `--top-k`. The default candidates come
+from positive-count models. Adding `--rescue-bed FILE` also nominates
+previously unreported whole chains directly from eligible BAM records.
+The TSV flags their origin. The recovery BED contains every such nomination
+and the original counts remain unchanged.
+
+The ranked TSV always includes the full candidate set. Priority-v3 reports
+the order within a tier separately from the retention criterion. It appends
+nine fields after `core`, including `caution` and `terminal3`, and extends `--features` from
+51 to 60 columns. Read by header name. A call such as `--review-bed top.bed
+--top-k 1000` selects the first 1,000 rows if available, even when the review
+tier is a different size. For the profile choices, evidence rules and model
+limitations, see [Ranking](RANKING.md).
+
 ### `trackcluster export`
 
 Export a strict BED12/bigGenePred transcript catalog to one or more
@@ -296,7 +318,7 @@ Key flags:
   enabled; requires `--find-novel-genes`. The threshold applies to distinct
   deduplicated molecules in a merged locus and to discovered isoforms used for
   same-strand exclusion. Junction correction has its own support threshold.
-- `--assignment-mode`: final counting mode, `unique` (default) or `fractional`; flow unique mode expands candidates within each gene folder, keeps the isoforms a read fits best by splice sites and 3' end (including retained 3' early-stop isoforms), and shares reads that fit several isoforms equally well in proportion to isoform abundance; see [how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen). Preparation gives each molecule to exactly one gene, so `.unique.tsv` holds one row per molecule across the whole run and can feed poly(A) and modification aggregation directly. Gene folders assembled by hand that place one read under two genes are rejected in unique mode. A clustered read that is compatible with no isoform is not counted; it is listed with a reason in `<prefix>_unassigned_reads.tsv`.
+- `--assignment-mode`: final counting mode, `unique` (default) or `fractional`; flow unique mode expands candidates within each gene folder, keeps the isoforms a read fits best by splice sites and 3' end (including retained 3' early-stop isoforms), and shares reads that fit several isoforms equally well in proportion to isoform abundance; see [how a read's isoform is chosen](PIPELINE.md#how-a-reads-isoform-is-chosen). Preparation gives each molecule to exactly one gene, so `.unique.tsv` holds one row per molecule. For tagged reads each sample has its own abundance fit and rounding. Modification aggregation also uses `<prefix>_assignment_evidence.tsv` to filter unresolved molecules. Gene folders assembled by hand that place one read under two genes are rejected in unique mode. A clustered read that is compatible with no isoform is not counted; it is listed with a reason in `<prefix>_unassigned_reads.tsv`.
 - `--unique-assignment-junction-offset` (default: `15`, or with `--count-only` the value recorded for the run): maximum per-boundary difference for the ordered one-to-one intron matcher used by unique assignment. It is also the tolerance for read ends when clustered reads are assigned: an end may reach this far into an intron, and 5' ends this close together count as the same end. An overhang into an intron is weighed after the read's splice sites ([order](PIPELINE.md#how-a-reads-isoform-is-chosen)). `0` requires exact boundaries, no overhang, and the single nearest 5' end.
 - `--unique-assignment-3prime-offset` (default: `30`, or with `--count-only` the value recorded for the run): when clustered reads are assigned, 3' ends within this distance of the nearest one count as the same end. Keep it below `--same-junction-3prime-offset` (`50`), the distance by which clustering requires two 3' ends of one splice chain to differ, so isoforms kept apart for their 3' ends are still told apart. Fixed-catalog counting (`--assign-against-catalog`) does not use it.
 - `--polya-bam`: Dorado BAM carrying `pt:i` tags for single-sample flow.
@@ -311,7 +333,8 @@ Key flags:
   reads assigned to multiple distinct isoforms. See [poly(A) workflow](POLYA.md).
 - `--mod-manifest`: optional normalized modification manifest. It requires
   manifest mode and `--assignment-mode unique`; modification aggregation runs
-  only after clustering/count artifacts have been published.
+  after clustering/count artifacts have been published. Both eligibility profiles
+  filter ambiguous or weak assignments before counting site coverage and calls.
 - `--mod-analysis-threshold ASSAY=VALUE`: required once per assay when
   `--mod-manifest` is set. `--mod-eligibility-profile`,
   `--mod-min-covering`, `--mod-min-callable`,
@@ -349,7 +372,9 @@ Outputs (under `--output-root`):
 - `<prefix>_read_to_isoform.unique.tsv` (unique assignment mode only; exact selected mapping used for final counts)
 - `<prefix>_unassigned_reads.tsv` (unique mode; clustered reads that fit no isoform, each with a reason, so they are not counted; see [FORMATS](FORMATS.md#clustered-reads-that-fit-no-isoform-prefix_unassigned_readstsv))
 - `<prefix>_shared_reads.tsv` (unique mode; assigned reads that fit several isoforms equally well and were shared among them; see [FORMATS](FORMATS.md#reads-shared-among-isoforms-prefix_shared_readstsv))
-- `<prefix>_unique_assignment.provenance.tsv` (unique mode; records the effective tolerance and one-to-one/no-collapse policy)
+- `<prefix>_gene_id_ties.tsv` (each read resolved by gene ID and the tied genes)
+- `<prefix>_assignment_evidence.tsv` (unique mode, one row per assigned read)
+- `<prefix>_unique_assignment.provenance.tsv` (unique mode, effective matching options, abundance scope and assignment evidence hash)
 - `<prefix>_isoform_count.csv`
 - `<prefix>_desc.txt`, `<prefix>_class4.txt`, `<prefix>_class12.txt`, `<prefix>_fusion.txt` (isoforms compared with the annotation of their gene; in junction mode an isoform kept for a splice site a few bases from an annotated one is an alternative splice site, and `_class12.txt` leaves out isoforms that are no Figure 2 event, which the log reports; see [`behavior/desc.md`](behavior/desc.md))
 - `clusterj_batch_summary.txt` / `cluster_batch_summary.txt`; the matching
@@ -366,7 +391,7 @@ Outputs (under `--output-root`):
 - `<prefix>.isoform_usage.group.tsv` (manifest mode only; when at least one sample has a non-empty `group`)
 - `<prefix>.isoform_polya.tsv`, `<prefix>.read_polya.tsv`, and
   `<prefix>.polya_qc.tsv` (when poly(A) input is supplied)
-- `<prefix>.mod_join_qc.tsv`, `<prefix>.mod_site_join_qc.tsv`,
+- `<prefix>.mod_join_qc.tsv`, `<prefix>.mod_site_join_qc.tsv`, `<prefix>.mod_excluded_reads.tsv`,
   `<prefix>.isoform_mod_sites.tsv`, and `<prefix>.isoform_mod_design.tsv`
   (manifest mode + `--mod-manifest`)
 - `<prefix>.isoform_mod_contrasts.tsv` (`--mod-contrasts`)
@@ -546,7 +571,9 @@ retained site remains in site QC, including reads without assignments.
 Coverage BAMs retain every final assigned molecule, including reads without
 calls; sources still undergo sequential scans. QC makes its local input scope
 explicit. Zero-assignment samples report `no_assigned_reads` and `NA` read join
-rate; nonempty assignment sets still face the existing join gate. Scope,
+rate. Samples with only excluded reads report `no_retained_reads`.
+A single-gene reference cannot reveal ambiguity with genes outside that
+reference. The assignment check is local to the supplied models. Scope,
 selection hashes and `<prefix>.mod_region_filter.tsv` belong to the published
 modification generation. See [schemas](FORMATS.md#single-gene-selection-and-modification-scope)
 and the [tutorial](PIPELINE.md#single-gene-analysis-flow-gene).
@@ -737,7 +764,10 @@ trackcluster mod-subsample \
 The sampling unit is a source read molecule from the source sample's reads BED,
 not an observation row or an already assigned/read-observation intersection.
 Selected reads are synchronously materialized in reads BED, unique assignment,
-normalized observations, and coverage BAM outputs. Selected observations
+normalized observations, and coverage BAM outputs. The command also carries
+forward the source assignment evidence or legacy shared list with rewritten
+sample IDs. It finds the same companions as `mod-aggregate` and accepts
+`--assignment-evidence` (alias `--shared-reads`) for a custom filename. Selected observations
 without an assignment are retained, so pseudo-sample join QC is not
 artificially raised to 1. BAM records preserve their original order and
 auxiliary tags, including `MM`/`ML`/`MN`.
@@ -770,10 +800,22 @@ trackcluster mod-aggregate \
   --reference-fasta GRCh38.fa \
   --analysis-threshold dorado_rna004_m6a=0.5 \
   --eligibility-profile strict \
-  --out out/pooled
+  --out out/modification
 ```
 
-The command emits sample-level and genomic-site-level join QC, a complete
+Keep `<prefix>_assignment_evidence.tsv` and the unique-assignment provenance
+beside the flow mapping. The matching file in a pseudo-sample bundle is
+`assignment_evidence.tsv`. Use `--assignment-evidence PATH` (alias
+`--shared-reads`) for another location. Older runs with only a sibling
+`<prefix>_shared_reads.tsv` are recognized. A recorded evidence hash must
+match. With a bare two-column mapping, both profiles recheck fits from the
+coverage BAM with default tolerances. Without either evidence or a BAM,
+exploratory mode trusts a bare mapping.
+See [assignment checks](FORMATS.md#assignment-evidence-for-modifications)
+for the limits of each `assignment_basis`.
+
+The command emits sample-level and genomic-site-level join QC, a per-read
+exclusion list (`<out>.mod_excluded_reads.tsv`), a complete
 sample/isoform/site audit table, and a comparison-ready integer-count design
 table. It rejects fractional or conflicting assignments, incompatible assay
 metadata, low read-ID join rates, and analysis thresholds below a source
@@ -785,17 +827,22 @@ sample-tagged query name and CIGAR `M`/`=`/`X` blocks provide exact genomic-base
 coverage. Every uniquely assigned molecule for that sample must be present;
 duplicate primary names or mismatched chromosome/strand assignments fail.
 Without a coverage BAM, `n_covering=NA` and `coverage_basis=unavailable`.
-The default `--eligibility-profile exploratory` preserves the V1
-count-oriented behavior and labels every row with that profile. For
+The default `--eligibility-profile exploratory` requires at least one
+retained callable observation by default. In either profile the primary
+fraction, intervals and design table use retained molecules only.
+`all_assigned_mod_fraction` is a descriptive sensitivity check.
+`n_tied_*` counts all compatible shared reads regardless of expression
+allocation when the alternatives are known. With exact BAM coverage,
+`sensitivity_low` and `sensitivity_high` give the extreme contributions
+of those reads and missing observations. For
 comparison-ready evidence, `strict` additionally requires exact coverage,
 FASTA validation, verified Dorado caller/model/emission semantics from the
 actual read sources (including the audited motif exception), `n_covering >= 20`,
 `n_callable >= 10`, `candidate_rate >= 0.8`, and `callable_rate >= 0.8` by
 default. All four numeric guardrails are configurable and should be calibrated
 for the caller, model, chemistry, and benchmark data rather than treated as
-universal biological cutoffs. The global join gate uses
-`--min-read-join-rate`, with the unique-assignment molecule set as the
-denominator. Observation reads that never received an assignment remain in
+universal biological cutoffs. The global join gate applies `--min-read-join-rate` to the original
+assigned set and again to the retained set if nonempty. Observation reads that never received an assignment remain in
 `unknown_read` and do not fail that gate. Raw global and site-local observation
 assignment rates still include those rows for audit, but the site-local rate is
 not an eligibility gate because caller files can retain reads intentionally
@@ -803,7 +850,7 @@ removed by clustering downsampling. `--allow-low-global-join` retains a failing
 global sample/assay as ineligible rows. The old `--allow-low-join` spelling
 remains an alias.
 
-Standalone aggregation publishes the four flat TSVs atomically per file. When
+Standalone aggregation publishes the five flat TSVs atomically per file. When
 invoked by `flow`, outputs are first completed and hash-verified in
 `<prefix>.mod.generations/<run_id>/`; `<prefix>.mod.current.json` is published
 last as the authoritative generation pointer. A failed rerun invalidates that
@@ -823,9 +870,11 @@ trackcluster mod-site-summary \
   --out out/all_genes
 ```
 
-The command streams each exact current 31-column input and also accepts the
-exact v0.3.0 27-column schema for patch-release compatibility. Legacy rows are
-treated as `eligibility_profile=exploratory`. It writes
+The command streams the current 48-column site table, the previous
+31-column table and the v0.3.0 27-column table. Only 27-column rows
+default to `eligibility_profile=exploratory`. Older rows retain their
+original eligibility. The summary has a dedicated
+`n_isoforms_unresolved_assignment` column. It writes
 `<out>.mod_site_summary.tsv` and reports how many catalog isoforms are present,
 eligible, absent, context dependent, reference-base mismatched, or ineligible
 for each dedicated eligibility reason at
@@ -840,9 +889,9 @@ contrast specification:
 
 ```bash
 trackcluster mod-contrast \
-  --design out/pooled.isoform_mod_design.tsv \
+  --design out/modification.isoform_mod_design.tsv \
   --contrasts contrasts.tsv \
-  --out out/pooled
+  --out out/effects
 ```
 
 Supported types are `isoform_effect`, `condition_effect`, and
@@ -982,6 +1031,88 @@ trackcluster cluster \
   --threads 8
 ```
 
+### `trackcluster filter-isoforms`
+
+Use the original transcript-oriented BAM to check **new intron chains** in a
+single-library catalog. This optional step writes a selected BED and a TSV
+with a decision for each input model. It leaves `flow` counts, memberships
+and the original catalog unchanged. Use separate output paths outside the
+managed flow directory.
+
+```bash
+trackcluster filter-isoforms --isoform run/sample_isoform.bed \
+  --reference guide.bed --bam sample.bam --genome genome.fa \
+  --out selected.bed --report decisions.tsv
+```
+
+Use the same genome, with a samtools-compatible `.fai`, and the same guide
+as for discovery. Include read sequences in the BAM. FLAG 0x10 must give the
+transcript strand. Each query may support only one primary alignment in the
+tested chains. Duplicate-marked, QC-failed, unmapped, secondary,
+supplementary and unknown-MAPQ records do not contribute. The default
+`--min-mapq` is 30.
+
+Unspliced models and exact annotated intron chains pass through, including
+new endpoints on known chains. Their end accuracy is **not assessed** here.
+For a spliced chain absent from the guide, the following rules apply.
+
+| Reason for exclusion | Evidence required to pass |
+| --- | --- |
+| `low_chain_support` | At least `--min-chain-reads` (5) raw reads with the exact chromosome, strand and entire ordered intron chain, before correction |
+| `low_end_support` | At least `--min-end-reads` (3) of those reads ending within 25 nt of this model's 3′ boundary |
+| `noncanonical_junction` | Every intron absent from the guide must have GT–AG, GC–AG or AT–AC in transcript orientation |
+| `weak_junction_flanks` | For each new intron, at least `--min-flank-reads` (2) and `--min-flank-fraction` (0.2) of exact-chain reads must match four consecutive genomic bases on each exonic side with no intervening gap or clipping |
+| `end_near_next_donor` | If the chain is a proper prefix of a longer annotated chain or a catalog chain meeting the raw support threshold, its 3′ end must be more than 20 nt from the next donor |
+| `annotated_suffix_same_end` | A proper suffix of an annotated chain must end more than 25 nt from that longer transcript's 3′ end |
+| `recurrent_splice_like_deletion` | A majority of exact-chain reads support a recurrent, internally flanked deletion at a strand-consistent splice motif |
+
+The last rule requires at least four consecutive aligned bases on both
+sides of the deletion. Deletions of at least 10 nt trigger a warning at
+three or more identical observations constituting a strict majority.
+For a 10–60 nt seed the audit also considers both boundaries within 3 nt.
+The seed itself needs a canonical motif, at least two exact observations
+and at least one third of the entire chain's reads. The group needs at least
+three observations and a strict majority. Each qualifying observation is
+a deletion of at least 10 nt. The report gives the zero-based half-open
+seed interval and exact count in `suspect_deletions_0based`. The ranked TSV
+also reports the neighborhood count. Either a genomic variant or a missed
+intron can produce this warning. The filter leaves CIGAR and counts intact.
+
+Prefix and suffix follow transcription on both strands. A chain made solely
+of known introns still needs complete-chain and end support. Different reads
+can support the flanks of different novel introns. A read can support the
+end windows of multiple models. These numbers are evidence, not expression
+counts.
+
+The report preserves input order and lists all applicable reasons. A value
+of `NA` means the check did not apply. Each selected BED row keeps its
+existing metadata. For new abundance estimates, use `count` against the
+selected catalog with `--assign-against-catalog`. Do not reuse a membership
+table from the unfiltered catalog as a new assignment.
+
+This conservative profile can exclude genuine alternative starts, retained
+introns, noncanonical splicing and low-coverage structures. Inspect the
+original catalog and the reasons before treating a missing model as a
+biological absence. The evidence uses the input reads, so it is not
+independent validation.
+
+### `trackcluster refine-isoforms`
+
+Use one library's native `--models` BED, unique `--assignments` TSV, original
+`--bam`, indexed `--genome` and visible `--reference`. Write the derived
+catalog and counts to a new `--out-dir`. Read `audit.json`, `changes.tsv`
+and `decisions.tsv` to see which molecules or models changed. Optional
+`--reassign-dropped 5` tests a 5 nt boundary tolerance. Local abundance
+filtering is disabled by default.
+
+### `trackcluster refine-guided`
+
+Provide the original BED `--reads`, native `--models`, `--assignments` and a
+new `--out-dir`. This alternative uses exact whole-chain support, with a
+default minimum of two assigned molecules. Shared memberships are reported
+separately. See [single-library refinement](REFINEMENT.md) for both workflows
+and the limits on using derived counts with downstream assays.
+
 ### `trackcluster count`
 Compute isoform counts directly against a fixed catalog, or recount an existing
 `flow`/`clusterj-batch` output directory.
@@ -1086,7 +1217,7 @@ Output:
 - `<prefix>_read_to_isoform.tsv`
 - `<prefix>_read_to_isoform.unique.tsv` in unique mode
 - `<prefix>_unassigned_reads.tsv` in unique mode
-- `<prefix>_shared_reads.tsv` in unique mode
+- `<prefix>_shared_reads.tsv` and `<prefix>_assignment_evidence.tsv` in unique mode
 - `<prefix>_unique_assignment.provenance.tsv` in unique mode
 - `<prefix>_isoform_count.csv`
 - description files under `<prefix>_*`

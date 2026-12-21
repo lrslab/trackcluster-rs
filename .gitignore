@@ -30,6 +30,7 @@ __pycache__/
 /results/
 /out/
 /output/
+/outputs/**/*.xlsx
 /artifacts/
 /tests/genes/
 /isoform*.bed

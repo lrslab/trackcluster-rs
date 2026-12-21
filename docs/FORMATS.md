@@ -242,18 +242,15 @@ read_id	gene	isoform_id	isoforms_fit
 | `isoform_id` | The isoform the read was given; the same as in the unique mapping |
 | `isoforms_fit` | How many isoforms the read fits equally well, including that one (2 or more) |
 
-Every read of the unique mapping that is absent from this file fits its isoform
-better than any other. Rows follow the gene order of the unique mapping and are
+Absence from this file means there was a single best fit in the
+tested catalog. Other sources of uncertainty can still apply. Rows follow the gene order of the unique mapping and are
 sorted by read ID within a gene. A header-only file means no read was shared.
 The file is written in unique mode only; fractional mode removes it.
 
-Counts and usage should include the shared reads: leaving them out would bias
-abundance towards isoforms that are easy to identify. Per-read measurements
-compared between isoforms are different. A shared read given to one isoform may
-come from another, so including it mixes the isoforms and shrinks any
-difference between them. For poly(A) length or modification by isoform, a
-mapping without the shared reads compares only reads known to come from each
-isoform, at the cost of fewer reads:
+Expression counts include shared reads. Including them in a per-read
+comparison can mix isoforms and alter either the size or the direction of
+an effect. For a separate poly(A) sensitivity analysis, filter the mapping
+with this command.
 
 ```bash
 awk -F'\t' 'NR == FNR { if (FNR > 1) shared[$1]; next } !($1 in shared)' \
@@ -261,9 +258,41 @@ awk -F'\t' 'NR == FNR { if (FNR > 1) shared[$1]; next } !($1 in shared)' \
   > out/sample_read_to_isoform.identified.tsv
 ```
 
-Pass the result as `--read-to-isoform` to `polya-aggregate` or `mod-aggregate`.
-The poly(A) and modification stages run inside `flow` use every assigned read.
-Isoforms that only shared reads reach have no rows in the filtered mapping.
+Pass the result as `--read-to-isoform` to `polya-aggregate`. The poly(A)
+stage inside `flow` uses every assigned read. Modification aggregation uses
+the original mapping together with the evidence below. Removing rows from
+the mapping would also remove them from its exclusion audit.
+
+### Gene and isoform assignment evidence
+
+Preparation writes `<prefix>_gene_id_ties.tsv` with one row per molecule
+that needed a final gene ID tie-break. `other_tied_genes` lists the remaining
+IDs in sorted order, separated by `||`. Molecules can still be dropped during
+discovery. A single-gene analysis has no competing genes and writes only the
+header. A recount reuses the preparation record.
+
+```tsv
+read_id	gene	other_tied_genes
+```
+
+Unique-mode flow and count-root runs write `<prefix>_assignment_evidence.tsv`
+with exactly one row per assigned molecule in the mapping. Fractional mode
+removes this output. Parse the tab-separated fields with standard CSV quoting
+before parsing the two JSON fields.
+
+```tsv
+read_id	isoform_id	other_best_isoforms	gene_id_tie	aligned_exons
+```
+
+- The first two fields must agree with the final unique mapping.
+- `other_best_isoforms` is a sorted JSON array of the other best-fitting IDs
+  before abundance allocation and representative selection. Its length plus
+  one is `isoforms_fit`. An empty array indicates a single best fit.
+- `gene_id_tie` is `true` when gene ID broke the tie, `false` otherwise and
+  `NA` when the preparation record was unavailable.
+- `aligned_exons` is a JSON array of ascending, nonoverlapping, zero-based
+  half-open genomic intervals after joining abutting BED blocks. An empty
+  array records an unavailable structure.
 
 ## Fixed-catalog counting outputs
 
@@ -575,9 +604,19 @@ unique_assignment_three_prime_offset	30
 three_prime_end_tolerance	unique_assignment_three_prime_offset
 five_prime_end_tolerance	unique_assignment_junction_offset
 reads_fitting_several_isoforms	shared_in_proportion_to_isoform_abundance
+abundance_scope	per_sample_for_tagged_reads
 complete_read_weight	50
 sl_evidence_sw_score	none
 ```
+
+For a gene with all read IDs tagged as `sample::read`, each sample has its
+own fit, choice of representatives and whole-read quotas. Other genes are
+fit as one set. Flow and count-root output also records
+`assignment_evidence_sha256` as `sha256:<hex>`. Standalone aggregation and
+subsampling check this digest when resolving the original mapping.
+If the preparation record exists, `gene_id_ties_sha256` protects it on a
+unique recount. A bundle with recorded evidence uses its own `SHA256SUMS`
+to validate that evidence before aggregation or further subsampling.
 
 `unique_assignment_three_prime_offset` is the effective
 `--unique-assignment-3prime-offset`: 3' ends within it of the nearest one count
@@ -694,8 +733,8 @@ actual molecules, without downsampling scaling. See
 
 The modification boundary is a normalized genomic read/site observation table.
 `mod-import-m6anet` and `mod-import-dorado` produce that table;
-`mod-aggregate` consumes it and produces four TSVs (sample join QC, site join
-QC, site audit, and design table); `mod-contrast` consumes the
+`mod-aggregate` consumes it and produces five TSVs (sample join QC, site join
+QC, read exclusions, site audit, and design table); `mod-contrast` consumes the
 design TSV and an explicit contrast specification.
 
 All TSV schemas below have an exact header and column order. Fields are separated
@@ -916,6 +955,9 @@ artifacts:
 - `mod_samples.tsv`: generated observation, metadata, and optional BAM inputs.
 - `read_to_isoform.unique.tsv`: selected source assignments with rewritten
   pseudo-sample prefixes. Selected unassigned reads have no fabricated row.
+- `assignment_evidence.tsv` or `shared_reads.tsv` accompanies the mapping when
+  the source had that evidence. Read IDs are rewritten and the original fit
+  decisions are preserved. `source_assignment_evidence` records the source path.
 - `subsample_read_ids.tsv`: exact selected molecule membership and source
   isoform assignment, or `NA` when the selected source read was unassigned.
 - `subsample_qc.tsv`: source/selected/assigned/observation/BAM counts per
@@ -941,6 +983,58 @@ Pseudo-sample groups are empty by contract. Parent group and pseudo status live
 in provenance rather than the analysis group column so condition and
 interaction contrasts cannot silently treat split molecules as independent
 biological samples.
+
+### Assignment evidence for modifications
+
+Flow uses `unique_best_fit_and_local_retention_v1` in both profiles.
+Standalone `mod-aggregate` and `mod-subsample` automatically find the evidence
+beside `<prefix>_read_to_isoform.unique.tsv` or a pseudo-sample
+`read_to_isoform.unique.tsv`. With no recorded digest or full table, they
+look for the matching shared list. A custom path may be supplied with
+`--assignment-evidence` (alias `--shared-reads`). A recorded full table
+cannot be replaced by a sparse list. Missing rows, duplicates, inconsistent
+chosen IDs and invalid alternatives in a full table fail aggregation.
+
+| `assignment_basis` | Evidence used for a sample and assay |
+| --- | --- |
+| `flow_bam` | Full assignment evidence with aligned exons checked against the primary BAM. Local checks use exact match blocks. |
+| `flow_bed` | Full evidence with BED blocks approximating the local checks. Exact base coverage remains unavailable. |
+| `shared_list_bam` | Exclude listed shared reads and recheck fits in the supplied catalog from BAM alignments. |
+| `shared_list` | Legacy list alone. Only listed shared reads can be excluded. |
+| `bam_rechecked` | Bare mapping with BAM coverage in either profile. Recheck the assigned isoform against the supplied catalog. |
+| `provided` | Bare mapping without BAM coverage. Trust the supplied mapping. Strict mode cannot pass without BAM coverage. |
+
+BAM rechecks use the default clustered-read tolerances without SL evidence
+and never transfer an observation to another model. They cannot reconstruct
+the original gene choice or missing catalog entries. A sparse list alone
+cannot establish its own completeness. Keep the full flow evidence for
+comparisons. A gene-local catalog cannot rule out genes outside that catalog.
+
+Within a sample and assay the first applicable reason excludes a molecule
+from every site, including coverage at sites with no call on that molecule.
+
+1. `gene_tie` indicates a final gene ID tie-break.
+2. `shared` identifies multiple equally good isoform fits before expression
+   allocation.
+3. `unverified` indicates unavailable gene evidence or structure in a full
+   record, conflicting BED and BAM exon chains, or a failed recheck.
+4. `weak_structure` indicates insufficient evidence to distinguish a retained
+   intron from a competing splice.
+
+A retention comparison requires one catalog model to splice the interval
+and another model on the same gene, chromosome and strand to have one exon
+spanning both boundaries. For each such event reached by the molecule's
+alignment span, direct splice support requires an exact reference skip
+(`N`) and at least 10 aligned bases in the adjacent 12 bases on each side.
+Direct retention support requires a continuous exon across both boundaries,
+the same outside anchors, at least 10 aligned bases in the first and last 12
+intron bases (all bases for an intron shorter than 10), and alignment across
+at least 90% of the intron. BAM alignment support counts only `M`, `=` and
+`X`. A deletion supplies no aligned bases. A weak event can be rescued
+only if each opposing model is independently distinguished by a supported
+junction absent from that model or by a supported retention that it splices.
+These thresholds are engineering defaults. The evidence is relative to the
+catalog and can favor longer molecules.
 
 ### Assignment, assay, and threshold rules
 
@@ -980,14 +1074,15 @@ Otherwise that observation is counted in `n_unknown`. This prevents a sparse
 source encoding from silently turning missing or uninterpretable evidence into
 unmodified calls.
 
-The default `--eligibility-profile exploratory` preserves V1 count-oriented
-behavior with `min_callable=1`. `--eligibility-profile strict` instead defaults
+The default `--eligibility-profile exploratory` uses `min_callable=1`
+after assignment checks. `--eligibility-profile strict` defaults
 to `min_covering=20`, `min_callable=10`, `min_candidate_rate=0.8`, and
 `min_callable_rate=0.8`, and also requires exact BAM coverage and FASTA
 validation. Dorado inputs must additionally have `verified_from_pg` provenance
 from coherent caller/model/emission evidence for the actual read sources.
 These guardrails are conservative starting values for calibration, not
-universal biological cutoffs. The global join default is `0.9`; a failing
+universal biological cutoffs. The global join default is `0.9` for both the original
+assigned population and the nonempty retained population. A failing
 sample/assay aborts unless `--allow-low-global-join` is supplied (the former
 `--allow-low-join` spelling remains an alias), in which case affected rows are
 retained as ineligible.
@@ -998,12 +1093,14 @@ For output prefix `<out>`, the command writes:
 
 - `<out>.mod_join_qc.tsv`
 - `<out>.mod_site_join_qc.tsv`
+- `<out>.mod_excluded_reads.tsv`
 - `<out>.isoform_mod_sites.tsv`
 - `<out>.isoform_mod_design.tsv`
 
 When aggregation is invoked by `flow`, these files are first written under
 `<prefix>.mod.generations/<run_id>/`. A complete `manifest.json` records tool,
-input, option, and output SHA-256 provenance. Compatibility files are synchronized
+input, option, and output SHA-256 provenance, including the evidence input
+and assignment policy. Compatibility files are synchronized
 only after the generation is complete, and `<prefix>.mod.current.json` is the
 authoritative pointer published last. The pointer is invalidated before a rerun
 can replace core outputs. A failed run can therefore leave historical or flat
@@ -1018,7 +1115,8 @@ The site universe contains joined observations keyed by
 `(assay_id, gene, chrom, pos0, strand, mod_code)`. Each universe site is expanded
 to every sample participating in that assay and every catalog isoform in that
 gene. This expansion makes structural absence and genuine zero-observation rows
-explicit. Sites observed only on unassigned reads do not enter the universe.
+explicit. Sites observed only on excluded assigned reads stay in the universe.
+Sites observed only on unassigned reads do not enter the universe.
 They are nevertheless retained in `mod_site_join_qc.tsv`, including zero-join
 sites.
 
@@ -1037,7 +1135,7 @@ position, strand, and modification code; design rows inherit that order.
 The exact header is:
 
 ```tsv
-assay_id	analysis_threshold	sample	input_rows	valid_rows	projected_rows	joined_rows	joined_reads	assigned_reads	read_join_rate	observation_join_rate	unknown_read	unknown_sample	unknown_isoform	duplicate_exact	duplicate_conflict	unprojectable	invalid_probability	candidate_observations_complete
+assay_id	analysis_threshold	sample	input_rows	valid_rows	projected_rows	joined_rows	joined_reads	assigned_reads	read_join_rate	observation_join_rate	unknown_read	unknown_sample	unknown_isoform	duplicate_exact	duplicate_conflict	unprojectable	invalid_probability	candidate_observations_complete	assignment_basis	retained_reads	retained_joined_reads	retained_read_join_rate	excluded_shared_reads	excluded_gene_tie_reads	excluded_unverified_reads	excluded_weak_structure_reads
 ```
 
 | Column | Meaning |
@@ -1051,7 +1149,7 @@ assay_id	analysis_threshold	sample	input_rows	valid_rows	projected_rows	joined_r
 | `joined_rows` | Unique observation rows whose read ID joined a unique isoform assignment. |
 | `joined_reads` | Distinct joined molecule IDs. |
 | `assigned_reads` | Distinct unique-mapping molecules for this sample. This is the `read_join_rate` denominator. |
-| `read_join_rate` | Distinct joined reads divided by `assigned_reads`; `0` when there are no assigned reads. This is the rate used by the low-join gate. Observation reads that never received an assignment (for example reads dropped by per-gene downsampling) stay in `unknown_read` and do not enter the denominator. |
+| `read_join_rate` | Distinct joined reads divided by `assigned_reads`; `0` when there are no assigned reads. This is the first of the two global join checks. Observation reads that never received an assignment (for example reads dropped by per-gene downsampling) stay in `unknown_read` and do not enter the denominator. |
 | `observation_join_rate` | `joined_rows / valid_rows`; `0` when there are no valid rows. This is a raw assignment audit and is not the global gate. |
 | `unknown_read` | Unique observation rows with no assignment. |
 | `unknown_sample` | `0` in successful current output; sample mismatches fail earlier. |
@@ -1061,6 +1159,21 @@ assay_id	analysis_threshold	sample	input_rows	valid_rows	projected_rows	joined_r
 | `unprojectable` | `0` for the current normalized-genomic input boundary. |
 | `invalid_probability` | `0` in successful current output; invalid probabilities are fatal. |
 | `candidate_observations_complete` | Metadata assertion copied for audit. |
+| `assignment_basis` | Evidence used for this sample and assay, as listed above. |
+| `retained_reads` | Assigned reads remaining after the four mutually exclusive exclusion counts are subtracted. |
+| `retained_joined_reads` | Retained molecules joined to at least one observation. |
+| `retained_read_join_rate` | `retained_joined_reads / retained_reads`, or `NA` if none were retained. The same global minimum applies when defined. |
+| `excluded_shared_reads`, `excluded_gene_tie_reads`, `excluded_unverified_reads`, `excluded_weak_structure_reads` | Assigned molecules removed by reason, including molecules with no observations. |
+
+#### Excluded molecules (`*.mod_excluded_reads.tsv`)
+
+```tsv
+assay_id	sample	read_id	reason
+```
+
+One row per excluded molecule per assay, ordered by assay, sample and read
+ID. The four reasons follow the priority above. The chosen abundance model
+is available by joining on `read_id` in the original mapping.
 
 #### Single-gene selection and modification scope
 
@@ -1090,12 +1203,12 @@ target selection. 5'/3' overhang counts and maximum lengths use biological
 strand orientation. Unselected whole-genome unique-molecule totals are not
 computed. Counts are not doubled by the two scans.
 
-In single-gene modification output, join QC appends `input_scope`,
-`join_status`, and `qc_schema_version` (currently 1). `input_scope` is
+In single-gene modification output, join QC inserts `input_scope`,
+`join_status`, and `qc_schema_version` (currently 2) before `assignment_basis`. `input_scope` is
 `selected_read_span_union_v1`; the exact pre-sampling span union is recorded in
 the generation manifest. `input_rows` is the number of retained physical rows
 before deduplication; `valid_rows` is after deduplication. `join_status` is
-`ok`, `low_join`, or `no_assigned_reads`. The last state uses `NA` for
+`ok`, `low_join`, `no_retained_reads` or `no_assigned_reads`. The last state uses `NA` for
 `read_join_rate` and skips only the zero-denominator global join gate.
 Ordinary flow and standalone aggregation retain the header and zero-denominator
 behavior documented above.
@@ -1127,7 +1240,7 @@ deduplication. The rate is `joined_rows / input_rows`, so rows whose read was
 never assigned remain visible in this audit. `passes_min_join_rate` compares
 that raw rate with `--min-read-join-rate`, but it is not an eligibility gate:
 caller files can legitimately retain reads removed by clustering downsampling.
-The global assigned-read `read_join_rate` is the authoritative join gate. The
+The global `read_join_rate` and `retained_read_join_rate` checks determine join eligibility. The
 `site_join_rate_low` token remains accepted when summarizing older site tables,
 but current aggregation does not emit it.
 
@@ -1136,7 +1249,7 @@ but current aggregation does not emit it.
 The exact header is:
 
 ```tsv
-assay_id	analysis_threshold	sample	group	gene	isoform_id	site_id	chrom	pos0	strand	mod_code	context	site_state	coverage_basis	eligibility_profile	n_assigned	n_covering	n_not_candidate	n_candidate	candidate_rate	n_callable	callable_rate	n_modified	n_unmodified	n_unknown	mod_fraction	mean_probability	ci_low	ci_high	eligibility	eligibility_reason
+assay_id	analysis_threshold	sample	group	gene	isoform_id	site_id	chrom	pos0	strand	mod_code	context	site_state	coverage_basis	eligibility_profile	n_assigned	n_covering	n_not_candidate	n_candidate	candidate_rate	n_callable	callable_rate	n_modified	n_unmodified	n_unknown	mod_fraction	mean_probability	ci_low	ci_high	eligibility	eligibility_reason	assignment_basis	n_excluded_assigned	n_excluded_covering	n_excluded_candidate	n_excluded_callable	n_excluded_modified	n_shared_callable	n_gene_tie_callable	n_unverified_callable	n_weak_structure_callable	all_assigned_mod_fraction	n_tied_covering	n_tied_candidate	n_tied_callable	n_tied_modified	sensitivity_low	sensitivity_high
 ```
 
 | Column | Meaning |
@@ -1156,10 +1269,10 @@ assay_id	analysis_threshold	sample	group	gene	isoform_id	site_id	chrom	pos0	stra
 | `site_state` | `present`, `structurally_absent`, `context_dependent`, `reference_base_mismatch`, or `unprojectable`. |
 | `coverage_basis` | Coverage provenance token: `bam_exact` when a coverage BAM was supplied, otherwise `unavailable`. `bed_approximate` remains reserved. |
 | `eligibility_profile` | `exploratory` or `strict`; this makes the meaning of `eligible` explicit in every row. |
-| `n_assigned` | Distinct molecules uniquely assigned to this sample/isoform, independent of whether they have a candidate observation at this site. |
-| `n_covering` | Assigned molecules whose primary alignment covers the genomic base with a CIGAR `M`, `=`, or `X` operation. Deletions, reference skips, insertions, and clips do not cover a genomic base. It is numeric, including zero, for `bam_exact` and `NA` for `unavailable`. |
+| `n_assigned` | Retained molecules assigned to this sample/isoform, independent of whether they have a candidate observation at this site. |
+| `n_covering` | Retained molecules whose primary alignment covers the genomic base with a CIGAR `M`, `=`, or `X` operation. Deletions, reference skips, insertions, and clips do not cover a genomic base. It is numeric, including zero, for `bam_exact` and `NA` for `unavailable`. |
 | `n_not_candidate` | `n_covering - n_candidate` when exact coverage is available; otherwise `NA`. |
-| `n_candidate` | Joined candidate observations represented for this sample/isoform/site. |
+| `n_candidate` | Retained candidate observations represented for this sample/isoform/site. |
 | `candidate_rate` | `n_candidate / n_covering` for positive exact coverage; otherwise `NA`. |
 | `n_callable` | Candidate observations with an interpretable thresholded state. |
 | `callable_rate` | `n_callable / n_covering` for positive exact coverage; otherwise `NA`. |
@@ -1172,8 +1285,55 @@ assay_id	analysis_threshold	sample	group	gene	isoform_id	site_id	chrom	pos0	stra
 | `ci_high` | Upper bound of the Wilson 95% interval when `mod_fraction` is defined; otherwise `NA`. |
 | `eligibility` | Derived token `eligible` only when `eligibility_reason=ok`; otherwise `ineligible`. |
 | `eligibility_reason` | Stable reason described under eligibility below. |
+| `assignment_basis` | Evidence used, as in join QC. |
+| `n_excluded_assigned` | Excluded molecules allocated to this sample and isoform across all sites. |
+| `n_excluded_covering` | Excluded molecules with exact coverage here, or `NA` without a BAM. |
+| `n_excluded_candidate` | Excluded molecules with a candidate observation here. |
+| `n_excluded_callable` | Excluded molecules with interpretable calls here. |
+| `n_excluded_modified` | Excluded callable molecules above or at the threshold. |
+| `n_shared_callable`, `n_gene_tie_callable`, `n_unverified_callable`, `n_weak_structure_callable` | Mutually exclusive counts that sum to `n_excluded_callable`. |
+| `all_assigned_mod_fraction` | `(n_modified + n_excluded_modified) / (n_callable + n_excluded_callable)` when the combined denominator is defined. Descriptive only. |
+| `n_tied_covering` | Shared reads covering this site for which the model is any best fit, including reads allocated to other models. |
+| `n_tied_candidate`, `n_tied_callable`, `n_tied_modified` | Candidate, callable and modified counts for that same set, evaluated in this model's site context. |
+| `sensitivity_low`, `sensitivity_high` | Marginal extreme fractions after considering missing calls and all tied molecules. Defined when the retained fraction, exact BAM coverage and complete lists of alternatives are available. |
 
-Site state is calculated against each catalog isoform. The chromosome and strand
+Only retained molecules contribute to the primary counts, rates, mean,
+Wilson interval, design and contrasts. An unknown excluded observation can
+invalidate the all-assigned fraction without invalidating the retained one.
+The interval is conditional on the retained callable set and does not model
+assignment uncertainty.
+
+`n_shared_callable` counts only shared reads allocated to this model.
+`n_tied_callable` includes each shared read in every equally good model.
+These model sets overlap and must never be summed to report molecule counts.
+A model can have no expression assignments yet still be a possible source of
+a fragment. In this case `unresolved_assignment` can apply even with
+`n_excluded_assigned=0`. The `n_tied_*` fields require full evidence or a BAM
+recheck of a bare mapping. A legacy sparse list does not record every original
+alternative. Without BAM coverage `n_tied_covering` and both extremes are `NA`.
+
+For a defined retained fraction, let `M`, `N`, `C` be retained modified,
+callable and covering counts. Let `m`, `n`, `c` be the corresponding
+`n_tied_*` counts. The low scenario counts all missing retained calls as
+negative and adds every possible negative tied molecule. The high scenario
+counts all missing retained calls as positive and adds every possible
+positive tied molecule.
+
+```text
+sensitivity_low  = M / (C + c - m)
+sensitivity_high = (M + C - N + c - n + m) / (C + c - n + m)
+```
+
+These extremes describe the retained reads and the reads excluded as
+`shared`. They omit other exclusion reasons, caller errors, missing catalog
+models and unsampled reads. They impose no abundance quotas. They are
+sensitivity checks, separate from the Wilson interval, and have no effect
+on eligibility. For a same-sample difference A minus B, conservative
+extremes are `low_A - high_B` and `high_A - low_B`. The two marginal
+extremes may require incompatible allocations of the same read.
+
+Site state is calculated after joining abutting blocks in each catalog
+isoform. The chromosome and strand
 must match and `pos0` must lie inside an exon. Flank inference uses `context`, or
 falls back to metadata `candidate_rule` when `context=NA`. The required flank is
 two bases for `DRACH` (case-insensitive); for an odd-length string longer than one
@@ -1188,17 +1348,21 @@ A mismatch is `reference_base_mismatch` and is not callable.
 
 #### Site summary (`*.mod_site_summary.tsv`)
 
-`mod-site-summary` streams one or more current 31-column complete site tables.
-For patch-release compatibility it also accepts the exact v0.3.0 27-column
-header and treats those rows as `eligibility_profile=exploratory`. It writes:
+`mod-site-summary` streams current 48-column site tables, previous 31-column
+tables and v0.3.0 27-column tables. Only the last format defaults to
+`eligibility_profile=exploratory`. Older tables retain their original
+eligibility decisions. The output header follows.
 
 ```tsv
-assay_id	analysis_threshold	sample	group	gene	site_id	chrom	pos0	strand	mod_code	context	coverage_basis	eligibility_profile	n_isoforms_total	n_isoforms_assigned	n_isoforms_present	n_isoforms_eligible	n_isoforms_site_absent	n_isoforms_context_dependent	n_isoforms_reference_base_mismatch	n_isoforms_unprojectable	n_isoforms_incomplete_candidate_universe	n_isoforms_join_rate_low	n_isoforms_site_join_rate_low	n_isoforms_unknown_denominator	n_isoforms_coverage_unavailable	n_isoforms_reference_unvalidated	n_isoforms_low_covering	n_isoforms_low_callable	n_isoforms_low_candidate_rate	n_isoforms_low_callable_rate	n_isoforms_provenance_unverified	n_isoforms_other_ineligible	min_eligible_n_covering	min_eligible_n_callable	summary_state
+assay_id	analysis_threshold	sample	group	gene	site_id	chrom	pos0	strand	mod_code	context	coverage_basis	eligibility_profile	n_isoforms_total	n_isoforms_assigned	n_isoforms_present	n_isoforms_eligible	n_isoforms_site_absent	n_isoforms_context_dependent	n_isoforms_reference_base_mismatch	n_isoforms_unprojectable	n_isoforms_incomplete_candidate_universe	n_isoforms_join_rate_low	n_isoforms_site_join_rate_low	n_isoforms_unknown_denominator	n_isoforms_coverage_unavailable	n_isoforms_reference_unvalidated	n_isoforms_low_covering	n_isoforms_low_callable	n_isoforms_low_candidate_rate	n_isoforms_low_callable_rate	n_isoforms_provenance_unverified	n_isoforms_other_ineligible	min_eligible_n_covering	min_eligible_n_callable	summary_state	n_isoforms_unresolved_assignment
 ```
 
 `summary_state` is `shared_eligible`, `single_eligible`, or
 `no_eligible_isoform` according to whether 2+, 1, or 0 isoforms are eligible.
-Every current present-site eligibility reason has a dedicated count column;
+In current inputs `n_isoforms_assigned` counts models with retained assignments.
+`n_isoforms_unresolved_assignment` counts present models with only excluded
+coverage or candidates when that reason takes priority.
+Every current present-site eligibility reason has a dedicated count column.
 `n_isoforms_other_ineligible` is reserved for unknown future extensions.
 Eligible minima are `NA` when no isoform is eligible;
 the covering minimum is also `NA` when coverage is unavailable.
@@ -1230,7 +1394,7 @@ floating-point tolerance and therefore requires a nonzero denominator.
 
 ### Denominator and eligibility truth tables
 
-For a represented candidate, accounting follows this table. Here “callable site
+For a retained candidate, accounting follows this table. Here “callable site
 state” means `present` or `context_dependent`, `T` is the analysis threshold, and
 `E` is the source emission threshold.
 
@@ -1269,15 +1433,16 @@ numeric. The first applicable rule below determines `eligibility_reason`:
 | 4 | `site_state=unprojectable` | `unprojectable` | `ineligible` |
 | 5 | Present site with incomplete candidate universe | `incomplete_candidate_universe` | `ineligible` |
 | 6 | Present site in a sample/assay retained with `--allow-low-global-join` after failing the global read-join threshold | `join_rate_low` | `ineligible` |
-| 7 | Present site with an actual unknown observation, or an actual implicit observation that is not callable | `unknown_denominator` | `ineligible` |
+| 7 | Present site with a retained unknown observation or a retained implicit observation that is not callable | `unknown_denominator` | `ineligible` |
 | 8 | Strict profile without exact BAM coverage | `coverage_unavailable` | `ineligible` |
 | 9 | Strict profile without FASTA validation | `reference_unvalidated` | `ineligible` |
 | 10 | Strict Dorado row without verified caller/model/emission provenance | `provenance_unverified` | `ineligible` |
-| 11 | Strict profile with `n_covering < min_covering` | `low_covering` | `ineligible` |
-| 12 | Any profile with `n_callable < min_callable` | `low_callable` | `ineligible` |
-| 13 | Strict profile with `candidate_rate < min_candidate_rate` | `low_candidate_rate` | `ineligible` |
-| 14 | Strict profile with `callable_rate < min_callable_rate` | `low_callable_rate` | `ineligible` |
-| 15 | All preceding conditions pass | `ok` | `eligible` |
+| 11 | Only excluded or tied reads cover the site, or only their candidate calls exist without a BAM | `unresolved_assignment` | `ineligible` |
+| 12 | Strict profile with `n_covering < min_covering` | `low_covering` | `ineligible` |
+| 13 | Any profile with `n_callable < min_callable` | `low_callable` | `ineligible` |
+| 14 | Strict profile with `candidate_rate < min_candidate_rate` | `low_candidate_rate` | `ineligible` |
+| 15 | Strict profile with `callable_rate < min_callable_rate` | `low_callable_rate` | `ineligible` |
+| 16 | All preceding conditions pass | `ok` | `eligible` |
 
 Consequently, an isoform or interaction contrast uses a site only when both
 isoform rows are independently `eligible` in the same sample. Structural exon

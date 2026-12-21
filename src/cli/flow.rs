@@ -211,7 +211,7 @@ pub struct Args {
     )]
     pub mod_min_callable_rate: f64,
 
-    /// Minimum assigned-read join rate for each sample/assay.
+    /// Minimum join rate for assigned reads and for the retained subset per sample/assay.
     #[arg(
         long = "mod-min-read-join-rate",
         requires = "mod_manifest",
@@ -288,9 +288,10 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-const MOD_AGGREGATE_OUTPUT_SUFFIXES: [&str; 5] = [
+const MOD_AGGREGATE_OUTPUT_SUFFIXES: [&str; 6] = [
     ".mod_join_qc.tsv",
     ".mod_site_join_qc.tsv",
+    ".mod_excluded_reads.tsv",
     ".isoform_mod_sites.tsv",
     ".isoform_mod_design.tsv",
     ".mod_region_filter.tsv",
@@ -562,6 +563,10 @@ pub(crate) fn run_with_single_gene(
             .unique_read_to_isoform_tsv
             .as_deref()
             .expect("validated unique assignment mode");
+        let assignment_evidence = result
+            .assignment_evidence_tsv
+            .as_deref()
+            .expect("validated unique assignment evidence");
         let generation = crate::modification::generation::begin(&mod_output_prefix).with_context(
             || {
                 "flow modification generation failed; no current pointer was published and flat modification outputs must not be used"
@@ -570,6 +575,7 @@ pub(crate) fn run_with_single_gene(
         let generation_outputs = crate::cli::mod_aggregate::AggregateOutputPaths {
             join_qc: generation.join_qc.clone(),
             site_join_qc: generation.site_join_qc.clone(),
+            excluded_reads: generation.excluded_reads.clone(),
             sites: generation.sites.clone(),
             design: generation.design.clone(),
         };
@@ -590,6 +596,7 @@ pub(crate) fn run_with_single_gene(
             sample_manifest,
             &result.isoform_bed,
             read_to_isoform,
+            assignment_evidence,
             mod_manifest,
             args.mod_reference_fasta.as_deref(),
             mod_contrasts.as_deref(),
@@ -608,6 +615,7 @@ pub(crate) fn run_with_single_gene(
                 sample_manifest,
                 &result.isoform_bed,
                 read_to_isoform,
+                Some(assignment_evidence),
                 mod_manifest,
                 args.mod_reference_fasta.as_deref(),
                 mod_thresholds,
@@ -633,6 +641,7 @@ pub(crate) fn run_with_single_gene(
                 sample_manifest,
                 &result.isoform_bed,
                 read_to_isoform,
+                assignment_evidence,
                 mod_manifest,
                 args.mod_reference_fasta.as_deref(),
                 mod_contrasts.as_deref(),

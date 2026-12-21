@@ -14,6 +14,7 @@ strategy and keeps large public data out of normal CI.
 | Tier | Data | What it validates | When to run |
 | --- | --- | --- | --- |
 | Specification/unit | Hand-built MM/ML/MN, CIGAR, GTF, FASTA, and normalized rows | Strict parsing, reverse orientation, all CIGAR operations, duplicate handling, skip semantics, schema invariants | Every CI run |
+| Discovery through contrast | Two known splice forms, shared terminal fragments, overlapping genes, retained introns, exact primary BAMs and normalized calls | Sample-specific allocation, molecule exclusions, null and known effects, coverage and join denominators, provenance and replay | Every CI run |
 | Realistic simulation | Six samples, two conditions, two splice isoforms, exact coverage BAMs, unmatched observations, and known integer effects | Sample namespaces, joins, coverage, isoform/site expansion, eligibility, fractions, and all three descriptive contrast types | Every CI run |
 | Pinned m6Anet fixture | Official m6Anet 2.1.0 test output at commit `590ec277...` | Real CSV/gzip dialect, 5,595 read-site rows, opaque read indexes, `data.info` retention audit, site-probability cross-check, and deterministic projection arithmetic | Before release or importer changes |
 | m6Anet reference audit | The fixture's 82 candidate-universe transcript IDs versus pinned Ensembl 91 or GENCODE 39 | Exact transcript-version provenance; prevents synthetic/mixed fixture IDs from being assigned biological coordinates | Before claiming genomic validation |
@@ -28,12 +29,47 @@ For analysis-facing validation, run aggregation with
 `--eligibility-profile strict`. A row then needs an indexed reference FASTA,
 exact primary-alignment coverage, configured covering/callable minima,
 candidate/covering and callable/covering rate gates, complete/known
-denominators, and passing global assigned-read join QC. Site-local observation
+denominators, and passing join rates for both the original assignments and
+the nonempty retained subset. Site-local observation
 assignment rates remain audit-only. Dorado rows additionally require version,
 explicit model, and source-threshold provenance recovered consistently from one
 BAM `@PG` record. The shipped defaults (20 covering, 10 callable, and 0.8 for both
 rates) are conservative engineering guardrails that must be calibrated against
 the selected caller/model/chemistry controls.
+
+## Reproduce the molecule assignment checks
+
+```bash
+cargo test --locked --release --test integration_mod_evidence
+cargo test --locked --release --test integration_mod_subsample
+```
+
+The discovery test starts with BED reads, a catalog reference, primary BAM
+alignments, a FASTA and read-level observations. The test with 20 informative
+and 80 shared reads per isoform checks 100 expression counts per model and
+20 callable molecules per model. It verifies recovery of 100% versus 0% and
+a zero difference under 50% versus 50% truth after renaming reads. A second
+sample expressing only the opposite isoform must leave the original sample's
+result unchanged for a fixed catalog. A one-base overhang into a competing
+intron must produce no retained estimate on its own. Full retention is the
+positive control. The tests also check gene ID ties, stale or missing
+evidence, the standalone BAM fallback, unknown calls and retained-read joins.
+
+For a new data set, compare retained and all-assigned fractions at the same
+sample, isoform and site. Review the read exclusions, the number of samples
+with both isoforms eligible and sensitivity to the discovery cap. Separate
+loss of a contributing sample from a change in that sample's estimate.
+
+Two deliberately adverse examples explain the sensitivity columns. Suppose
+each model has 50 modified molecules out of 100. If the only 20 reads that
+reach the distinguishing junction of one model are all positive and the
+only 20 of the other are all negative, the retained fractions are 1 and 0.
+When the 160 ambiguous reads contain 80 positives, the marginal extremes
+are [0.2, 1] and [0, 0.8]. Alternatively, losing 20 negative candidates
+from one model and 20 positive candidates from the other leaves fractions
+of 50/80 and 30/80. Their extreme ranges are [0.5, 0.7] and [0.3, 0.5].
+Both examples meet the usual coverage and rate gates. Those gates alone
+cannot establish a difference in the full population.
 
 ## Reproduce the public-data checks
 
@@ -108,6 +144,15 @@ Sources:
 - [Dorado modified-base encoding](https://software-docs.nanoporetech.com/dorado/latest/basecaller/mods/)
 
 ## Scientific limitations to preserve in interpretation
+
+- A unique best fit is relative to the supplied catalog and fit tolerances.
+  It cannot establish an unobserved transcript end. Gene-local analyses cannot
+  detect ambiguity with genes outside the supplied reference. The local
+  retention checks use 10 of 12 aligned bases per flank and 90% intron
+  coverage. These are engineering thresholds. Preferential retention of long,
+  clean alignments can bias a fraction if callability or modification varies
+  with read length. Wilson intervals condition on the retained callable
+  molecules and omit assignment and caller uncertainty.
 
 - The Dorado importer supports all-context candidates and centered odd-length
   IUPAC motifs such as `DRACH`. Motifs are reconstructed from the as-sequenced

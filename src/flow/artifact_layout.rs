@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::count::evidence::{EVIDENCE_SUFFIX, GENE_TIES_SUFFIX};
 use crate::flow::path_key::{ensure_destination_within, SafePathComponent};
 use crate::flow::path_key::{gene_artifact_path, GeneId};
 
@@ -41,6 +42,8 @@ const PREFIX_TOP_LEVEL_SUFFIXES: &[&str] = &[
     "_read_to_isoform.unique.tsv",
     "_unassigned_reads.tsv",
     "_shared_reads.tsv",
+    GENE_TIES_SUFFIX,
+    EVIDENCE_SUFFIX,
     "_unique_assignment.provenance.tsv",
     "_isoform_count.csv",
     "_desc.txt",
@@ -59,6 +62,7 @@ const PREFIX_TOP_LEVEL_SUFFIXES: &[&str] = &[
     ".mod_region_filter.tsv",
     ".mod_join_qc.tsv",
     ".mod_site_join_qc.tsv",
+    ".mod_excluded_reads.tsv",
     ".isoform_mod_sites.tsv",
     ".isoform_mod_design.tsv",
     ".isoform_mod_contrasts.tsv",
@@ -127,6 +131,8 @@ pub(super) struct FlowArtifactLayout {
     pub(super) unique_read_to_isoform_tsv: PathBuf,
     pub(super) unassigned_reads_tsv: PathBuf,
     pub(super) shared_reads_tsv: PathBuf,
+    pub(super) gene_id_ties_tsv: PathBuf,
+    pub(super) assignment_evidence_tsv: PathBuf,
     pub(super) unique_assignment_provenance_tsv: PathBuf,
     pub(super) count_csv: PathBuf,
     pub(super) desc_prefix: PathBuf,
@@ -145,6 +151,8 @@ impl FlowArtifactLayout {
             unique_read_to_isoform_tsv: named("_read_to_isoform.unique.tsv"),
             unassigned_reads_tsv: named("_unassigned_reads.tsv"),
             shared_reads_tsv: named("_shared_reads.tsv"),
+            gene_id_ties_tsv: named(GENE_TIES_SUFFIX),
+            assignment_evidence_tsv: named(EVIDENCE_SUFFIX),
             unique_assignment_provenance_tsv: named("_unique_assignment.provenance.tsv"),
             count_csv: named("_isoform_count.csv"),
             desc_prefix: output_root.join(prefix.as_str()),
@@ -159,6 +167,8 @@ impl FlowArtifactLayout {
             &layout.unique_read_to_isoform_tsv,
             &layout.unassigned_reads_tsv,
             &layout.shared_reads_tsv,
+            &layout.gene_id_ties_tsv,
+            &layout.assignment_evidence_tsv,
             &layout.unique_assignment_provenance_tsv,
             &layout.count_csv,
         ] {
