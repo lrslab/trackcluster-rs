@@ -1,29 +1,11 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-use common::{assert_success, TestDir};
-
-fn repo_path(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
-}
-
-fn fresh_temp_dir(prefix: &str) -> TestDir {
-    TestDir::new(prefix)
-}
-
-fn normalized_lines(path: &Path) -> Vec<String> {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<String> = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    lines
-}
+use common::{
+    assert_success, example, normalized_lines, repo_path, run_trackcluster, trackcluster, TestDir,
+};
 
 fn bed_names(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
@@ -56,7 +38,7 @@ fn terminal_bed(name: &str, start: u32, end: u32, score: u32, reverse: bool) -> 
 
 #[test]
 fn clusterj_cli_mixed_score_duplicates_are_order_and_batch_invariant() {
-    let root = fresh_temp_dir("clusterj_mixed_score_duplicates");
+    let root = TestDir::new("clusterj_mixed_score_duplicates");
     let reads = root.join("reads.bed");
     let reference = root.join("reference.bed");
     fs::write(&reference, terminal_bed("ref", 0, 1000, 100, false)).unwrap();
@@ -77,7 +59,7 @@ fn clusterj_cli_mixed_score_duplicates_are_order_and_batch_invariant() {
         fs::write(&reads, order.map(|index| records[index].as_str()).concat()).unwrap();
         for batch in [0, 1, 500] {
             let out = root.join("isoforms.bed");
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let output = trackcluster()
                 .args(["clusterj", "--reads"])
                 .arg(&reads)
                 .arg("--reference")
@@ -113,7 +95,7 @@ fn clusterj_cli_mixed_score_duplicates_are_order_and_batch_invariant() {
 
 #[test]
 fn clusterj_cli_retains_supported_three_prime_end_with_a_singleton_intermediate() {
-    let root = fresh_temp_dir("clusterj_three_prime_intermediate");
+    let root = TestDir::new("clusterj_three_prime_intermediate");
     let reads = root.join("reads.bed");
     let reference = root.join("reference.bed");
     fs::write(&reference, terminal_bed("ref", 0, 1000, 100, false)).unwrap();
@@ -128,7 +110,7 @@ fn clusterj_cli_retains_supported_three_prime_end_with_a_singleton_intermediate(
         fs::write(&reads, input).unwrap();
         for batch in [0, 2, 500] {
             let out = root.join("isoforms.bed");
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let output = trackcluster()
                 .args(["clusterj", "--reads"])
                 .arg(&reads)
                 .arg("--reference")
@@ -172,7 +154,7 @@ fn clusterj_cli_retains_supported_three_prime_end_with_a_singleton_intermediate(
 
 #[test]
 fn clusterj_cli_terminal_evidence_crosses_production_batches_on_both_strands() {
-    let root = fresh_temp_dir("clusterj_terminal_production_batches");
+    let root = TestDir::new("clusterj_terminal_production_batches");
     let reads = root.join("reads.bed");
     let reference = root.join("reference.bed");
     let mut refs = String::new();
@@ -214,7 +196,7 @@ fn clusterj_cli_terminal_evidence_crosses_production_batches_on_both_strands() {
     for batch in [499, 500, 501] {
         for threads in [1, 2] {
             let out = root.join("isoforms.bed");
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let output = trackcluster()
                 .args(["clusterj", "--reads"])
                 .arg(&reads)
                 .arg("--reference")
@@ -267,29 +249,24 @@ fn clusterj_cli_terminal_evidence_crosses_production_batches_on_both_strands() {
 
 #[test]
 fn clusterj_matches_golden_outputs() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
     let golden_isoforms = repo_path("tests/golden/clusterj/isoform.bed");
     let golden_mapping = repo_path("tests/golden/clusterj/isoform.read_to_isoform.tsv");
     let golden_unused = repo_path("tests/golden/clusterj/isoform.unused.bed");
 
-    let out_dir = fresh_temp_dir("clusterj");
+    let out_dir = TestDir::new("clusterj");
     let out_bed = out_dir.join("isoform.bed");
 
-    let output = Command::new(exe)
-        .args([
-            "clusterj",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_bed.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run clusterj");
+    let output = run_trackcluster(&[
+        "clusterj",
+        "-s",
+        reads.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        out_bed.to_str().unwrap(),
+    ]);
     assert_success(&output, "clusterj golden run");
 
     let produced_isoforms = out_bed.clone();
@@ -312,16 +289,15 @@ fn clusterj_matches_golden_outputs() {
 
 #[test]
 fn single_gene_cluster_commands_reject_an_output_that_aliases_an_input() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let root = fresh_temp_dir("single_gene_output_alias");
+    let root = TestDir::new("single_gene_output_alias");
     let reads = root.join("reads.bed");
     let reference = root.join("reference.bed");
-    fs::copy(repo_path("tests/fixtures/reads.bed"), &reads).unwrap();
-    fs::copy(repo_path("tests/fixtures/ref.bed"), &reference).unwrap();
+    fs::copy(example("reads.bed"), &reads).unwrap();
+    fs::copy(example("ref.bed"), &reference).unwrap();
     let original = fs::read(&reads).unwrap();
 
     for command in ["clusterj", "cluster"] {
-        let output = Command::new(exe)
+        let output = trackcluster()
             .args([command, "--reads"])
             .arg(&reads)
             .arg("--reference")
@@ -341,24 +317,20 @@ fn single_gene_cluster_commands_reject_an_output_that_aliases_an_input() {
 
 #[test]
 fn clusterj_plain_bed_reference_is_protected_and_unmatched_reads_are_auditable() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
     let reads = repo_path("tests/fixtures/cluster_overlap/plain_reads.bed");
     let reference = repo_path("tests/fixtures/cluster_overlap/plain_ref.bed");
-    let out_dir = fresh_temp_dir("clusterj_plain_bed");
+    let out_dir = TestDir::new("clusterj_plain_bed");
     let out_bed = out_dir.join("isoform.bed");
 
-    let output = Command::new(exe)
-        .args([
-            "clusterj",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_bed.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run clusterj with plain BED12 inputs");
+    let output = run_trackcluster(&[
+        "clusterj",
+        "-s",
+        reads.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        out_bed.to_str().unwrap(),
+    ]);
 
     assert!(
         output.status.success(),
@@ -401,8 +373,7 @@ fn clusterj_plain_bed_reference_is_protected_and_unmatched_reads_are_auditable()
 
 #[test]
 fn clusterj_rejects_correction_that_would_create_an_empty_exon() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("clusterj_invalid_snap_input");
+    let input_dir = TestDir::new("clusterj_invalid_snap_input");
     let reads = input_dir.join("reads.bed");
     let reference = input_dir.join("reference.bed");
     fs::write(
@@ -415,31 +386,28 @@ fn clusterj_rejects_correction_that_would_create_an_empty_exon() {
         "chr1\t100\t210\tread\t100\t+\t100\t210\t0\t2\t1,9,\t0,101,\n",
     )
     .expect("write correction read");
-    let out_dir = fresh_temp_dir("clusterj_invalid_snap_output");
+    let out_dir = TestDir::new("clusterj_invalid_snap_output");
     let out_bed = out_dir.join("isoform.bed");
 
-    let output = Command::new(exe)
-        .args([
-            "clusterj",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_bed.to_str().unwrap(),
-            "--junction-correction-offset",
-            "15",
-            "--junction-correction-min-support",
-            "5",
-            "--sw-score",
-            "11",
-            "--sl-5prime-min-support",
-            "1",
-            "--sl-same-junction-5prime-offset",
-            "0",
-        ])
-        .output()
-        .expect("run clusterj invalid-snap regression");
+    let output = run_trackcluster(&[
+        "clusterj",
+        "-s",
+        reads.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        out_bed.to_str().unwrap(),
+        "--junction-correction-offset",
+        "15",
+        "--junction-correction-min-support",
+        "5",
+        "--sw-score",
+        "11",
+        "--sl-5prime-min-support",
+        "1",
+        "--sl-same-junction-5prime-offset",
+        "0",
+    ]);
     assert_success(&output, "clusterj invalid-snap regression");
 
     let unused = out_bed.with_extension("unused.bed");
@@ -448,10 +416,7 @@ fn clusterj_rejects_correction_that_would_create_an_empty_exon() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("rare_reads=1"));
 
     for path in [&out_bed, &unused] {
-        let validation = Command::new(exe)
-            .args(["validate-bed", "--input", path.to_str().unwrap()])
-            .output()
-            .expect("strictly validate clusterj regression output");
+        let validation = run_trackcluster(&["validate-bed", "--input", path.to_str().unwrap()]);
         assert_success(
             &validation,
             "strict validation of clusterj regression output",
@@ -461,28 +426,24 @@ fn clusterj_rejects_correction_that_would_create_an_empty_exon() {
 
 #[test]
 fn single_gene_cluster_commands_skip_only_bad_read_tracks() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("single_gene_bad_read_input");
+    let input_dir = TestDir::new("single_gene_bad_read_input");
     let reads = input_dir.join("dirty.bed");
-    let good = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).unwrap();
+    let good = fs::read_to_string(example("reads.bed")).unwrap();
     fs::write(&reads, format!("not-a-bed-record\n{good}")).unwrap();
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reference = example("ref.bed");
 
     for command in ["clusterj", "cluster"] {
-        let out_dir = fresh_temp_dir(&format!("single_gene_{command}_bad_read"));
+        let out_dir = TestDir::new(&format!("single_gene_{command}_bad_read"));
         let out_bed = out_dir.join("isoform.bed");
-        let output = Command::new(exe)
-            .args([
-                command,
-                "-s",
-                reads.to_str().unwrap(),
-                "-r",
-                reference.to_str().unwrap(),
-                "-o",
-                out_bed.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run single-gene clustering");
+        let output = run_trackcluster(&[
+            command,
+            "-s",
+            reads.to_str().unwrap(),
+            "-r",
+            reference.to_str().unwrap(),
+            "-o",
+            out_bed.to_str().unwrap(),
+        ]);
         assert!(
             output.status.success(),
             "{command} stopped on one bad read: {}",
@@ -496,20 +457,17 @@ fn single_gene_cluster_commands_skip_only_bad_read_tracks() {
     }
 
     let strict_out = input_dir.join("strict.bed");
-    let strict = Command::new(exe)
-        .args([
-            "clusterj",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            strict_out.to_str().unwrap(),
-            "--invalid-read-policy",
-            "fail",
-        ])
-        .output()
-        .expect("run strict single-gene clustering");
+    let strict = run_trackcluster(&[
+        "clusterj",
+        "-s",
+        reads.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        strict_out.to_str().unwrap(),
+        "--invalid-read-policy",
+        "fail",
+    ]);
     assert!(!strict.status.success());
     assert!(!strict_out.exists());
 }

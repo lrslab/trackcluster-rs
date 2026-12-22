@@ -616,23 +616,9 @@ pub(crate) fn gene_artifact_path(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::TestDir;
 
     use super::*;
-
-    fn fresh_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster_path_key_{prefix}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        path
-    }
 
     #[test]
     fn separates_biological_ids_from_bounded_path_keys() {
@@ -684,7 +670,7 @@ mod tests {
 
     #[test]
     fn mapping_round_trips_unicode_and_hashed_ids() {
-        let dir = fresh_temp_dir("mapping");
+        let dir = TestDir::new("mapping");
         let path = dir.join("sample_gene_paths.tsv");
         let genes = vec![
             GeneId::parse("GENEA").unwrap(),
@@ -693,12 +679,11 @@ mod tests {
         ];
         write_gene_path_map(&path, &genes).unwrap();
         assert_eq!(read_gene_path_map(&path).unwrap(), genes);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn pipeline_owned_tree_rejects_external_inputs_beneath_it() {
-        let parent = fresh_temp_dir("owned_input");
+        let parent = TestDir::new("owned_input");
         let root = parent.join("output");
         fs::create_dir_all(&root).unwrap();
         let reads = root.join("sample_novel.bed");
@@ -712,7 +697,6 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(fs::read_to_string(&reads).unwrap(), "source reads\n");
-        fs::remove_dir_all(parent).unwrap();
     }
 
     #[cfg(unix)]
@@ -720,7 +704,7 @@ mod tests {
     fn pipeline_owned_tree_rejects_symlinks_and_hard_links() {
         use std::os::unix::fs::symlink;
 
-        let parent = fresh_temp_dir("owned_aliases");
+        let parent = TestDir::new("owned_aliases");
         let root = parent.join("output");
         fs::create_dir_all(&root).unwrap();
         let input = parent.join("reads.bed");
@@ -744,7 +728,6 @@ mod tests {
         assert!(format!("{error:#}").contains("contains a multiply-linked file"));
 
         assert_eq!(fs::read_to_string(&input).unwrap(), "external reads\n");
-        fs::remove_dir_all(parent).unwrap();
     }
 
     #[cfg(unix)]
@@ -752,7 +735,7 @@ mod tests {
     fn rejects_a_destination_redirected_outside_root_by_symlink() {
         use std::os::unix::fs::symlink;
 
-        let parent = fresh_temp_dir("symlink");
+        let parent = TestDir::new("symlink");
         let root = parent.join("root");
         let outside = parent.join("outside");
         fs::create_dir_all(&root).unwrap();
@@ -764,7 +747,6 @@ mod tests {
             .expect_err("outside symlink must fail")
             .to_string();
         assert!(error.contains("escapes output root"), "{error}");
-        fs::remove_dir_all(parent).unwrap();
     }
 
     #[cfg(unix)]
@@ -772,7 +754,7 @@ mod tests {
     fn identity_marker_cannot_overwrite_an_external_symlink_target() {
         use std::os::unix::fs::symlink;
 
-        let parent = fresh_temp_dir("marker_symlink");
+        let parent = TestDir::new("marker_symlink");
         let root = parent.join("root");
         let outside = parent.join("outside.txt");
         let gene_dir = root.join("GENEA");
@@ -786,13 +768,12 @@ mod tests {
             .to_string();
         assert!(error.contains("escapes output root"), "{error}");
         assert_eq!(fs::read_to_string(&outside).unwrap(), "do-not-overwrite\n");
-        fs::remove_dir_all(parent).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn metadata_publication_preserves_hard_link_targets_and_rejects_wrong_identity() {
-        let parent = fresh_temp_dir("metadata_hard_links");
+        let parent = TestDir::new("metadata_hard_links");
         let root = parent.join("root");
         let gene_dir = root.join("GENEA");
         fs::create_dir_all(&gene_dir).unwrap();
@@ -812,7 +793,6 @@ mod tests {
         write_gene_path_map(&mapping, std::slice::from_ref(&gene)).unwrap();
         assert_eq!(fs::read_to_string(&protected).unwrap(), "protected reads\n");
         assert_eq!(read_gene_path_map(&mapping).unwrap(), vec![gene]);
-        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
@@ -829,7 +809,7 @@ mod tests {
 
     #[test]
     fn existing_gene_identity_is_checked_on_reads_and_writes() {
-        let root = fresh_temp_dir("marker_identity");
+        let root = TestDir::new("marker_identity");
         let gene = GeneId::parse("GeneA").unwrap();
         let directory = root.join("GeneA");
         fs::create_dir(&directory).unwrap();
@@ -842,6 +822,5 @@ mod tests {
             fs::read_to_string(directory.join(GENE_ID_MARKER_FILE)).unwrap(),
             "OtherGene\n"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -6,13 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{assert_success, TestDir};
-
-fn example(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples")
-        .join(name)
-}
+use common::{assert_success, example, trackcluster, TestDir};
 
 fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -44,7 +38,7 @@ fn flow(input: &Path, out: &Path, mode: &str) -> Command {
 }
 
 fn flow_with_mod_manifest(input: &Path, out: &Path, mode: &str, mods: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut command = trackcluster();
     command
         .arg(mode)
         .arg("--reference")
@@ -96,7 +90,7 @@ fn inputs() -> TestDir {
 }
 
 fn count(input: &Path, out: &Path, assignment: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut command = trackcluster();
     command
         .args(["count", "--reference"])
         .arg(input.join("ref.bed"))
@@ -107,7 +101,7 @@ fn count(input: &Path, out: &Path, assignment: &str) -> Command {
 }
 
 fn summary(out: &Path, destination: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut command = trackcluster();
     command
         .args(["mod-site-summary", "--sites"])
         .arg(out.join("gene.isoform_mod_sites.tsv"))
@@ -127,7 +121,7 @@ fn assert_optional_results_invalid(out: &Path, destination: &Path) {
     }
     rejected(&summary(out, destination).output().unwrap(), "stale");
     rejected(
-        &Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        &trackcluster()
             .args(["mod-contrast", "--design"])
             .arg(out.join("gene.isoform_mod_design.tsv"))
             .arg("--contrasts")

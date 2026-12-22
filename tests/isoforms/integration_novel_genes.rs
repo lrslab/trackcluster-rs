@@ -1,33 +1,15 @@
-mod common;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, bed_on, lines, trackcluster, TestDir};
 use trackcluster_rs::io::bed::read_bed12;
 use trackcluster_rs::model::Transcript;
 
 fn bed(name: &str, chrom: &str, strand: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!("{chrom}\t{start}\t{end}\t{name}\t0\t{strand}\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n", exons.len(), gene.unwrap_or("none"))
+    bed_on(chrom, strand, name, exons, gene)
 }
 
 fn reads(prefix: &str, count: usize, chrom: &str, strand: &str, exons: &[(u32, u32)]) -> String {
@@ -62,7 +44,7 @@ fn flow(input: &Path, out: &Path) -> Command {
 }
 
 fn flow_with_prefix(input: &Path, out: &Path, prefix: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut cmd = trackcluster();
     cmd.args(["flow", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--reads")
@@ -74,7 +56,7 @@ fn flow_with_prefix(input: &Path, out: &Path, prefix: &str) -> Command {
 }
 
 fn recount(input: &Path, out: &Path, mode: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut cmd = trackcluster();
     cmd.args(["flow", "--count-only", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--output-root")
@@ -100,14 +82,6 @@ fn count_sum(out: &Path) -> f64 {
         .records()
         .map(|r| r.unwrap()[2].parse::<f64>().unwrap())
         .sum()
-}
-
-fn lines(path: impl AsRef<Path>) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }
 
 fn rejected(output: Output, text: &str) {
@@ -137,7 +111,7 @@ fn discovery_is_opt_in_and_joins_the_catalog_counts_and_recounts() {
     );
     assert_eq!(count_sum(&out), 21.0);
     assert_eq!(
-        lines(out.join("sample_gene.txt")),
+        lines(&out.join("sample_gene.txt")),
         ["KNOWN", "NOVEL_chr1_1000_1100_f"]
     );
     let novel = catalog(out.join("sample_isoform_novel.bed"));
@@ -273,7 +247,7 @@ fn merging_respects_chromosome_strand_bookends_and_input_order() {
         "reverse order",
     );
     assert_eq!(
-        lines(a.join("sample_gene.txt")),
+        lines(&a.join("sample_gene.txt")),
         [
             "NOVEL_chr1_1000_1100_f",
             "NOVEL_chr1_1000_1100_r",
@@ -312,7 +286,7 @@ fn supported_discovered_isoforms_exclude_regions_without_excluding_the_opposite_
                 .unwrap(),
             "supported subtraction",
         );
-        let genes = lines(out.join("sample_gene.txt"));
+        let genes = lines(&out.join("sample_gene.txt"));
         assert!(genes.contains(&"NOVEL_chr1_300_450_r".to_owned()));
         assert_eq!(
             genes.contains(&"NOVEL_chr1_300_450_f".to_owned()),
@@ -367,7 +341,7 @@ fn raising_threshold_or_disabling_discovery_never_reuses_old_novel_folders() {
             "stale {suffix}"
         );
     }
-    assert_eq!(lines(out.join("sample_gene.txt")), ["KNOWN"]);
+    assert_eq!(lines(&out.join("sample_gene.txt")), ["KNOWN"]);
 }
 
 #[test]
@@ -535,7 +509,7 @@ fn invalid_or_inapplicable_discovery_options_fail_before_output_creation() {
     }
     let out = input.join("must-not-exist");
     rejected(
-        Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        trackcluster()
             .args(["flow-gene", "--reference"])
             .arg(input.join("ref.bed"))
             .arg("--reads")
@@ -559,7 +533,7 @@ fn pooled_samples_keep_distinct_molecules_and_include_novel_counts_per_sample() 
     )
     .unwrap();
     let out = TestDir::new("novel-pooled");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--manifest")
@@ -764,7 +738,7 @@ fn novel_assignments_feed_modification_and_polya_outputs_and_invalidate_on_recou
     )
     .unwrap();
     let out = TestDir::new("novel-assays");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--manifest")

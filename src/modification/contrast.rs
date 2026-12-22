@@ -632,22 +632,10 @@ pub fn write_contrasts_tsv<W: Write>(writer: W, rows: &[ContrastRow]) -> anyhow:
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-
-    fn temp_file(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "trackcluster-contrast-{label}-{}-{nonce}",
-            std::process::id()
-        ))
-    }
 
     fn design_row(
         sample: &str,
@@ -662,7 +650,8 @@ mod tests {
 
     #[test]
     fn calculates_all_three_effect_only_contrasts_without_p_values() {
-        let design = temp_file("design.tsv");
+        let dir = TestDir::new("contrast");
+        let design = dir.join("design.tsv");
         let mut text = format!("{}\n", DESIGN_COLUMNS.join("\t"));
         text.push_str(&design_row("S1", "control", "i1", 8, 2));
         text.push_str(&design_row("S1", "control", "i2", 2, 8));
@@ -699,11 +688,11 @@ mod tests {
         assert!(rows.iter().all(|row| row.p_value.is_none()
             && row.q_value.is_none()
             && row.method == "effect_only"));
-        let _ = fs::remove_file(design);
     }
 
     #[test]
     fn rejects_isoform_and_group_self_comparisons_from_tsv() {
+        let dir = TestDir::new("contrast");
         for (label, row, expected) in [
             (
                 "same-isoform",
@@ -726,17 +715,17 @@ mod tests {
                 "group_a and group_b to differ",
             ),
         ] {
-            let path = temp_file(label);
+            let path = dir.join(label);
             fs::write(&path, format!("{}\n{row}", SPEC_COLUMNS.join("\t"))).unwrap();
             let error = read_contrast_specs(&path).unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
-            let _ = fs::remove_file(path);
         }
     }
 
     #[test]
     fn calculate_contrasts_revalidates_programmatic_specs_before_reading_design() {
-        let missing_design = temp_file("missing-design.tsv");
+        let dir = TestDir::new("contrast");
+        let missing_design = dir.join("missing-design.tsv");
         let spec = ContrastSpec {
             contrast_type: ContrastType::IsoformEffect,
             assay_id: "a1".to_owned(),

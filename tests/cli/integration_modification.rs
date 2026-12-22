@@ -1,11 +1,9 @@
-mod common;
-
 use std::fs;
 use std::num::NonZero;
 use std::path::Path;
 use std::process::Command;
 
-use common::TestDir;
+use crate::common::TestDir;
 use noodles_bam as bam;
 use noodles_sam as sam;
 use sam::alignment::io::Write;

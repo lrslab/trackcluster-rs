@@ -37,33 +37,16 @@ pub fn write_pooled_reads(sample_rows: &[SampleRow], out_path: &Path) -> anyhow:
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::io::manifest::SampleRow;
 
     use super::*;
 
-    fn fresh_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "trackcluster_rs_pool_{}_{}_{}",
-            prefix,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
     #[test]
     fn writes_pooled_reads_with_sample_prefixes() {
-        let dir = fresh_temp_dir("prefix");
+        let dir = TestDir::new("prefix");
         let s1 = dir.join("S1.reads.bed");
         let s2 = dir.join("S2.reads.bed");
         fs::write(&s1, "chr1\t0\t10\tr1\t0\t+\t0\t10\t0\t1\t10,\t0,\n").unwrap();

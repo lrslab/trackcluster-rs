@@ -669,10 +669,10 @@ pub(crate) fn run_count_multi_unique_for_mode(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
     use std::io;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
 
@@ -713,15 +713,7 @@ mod tests {
 
     #[test]
     fn grouped_outputs_include_an_empty_group_table() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time before Unix epoch")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "trackcluster-count-multi-empty-group-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("count-multi-empty-group");
         let prefix = dir.join("result");
         let result = MultiSampleCountResult {
             matrix_rows: Vec::new(),
@@ -748,8 +740,6 @@ mod tests {
         assert!(outputs.group_tsv.is_none());
         assert!(!append_suffix(&prefix, ".isoform_usage.group.tsv").exists());
         assert!(!unique_assignment_provenance_path(&prefix).exists());
-
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn make_tx(name: &str, name2: &str, gene: &str) -> Transcript {
@@ -758,15 +748,7 @@ mod tests {
 
     #[test]
     fn reading_sample_reads_always_tags_the_raw_identifier() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time before Unix epoch")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "trackcluster-count-multi-tagged-raw-id-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("count-multi-tagged-id");
         let reads_path = dir.join("reads.bed");
         let read = make_tx("S1::r1", "none", "GENEA");
         crate::io::bed::write_bed12(&reads_path, std::iter::once(&read)).unwrap();
@@ -779,40 +761,16 @@ mod tests {
         let reads = read_tagged_sample_reads(&rows).unwrap();
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].name, "S1::S1::r1");
-
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn make_tx_with_exons(name: &str, name2: &str, gene: &str, exons: &[(u32, u32)]) -> Transcript {
-        let tx_start = exons.iter().map(|(start, _)| *start).min().unwrap();
-        let tx_end = exons.iter().map(|(_, end)| *end).max().unwrap();
-        let exons = exons
-            .iter()
-            .map(|(start, end)| Interval::new(Coord::new(*start), Coord::new(*end)).unwrap())
-            .collect::<Vec<_>>();
-        Transcript::new(
-            "chr1".to_owned(),
+        crate::test_support::transcript(
+            "chr1",
             Strand::Plus,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
+            name,
             exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(tx_start),
-                thick_end: Coord::new(tx_end),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![
-                    name2.to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "-1,".to_owned(),
-                    "isoform_anno".to_owned(),
-                    gene.to_owned(),
-                ],
-            },
+            &[name2, "none", "none", "-1,", "isoform_anno", gene],
         )
-        .unwrap()
     }
 
     fn sample_rows() -> Vec<SampleRow> {
@@ -832,72 +790,38 @@ mod tests {
 
     #[test]
     fn counts_by_sample_and_gene_proportions() {
-        let references = vec![make_tx("ref_a", "ref_a", "GENEA")];
-        let isoforms = vec![
+        let isoforms = [
             make_tx("iso1", "S1::r1,S1::r2,S2::r3,|0", "GENEA"),
             make_tx("iso2", "S1::r2,S2::r4,|0", "GENEA"),
         ];
-
-        let result = count_multi_by_subreads(&isoforms, &references, &sample_rows()).unwrap();
-
-        assert_eq!(result.matrix_rows.len(), 2);
-        assert_eq!(result.matrix_rows[0].isoform_id, "iso1");
-        assert!((result.matrix_rows[0].counts[0] - 1.5).abs() < 1e-9);
-        assert!((result.matrix_rows[0].counts[1] - 1.0).abs() < 1e-9);
-        assert_eq!(result.matrix_rows[1].isoform_id, "iso2");
-        assert!((result.matrix_rows[1].counts[0] - 0.5).abs() < 1e-9);
-        assert!((result.matrix_rows[1].counts[1] - 1.0).abs() < 1e-9);
-
-        assert_eq!(result.long_rows.len(), 4);
-        let s1_total: f64 = result
-            .long_rows
-            .iter()
-            .filter(|row| row.sample == "S1")
-            .map(|row| row.proportion)
-            .sum();
-        let s2_total: f64 = result
-            .long_rows
-            .iter()
-            .filter(|row| row.sample == "S2")
-            .map(|row| row.proportion)
-            .sum();
-        assert!((s1_total - 1.0).abs() < 1e-9);
-        assert!((s2_total - 1.0).abs() < 1e-9);
-
-        assert_eq!(result.group_rows.len(), 4);
-    }
-
-    #[test]
-    fn mapping_counts_match_subread_counts() {
-        let references = vec![make_tx("ref_a", "ref_a", "GENEA")];
-        let isoforms = vec![
-            make_tx("iso1", "S1::r1,S1::r2,S2::r3,|0", "GENEA"),
-            make_tx("iso2", "S1::r2,S2::r4,|0", "GENEA"),
-        ];
-        let mapping = vec![
+        let pairs = [
             ("S1::r1".to_owned(), "iso1".to_owned()),
             ("S1::r2".to_owned(), "iso1".to_owned()),
             ("S1::r2".to_owned(), "iso2".to_owned()),
             ("S2::r3".to_owned(), "iso1".to_owned()),
             ("S2::r4".to_owned(), "iso2".to_owned()),
         ];
-
-        let by_subreads = count_multi_by_subreads(&isoforms, &references, &sample_rows()).unwrap();
-        let by_mapping =
-            count_multi_by_read_to_isoform(&isoforms, &mapping, &sample_rows()).unwrap();
-
-        assert_eq!(by_subreads.matrix_rows.len(), by_mapping.matrix_rows.len());
-        for (left, right) in by_subreads
-            .matrix_rows
-            .iter()
-            .zip(by_mapping.matrix_rows.iter())
-        {
-            assert_eq!(left.gene, right.gene);
-            assert_eq!(left.isoform_id, right.isoform_id);
-            assert_eq!(left.counts.len(), right.counts.len());
-            for (l, r) in left.counts.iter().zip(right.counts.iter()) {
-                assert!((l - r).abs() < 1e-9);
-            }
+        let samples = sample_rows();
+        let result = count_multi_by_subreads(&isoforms, &[], &samples).unwrap();
+        assert_eq!(
+            result,
+            count_multi_by_read_to_isoform(&isoforms, &pairs, &samples).unwrap()
+        );
+        assert_eq!(result.matrix_rows.len(), 2);
+        assert_eq!(result.matrix_rows[0].isoform_id, "iso1");
+        assert_eq!(result.matrix_rows[0].counts, [1.5, 1.0]);
+        assert_eq!(result.matrix_rows[1].isoform_id, "iso2");
+        assert_eq!(result.matrix_rows[1].counts, [0.5, 1.0]);
+        assert_eq!(result.long_rows.len(), 4);
+        assert_eq!(result.group_rows.len(), 4);
+        for sample in ["S1", "S2"] {
+            let total: f64 = result
+                .long_rows
+                .iter()
+                .filter(|row| row.sample == sample)
+                .map(|row| row.proportion)
+                .sum();
+            assert!((total - 1.0).abs() < 1e-9, "{sample}: {total}");
         }
     }
 
@@ -983,24 +907,14 @@ mod tests {
     }
 
     #[test]
-    fn errors_when_read_name_has_no_sample_prefix() {
-        let references = vec![make_tx("ref_a", "ref_a", "GENEA")];
-        let isoforms = vec![make_tx("iso1", "r1,|0", "GENEA")];
-
-        let err = count_multi_by_subreads(&isoforms, &references, &sample_rows())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("missing sample prefix"));
-    }
-
-    #[test]
-    fn errors_on_unknown_sample_prefix() {
-        let references = vec![make_tx("ref_a", "ref_a", "GENEA")];
-        let isoforms = vec![make_tx("iso1", "S3::r1,|0", "GENEA")];
-
-        let err = count_multi_by_subreads(&isoforms, &references, &sample_rows())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown sample"));
+    fn read_ids_require_a_known_sample_prefix() {
+        for (id, reason) in [
+            ("r1,|0", "missing sample prefix"),
+            ("S3::r1,|0", "unknown sample"),
+        ] {
+            let isoforms = [make_tx("iso1", id, "GENEA")];
+            let err = count_multi_by_subreads(&isoforms, &[], &sample_rows()).unwrap_err();
+            assert!(err.to_string().contains(reason), "{id}: {err}");
+        }
     }
 }

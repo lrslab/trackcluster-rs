@@ -452,8 +452,8 @@ pub fn run(args: Args) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
@@ -469,15 +469,7 @@ mod tests {
 
     #[test]
     fn nested_manifest_inputs_cannot_alias_generated_outputs() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "trackcluster-mod-aggregate-alias-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).unwrap();
+        let root = TestDir::new("mod-aggregate-alias");
         let observations = root.join("result.isoform_mod_design.tsv");
         let metadata = root.join("assay.json");
         fs::write(&observations, "input\n").unwrap();
@@ -500,6 +492,5 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_to_string(&observations).unwrap(), "input\n");
-        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -78,34 +78,12 @@ pub fn junctions_subset(a: &Transcript, b: &Transcript) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Strand, Transcript};
+    use crate::model::{Strand, Transcript};
 
     use super::*;
 
     fn make_tx(chrom: &str, strand: Strand, name: &str, exons: &[(u32, u32)]) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| crate::model::Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
-            exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(tx_start),
-                thick_end: Coord::new(tx_end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
+        crate::test_support::transcript(chrom, strand, name, exons, &[])
     }
 
     #[test]

@@ -66,53 +66,27 @@ impl Interval {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     #[test]
-    fn overlaps_half_open_truth_table() {
-        let a = Interval::new(Coord::new(0), Coord::new(1)).unwrap();
-        let b = Interval::new(Coord::new(1), Coord::new(2)).unwrap();
-        assert!(!a.overlaps(b));
-        assert!(!b.overlaps(a));
-
-        let a = Interval::new(Coord::new(0), Coord::new(2)).unwrap();
-        let b = Interval::new(Coord::new(1), Coord::new(2)).unwrap();
-        assert!(a.overlaps(b));
-        assert!(b.overlaps(a));
-
-        let a = Interval::new(Coord::new(5), Coord::new(5)).unwrap();
-        let b = Interval::new(Coord::new(5), Coord::new(6)).unwrap();
-        assert!(!a.overlaps(b));
-        assert!(!b.overlaps(a));
-
-        let a = Interval::new(Coord::new(5), Coord::new(5)).unwrap();
-        let b = Interval::new(Coord::new(4), Coord::new(6)).unwrap();
-        assert!(!a.overlaps(b));
-        assert!(!b.overlaps(a));
-    }
-
-    proptest! {
-        #[test]
-        fn overlap_is_symmetric(a0 in 0u32..1000, a1 in 0u32..1000, b0 in 0u32..1000, b1 in 0u32..1000) {
-            let (a_start, a_end) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
-            let (b_start, b_end) = if b0 <= b1 { (b0, b1) } else { (b1, b0) };
-
-            let a = Interval::new(Coord::new(a_start), Coord::new(a_end)).unwrap();
-            let b = Interval::new(Coord::new(b_start), Coord::new(b_end)).unwrap();
-
-            prop_assert_eq!(a.overlaps(b), b.overlaps(a));
-            prop_assert_eq!(a.overlap_len(b) > 0, a.overlaps(b));
-        }
-
-        #[test]
-        fn empty_intervals_never_overlap(x in 0u32..1000, b0 in 0u32..1000, b1 in 0u32..1000) {
-            let (b_start, b_end) = if b0 <= b1 { (b0, b1) } else { (b1, b0) };
-            let empty = Interval::new(Coord::new(x), Coord::new(x)).unwrap();
-            let b = Interval::new(Coord::new(b_start), Coord::new(b_end)).unwrap();
-
-            prop_assert_eq!(empty.overlap_len(b), 0);
-            prop_assert!(!empty.overlaps(b));
-            prop_assert!(!b.overlaps(empty));
+    fn half_open_overlap_matches_shared_bases() {
+        // All endpoint orderings, including touching and empty intervals.
+        for origin in [0, u32::MAX - 6] {
+            let mut intervals = Vec::new();
+            for start in origin..=origin + 6 {
+                for end in start..=origin + 6 {
+                    intervals.push(Interval::new(Coord::new(start), Coord::new(end)).unwrap());
+                }
+            }
+            for &a in &intervals {
+                for &b in &intervals {
+                    let bases = b.start.get()..b.end.get();
+                    let shared = (a.start.get()..a.end.get())
+                        .filter(|p| bases.contains(p))
+                        .count() as u32;
+                    assert_eq!(a.overlap_len(b), shared, "{a:?} and {b:?}");
+                    assert_eq!(a.overlaps(b), shared != 0, "{a:?} and {b:?}");
+                }
+            }
         }
     }
 }

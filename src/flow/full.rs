@@ -2069,26 +2069,10 @@ pub(crate) fn run_full_flow_with_single_gene(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::TestDir;
 
     use super::*;
     use crate::flow::artifact_manifest::read_run_manifest;
-
-    fn fresh_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "trackcluster_rs_full_{}_{}_{}",
-            prefix,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
 
     fn batch_options(root: &Path) -> BatchRunOptions {
         BatchRunOptions {
@@ -2116,7 +2100,7 @@ mod tests {
 
     #[test]
     fn empty_reads_invalidate_stale_manifest_and_outputs() {
-        let root = fresh_temp_dir("empty_reads_stale_outputs");
+        let root = TestDir::new("empty_reads_stale_outputs");
         let gene = GeneId::parse("GENEA").unwrap();
         let gene_dir = gene_dir_path(&root, &gene).unwrap();
         fs::create_dir_all(&gene_dir).unwrap();
@@ -2156,12 +2140,11 @@ mod tests {
         let downsample_text = fs::read_to_string(&downsample).unwrap();
         assert!(downsample_text.starts_with("gene\toriginal_reads\tsampled_reads"));
         assert!(!downsample_text.contains("stale biological result"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn comment_only_reads_are_a_distinct_empty_outcome() {
-        let root = fresh_temp_dir("comment_only_reads");
+        let root = TestDir::new("comment_only_reads");
         let gene = GeneId::parse("GENEA").unwrap();
         let gene_dir = gene_dir_path(&root, &gene).unwrap();
         fs::create_dir_all(&gene_dir).unwrap();
@@ -2182,13 +2165,12 @@ mod tests {
         assert!(gene_dir.join(MANIFEST_FILE_NAME).is_file());
         let isoform = gene_artifact_path(&root, &gene, "_simple_coveragej.bed").unwrap();
         assert_eq!(fs::metadata(isoform).unwrap().len(), 0);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn count_only_preflight_preserves_merged_outputs_when_gene_artifact_is_missing() {
-        let root = fresh_temp_dir("count_only_missing_artifact");
-        let input_root = fresh_temp_dir("count_only_missing_artifact_input");
+        let root = TestDir::new("count_only_missing_artifact");
+        let input_root = TestDir::new("count_only_missing_artifact_input");
         let reference = input_root.join("reference.bed");
         fs::write(
             &reference,
@@ -2222,7 +2204,7 @@ mod tests {
             reads: None,
             manifest: None,
             reference,
-            output_root: root.clone(),
+            output_root: root.to_path_buf(),
             prefix: "sample".to_owned(),
             prepare: PrepareConfig::default(),
             clustering: ClusteringConfig::default(),
@@ -2247,8 +2229,6 @@ mod tests {
                 "old complete generation\n"
             );
         }
-        fs::remove_dir_all(root).unwrap();
-        fs::remove_dir_all(input_root).unwrap();
     }
 
     #[test]
@@ -2259,7 +2239,7 @@ mod tests {
         // 1,200 and each of the last eight about 700: the reads with the lowest starts,
         // which on the minus strand are those with the furthest 3' ends, were kept too
         // often.
-        let dir = fresh_temp_dir("read_cap_is_even");
+        let dir = TestDir::new("read_cap_is_even");
         let reads = dir.join("reads.bed");
         let rows: String = (0..5_000)
             .map(|row| {
@@ -2288,12 +2268,11 @@ mod tests {
                 "tenth {tenth} of the file kept {count} reads, not about 800: {kept:?}"
             );
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn downsample_metadata_round_trips_and_accepts_legacy_records() {
-        let dir = fresh_temp_dir("downsample_metadata_round_trip");
+        let dir = TestDir::new("downsample_metadata_round_trip");
         let path = dir.join("downsample.tsv");
         let record = DownsampleRecord {
             gene: "GENEA".to_owned(),
@@ -2324,7 +2303,7 @@ mod tests {
 
     #[test]
     fn downsample_metadata_rejects_invalid_counts_and_scales() {
-        let dir = fresh_temp_dir("downsample_metadata_invalid");
+        let dir = TestDir::new("downsample_metadata_invalid");
         let path = dir.join("downsample.tsv");
         let header = "gene\toriginal_reads\tsampled_reads\tscale_factor\tseed\ttarget_reads\tinput_fingerprint\n";
         for (record, expected_error) in [
@@ -2357,7 +2336,7 @@ mod tests {
 
     #[test]
     fn merge_files_adds_newline_only_when_missing() {
-        let dir = fresh_temp_dir("merge_files_newline");
+        let dir = TestDir::new("merge_files_newline");
         let in1 = dir.join("in1.txt");
         let in2 = dir.join("in2.txt");
         let in3 = dir.join("in3.txt");
@@ -2374,7 +2353,7 @@ mod tests {
 
     #[test]
     fn failed_merge_preserves_previously_published_output() {
-        let dir = fresh_temp_dir("merge_files_atomic_failure");
+        let dir = TestDir::new("merge_files_atomic_failure");
         let input = dir.join("input.txt");
         let missing = dir.join("missing.txt");
         let out = dir.join("out.txt");
@@ -2393,7 +2372,7 @@ mod tests {
 
     #[test]
     fn duplicate_merged_isoform_ids_are_rejected_before_atomic_publish() {
-        let dir = fresh_temp_dir("duplicate_merged_isoform_ids");
+        let dir = TestDir::new("duplicate_merged_isoform_ids");
         let first = dir.join("first.bed");
         let second = dir.join("second.bed");
         let out = dir.join("catalog.bed");
@@ -2416,7 +2395,7 @@ mod tests {
 
     #[test]
     fn identical_multi_gene_reference_isoforms_are_merged_once() {
-        let dir = fresh_temp_dir("identical_multi_gene_reference_isoform");
+        let dir = TestDir::new("identical_multi_gene_reference_isoform");
         let first = dir.join("first.bed");
         let second = dir.join("second.bed");
         let out = dir.join("catalog.bed");
@@ -2435,7 +2414,7 @@ mod tests {
 
     #[test]
     fn unique_assignment_rejects_missing_gene_folder_reads() {
-        let dir = fresh_temp_dir("unique_requires_gene_reads");
+        let dir = TestDir::new("unique_requires_gene_reads");
         let gene = "GENEA".to_owned();
         let gene_dir = dir.join(&gene);
         fs::create_dir_all(&gene_dir).unwrap();
@@ -2489,7 +2468,7 @@ mod tests {
 
     #[test]
     fn unique_assignment_rejects_a_molecule_selected_in_two_genes() {
-        let dir = fresh_temp_dir("unique_rejects_shared_molecule");
+        let dir = TestDir::new("unique_rejects_shared_molecule");
         write_shared_read_gene_folders(&dir);
 
         let error = select_unique_read_to_isoform_by_gene(
@@ -2514,7 +2493,7 @@ mod tests {
 
     #[test]
     fn downsampling_rejects_a_molecule_prepared_into_two_genes() {
-        let dir = fresh_temp_dir("downsample_rejects_shared_molecule");
+        let dir = TestDir::new("downsample_rejects_shared_molecule");
         write_shared_read_gene_folders(&dir);
         let genes = ["GENEA".to_owned(), "GENEB".to_owned()];
         let sampled = |gene: &str| DownsampleRecord {
@@ -2546,7 +2525,7 @@ mod tests {
 
     #[test]
     fn unique_assignment_isolated_to_each_gene_folder() {
-        let dir = fresh_temp_dir("unique_gene_folder_isolation");
+        let dir = TestDir::new("unique_gene_folder_isolation");
         let gene_a = "GENEA".to_owned();
         let gene_b = "GENEB".to_owned();
         let gene_a_dir = dir.join(&gene_a);

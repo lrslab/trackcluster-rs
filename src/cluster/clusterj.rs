@@ -3654,11 +3654,12 @@ pub fn try_clusterj_with_runtime_options_and_summary(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::scored_transcript;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use proptest::prelude::*;
 
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::model::{Coord, Interval, Strand, Transcript};
 
     use super::*;
 
@@ -3686,7 +3687,7 @@ mod tests {
                         } else {
                             exons[0].0 += i % 7;
                         }
-                        make_tx(&format!("r{i}"), strand, &exons, "nanopore_read", 1)
+                        read_tx(&format!("r{i}"), strand, &exons, 1)
                     })
                     .collect();
                 if batch > 0 {
@@ -3735,34 +3736,10 @@ mod tests {
     #[cfg(feature = "protect-supported-subchains")]
     #[test]
     fn supported_suffix_rejects_correction_only_votes_and_pools_containers() {
-        let a = make_tx(
-            "a",
-            Strand::Plus,
-            &[(296, 400), (500, 600)],
-            "nanopore_read",
-            1,
-        );
-        let b = make_tx(
-            "b",
-            Strand::Plus,
-            &[(100, 107), (300, 400), (500, 600)],
-            "nanopore_read",
-            1,
-        );
-        let c = make_tx(
-            "c",
-            Strand::Plus,
-            &[(110, 123), (300, 400), (500, 600)],
-            "nanopore_read",
-            1,
-        );
-        let different = make_tx(
-            "d",
-            Strand::Plus,
-            &[(296, 402), (500, 600)],
-            "nanopore_read",
-            1,
-        );
+        let a = read_tx("a", Strand::Plus, &[(296, 400), (500, 600)], 1);
+        let b = read_tx("b", Strand::Plus, &[(100, 107), (300, 400), (500, 600)], 1);
+        let c = read_tx("c", Strand::Plus, &[(110, 123), (300, 400), (500, 600)], 1);
+        let different = read_tx("d", Strand::Plus, &[(296, 402), (500, 600)], 1);
         let ok = |n: usize, corrected: usize, second: bool, reference: bool| {
             let mut originals = vec![a.clone(); n];
             let mut raw: Vec<_> = (0..n).map(|i| Track::read(a.clone(), i)).collect();
@@ -3798,12 +3775,10 @@ mod tests {
         for _ in 0..64 {
             let mut tracks = (0..12)
                 .map(|index| {
-                    Track::reference(make_tx(
+                    Track::reference(reference_tx(
                         &format!("isoform_{index:02}"),
                         Strand::Plus,
                         &[(100, 200)],
-                        "isoform_anno",
-                        100,
                     ))
                 })
                 .collect::<Vec<_>>();
@@ -3825,6 +3800,18 @@ mod tests {
         }
     }
 
+    fn reference_tx(name: &str, strand: Strand, exons: &[(u32, u32)]) -> Transcript {
+        make_tx(name, strand, exons, "isoform_anno", 100)
+    }
+
+    fn read_tx(name: &str, strand: Strand, exons: &[(u32, u32)], score: u32) -> Transcript {
+        make_tx(name, strand, exons, "nanopore_read", score)
+    }
+
+    fn read_track(name: &str, strand: Strand, exons: &[(u32, u32)], score: u32) -> Track {
+        make_track(name, strand, exons, "nanopore_read", score)
+    }
+
     fn make_tx(
         name: &str,
         strand: Strand,
@@ -3843,38 +3830,15 @@ mod tests {
         ttype: &str,
         score: u32,
     ) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            chrom.to_owned(),
+        scored_transcript(
+            chrom,
             strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
+            name,
             exons,
-            Bed12Attrs {
-                score,
-                thick_start: Coord::new(0),
-                thick_end: Coord::new(0),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![
-                    name.to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "-1,".to_owned(),
-                    ttype.to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                ],
-            },
+            score,
+            Some((0, 0)),
+            &[name, "none", "none", "-1,", ttype, "none", "none", "none"],
         )
-        .unwrap()
     }
 
     fn make_plain_tx_on(
@@ -3884,29 +3848,7 @@ mod tests {
         exons: &[(u32, u32)],
         score: u32,
     ) -> Transcript {
-        let tx_start = exons.iter().map(|(start, _)| *start).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, end)| *end).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(start, end)| Interval::new(Coord::new(*start), Coord::new(*end)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
-            exons,
-            Bed12Attrs {
-                score,
-                thick_start: Coord::new(tx_start),
-                thick_end: Coord::new(tx_end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
+        scored_transcript(chrom, strand, name, exons, score, None, &[])
     }
 
     fn make_track(
@@ -3973,39 +3915,14 @@ mod tests {
     #[test]
     fn junction_simple_merge_matches_naive_on_suffix_and_equal_cases() {
         let mut tracks = vec![
-            make_track(
-                "short_equal",
-                Strand::Plus,
-                &[(120, 150), (200, 240)],
-                "nanopore_read",
-                0,
-            ),
-            make_track(
-                "long_equal_1",
-                Strand::Plus,
-                &[(100, 150), (200, 260)],
-                "nanopore_read",
-                0,
-            ),
-            make_track(
-                "long_equal_2",
-                Strand::Plus,
-                &[(90, 150), (200, 270)],
-                "nanopore_read",
-                0,
-            ),
-            make_track(
-                "short_suffix",
-                Strand::Plus,
-                &[(200, 250), (300, 350)],
-                "nanopore_read",
-                0,
-            ),
-            make_track(
+            read_track("short_equal", Strand::Plus, &[(120, 150), (200, 240)], 0),
+            read_track("long_equal_1", Strand::Plus, &[(100, 150), (200, 260)], 0),
+            read_track("long_equal_2", Strand::Plus, &[(90, 150), (200, 270)], 0),
+            read_track("short_suffix", Strand::Plus, &[(200, 250), (300, 350)], 0),
+            read_track(
                 "long_suffix",
                 Strand::Plus,
                 &[(100, 150), (200, 250), (300, 350)],
-                "nanopore_read",
                 0,
             ),
         ];
@@ -4079,25 +3996,22 @@ mod tests {
     #[test]
     fn exact_duplicate_target_pruning_matches_naive_kept_outputs() {
         let mut tracks = vec![
-            make_track(
+            read_track(
                 "dup_a",
                 Strand::Plus,
                 &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 0,
             ),
-            make_track(
+            read_track(
                 "longer_same_junction",
                 Strand::Plus,
                 &[(90, 110), (120, 130), (140, 160)],
-                "nanopore_read",
                 0,
             ),
-            make_track(
+            read_track(
                 "dup_b",
                 Strand::Plus,
                 &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 0,
             ),
             make_track(
@@ -4122,18 +4036,16 @@ mod tests {
     #[test]
     fn fuzzy_same_junction_merge_uses_offset() {
         let tracks = vec![
-            make_track(
+            read_track(
                 "long_chain",
                 Strand::Plus,
                 &[(100, 150), (200, 250), (300, 350)],
-                "nanopore_read",
                 0,
             ),
-            make_track(
+            read_track(
                 "near_chain",
                 Strand::Plus,
                 &[(102, 154), (204, 249), (304, 348)],
-                "nanopore_read",
                 0,
             ),
         ];
@@ -4174,26 +4086,18 @@ mod tests {
 
     #[test]
     fn clusterj_fuzzy_same_junction_uses_junction_correction_offset() {
-        let refs = vec![make_tx(
-            "ref_anchor",
-            Strand::Plus,
-            &[(50, 500)],
-            "isoform_anno",
-            100,
-        )];
+        let refs = vec![reference_tx("ref_anchor", Strand::Plus, &[(50, 500)])];
         let reads = vec![
-            make_tx(
+            read_tx(
                 "long_chain",
                 Strand::Plus,
                 &[(100, 150), (200, 250), (300, 350)],
-                "nanopore_read",
                 1,
             ),
-            make_tx(
+            read_tx(
                 "near_chain",
                 Strand::Plus,
                 &[(102, 154), (204, 249), (304, 348)],
-                "nanopore_read",
                 1,
             ),
         ];
@@ -4304,20 +4208,8 @@ mod tests {
 
     #[test]
     fn junction_correction_snaps_low_coverage_sites_and_rebuilds_exons() {
-        let reference = make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (200, 210)],
-            "isoform_anno",
-            100,
-        );
-        let read = make_tx(
-            "read",
-            Strand::Plus,
-            &[(100, 111), (201, 210)],
-            "nanopore_read",
-            1,
-        );
+        let reference = reference_tx("ref", Strand::Plus, &[(100, 110), (200, 210)]);
+        let read = read_tx("read", Strand::Plus, &[(100, 111), (201, 210)], 1);
 
         let tracks = vec![Track::reference(reference), Track::read(read, 0)];
         let (corrected, rare) = flow_junction_correct(tracks, 2, 10);
@@ -4341,18 +4233,11 @@ mod tests {
 
     #[test]
     fn junction_correction_sends_uncorrectable_reads_to_unused() {
-        let reference = make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (200, 210)],
-            "isoform_anno",
-            100,
-        );
-        let read = make_tx(
+        let reference = reference_tx("ref", Strand::Plus, &[(100, 110), (200, 210)]);
+        let read = read_tx(
             "read_uncorrectable",
             Strand::Plus,
             &[(100, 150), (201, 210)],
-            "nanopore_read",
             1,
         );
 
@@ -4369,20 +4254,8 @@ mod tests {
 
     #[test]
     fn junction_correction_rejects_a_snap_outside_the_read_span() {
-        let reference = make_tx(
-            "ref",
-            Strand::Plus,
-            &[(80, 90), (200, 220)],
-            "isoform_anno",
-            100,
-        );
-        let read = make_tx(
-            "read",
-            Strand::Plus,
-            &[(100, 101), (201, 210)],
-            "nanopore_read",
-            100,
-        );
+        let reference = reference_tx("ref", Strand::Plus, &[(80, 90), (200, 220)]);
+        let read = read_tx("read", Strand::Plus, &[(100, 101), (201, 210)], 100);
         let original_exons = read.exons.clone();
 
         let tracks = vec![Track::reference(reference), Track::read(read, 0)];
@@ -4401,29 +4274,12 @@ mod tests {
     }
 
     #[test]
-    fn corrected_junction_rebuild_rejects_duplicate_boundaries() {
-        assert!(rebuild_exons_from_boundaries(
-            Coord::new(100),
-            Coord::new(210),
-            &[110, 110, 200, 200],
-        )
-        .is_none());
-    }
-
-    #[test]
     fn clusterj_junction_correction_offset_controls_nearby_snap() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (200, 250)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
+        let refs = vec![reference_tx("ref", Strand::Plus, &[(100, 110), (200, 250)])];
+        let reads = vec![read_tx(
             "read_near",
             Strand::Plus,
             &[(100, 123), (213, 250)],
-            "nanopore_read",
             1,
         )];
 
@@ -4471,28 +4327,10 @@ mod tests {
 
     #[test]
     fn clusterj_junction_correction_min_support_controls_novel_junction_retention() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (200, 250)],
-            "isoform_anno",
-            100,
-        )];
+        let refs = vec![reference_tx("ref", Strand::Plus, &[(100, 110), (200, 250)])];
         let reads = vec![
-            make_tx(
-                "read_novel_a",
-                Strand::Plus,
-                &[(100, 150), (250, 300)],
-                "nanopore_read",
-                1,
-            ),
-            make_tx(
-                "read_novel_b",
-                Strand::Plus,
-                &[(100, 150), (250, 300)],
-                "nanopore_read",
-                1,
-            ),
+            read_tx("read_novel_a", Strand::Plus, &[(100, 150), (250, 300)], 1),
+            read_tx("read_novel_b", Strand::Plus, &[(100, 150), (250, 300)], 1),
         ];
 
         let supported = clusterj_with_options(
@@ -4538,20 +4376,8 @@ mod tests {
 
     #[test]
     fn retained_read_isoform_counts_itself() {
-        let refs = vec![make_tx(
-            "ref1",
-            Strand::Plus,
-            &[(100, 200)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
-            "read1",
-            Strand::Plus,
-            &[(50, 150)],
-            "nanopore_read",
-            1,
-        )];
+        let refs = vec![reference_tx("ref1", Strand::Plus, &[(100, 200)])];
+        let reads = vec![read_tx("read1", Strand::Plus, &[(50, 150)], 1)];
 
         let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
         assert!(result.unused.is_empty());
@@ -4582,20 +4408,8 @@ mod tests {
 
     #[test]
     fn name2_mode_coverage_writes_only_coverage_but_keeps_mapping() {
-        let refs = vec![make_tx(
-            "ref1",
-            Strand::Plus,
-            &[(100, 200)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
-            "read1",
-            Strand::Plus,
-            &[(50, 150)],
-            "nanopore_read",
-            1,
-        )];
+        let refs = vec![reference_tx("ref1", Strand::Plus, &[(100, 200)])];
+        let reads = vec![read_tx("read1", Strand::Plus, &[(50, 150)], 1)];
 
         let result =
             clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Coverage);
@@ -4617,20 +4431,8 @@ mod tests {
 
     #[test]
     fn name2_mode_none_disables_subread_payload() {
-        let refs = vec![make_tx(
-            "ref1",
-            Strand::Plus,
-            &[(100, 200)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
-            "read1",
-            Strand::Plus,
-            &[(50, 150)],
-            "nanopore_read",
-            1,
-        )];
+        let refs = vec![reference_tx("ref1", Strand::Plus, &[(100, 200)])];
+        let reads = vec![read_tx("read1", Strand::Plus, &[(50, 150)], 1)];
 
         let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::None);
         let stable_id = mapped_isoform_id(&result, "read1").to_owned();
@@ -4651,26 +4453,17 @@ mod tests {
     #[test]
     fn merges_5prime_truncations_into_multiple_compatible_tracks() {
         let refs = vec![
-            make_tx(
-                "ref_a",
-                Strand::Plus,
-                &[(100, 110), (120, 130), (140, 150)],
-                "isoform_anno",
-                100,
-            ),
-            make_tx(
+            reference_tx("ref_a", Strand::Plus, &[(100, 110), (120, 130), (140, 150)]),
+            reference_tx(
                 "ref_b",
                 Strand::Plus,
                 &[(80, 90), (100, 110), (120, 130), (140, 150)],
-                "isoform_anno",
-                100,
             ),
         ];
-        let reads = vec![make_tx(
+        let reads = vec![read_tx(
             "read_trunc",
             Strand::Plus,
             &[(120, 130), (140, 150)],
-            "nanopore_read",
             1,
         )];
 
@@ -4695,9 +4488,9 @@ mod tests {
     #[test]
     fn sl_supported_same_5prime_single_exon_reads_still_merge() {
         let mut tracks = vec![
-            make_track("long_sl", Strand::Plus, &[(100, 200)], "nanopore_read", 12),
-            make_track("short_sl", Strand::Plus, &[(105, 180)], "nanopore_read", 12),
-            make_track("same_sl", Strand::Plus, &[(100, 200)], "nanopore_read", 12),
+            read_track("long_sl", Strand::Plus, &[(100, 200)], 12),
+            read_track("short_sl", Strand::Plus, &[(105, 180)], 12),
+            read_track("same_sl", Strand::Plus, &[(100, 200)], 12),
         ];
 
         let keep = junction_simple_merge(&mut tracks, 11);
@@ -4709,78 +4502,47 @@ mod tests {
     }
 
     #[test]
-    fn sl_supported_same_junction_reads_merge_with_small_5prime_offset() {
-        let mut tracks = vec![
-            make_track(
-                "long_sl",
-                Strand::Plus,
-                &[(100, 110), (120, 130), (140, 160)],
-                "nanopore_read",
-                12,
-            ),
-            make_track(
-                "short_sl",
-                Strand::Plus,
-                &[(105, 110), (120, 130), (140, 150)],
-                "nanopore_read",
-                12,
-            ),
-        ];
-
-        let keep = junction_simple_merge(&mut tracks, 11);
-
-        assert_eq!(keep, vec![0]);
-        assert!(has_subread(&tracks[0], "long_sl"));
-        assert!(has_subread(&tracks[0], "short_sl"));
-    }
-
-    #[test]
-    fn sl_supported_same_junction_singleton_large_5prime_offset_merges() {
-        let mut tracks = vec![
-            make_track(
-                "long_sl",
-                Strand::Plus,
-                &[(50, 110), (120, 130), (140, 160)],
-                "nanopore_read",
-                12,
-            ),
-            make_track(
-                "short_sl",
-                Strand::Plus,
-                &[(85, 110), (120, 130), (140, 150)],
-                "nanopore_read",
-                12,
-            ),
-        ];
-
-        let keep = junction_simple_merge(&mut tracks, 11);
-
-        assert_eq!(keep, vec![0]);
-        assert!(has_subread(&tracks[0], "short_sl"));
+    fn single_sl_read_merges_across_small_and_large_five_prime_offsets() {
+        for (long_start, short_start) in [(100, 105), (50, 85)] {
+            let mut tracks = [
+                read_track(
+                    "long_sl",
+                    Strand::Plus,
+                    &[(long_start, 110), (120, 130), (140, 160)],
+                    12,
+                ),
+                read_track(
+                    "short_sl",
+                    Strand::Plus,
+                    &[(short_start, 110), (120, 130), (140, 150)],
+                    12,
+                ),
+            ];
+            let keep = junction_simple_merge(&mut tracks, 11);
+            assert_eq!(keep, [0], "offset {}", short_start - long_start);
+            assert!(has_subread(&tracks[0], "long_sl"));
+            assert!(has_subread(&tracks[0], "short_sl"));
+        }
     }
 
     #[test]
     fn sl_supported_same_junction_cluster_with_large_5prime_offset_is_retained() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
+            read_tx(
                 "alt_sl_a",
                 Strand::Plus,
                 &[(50, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 12,
             ),
-            make_tx(
+            read_tx(
                 "alt_sl_b",
                 Strand::Plus,
                 &[(52, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 12,
             ),
         ];
@@ -4797,47 +4559,40 @@ mod tests {
 
     #[test]
     fn supported_same_junction_three_prime_cluster_is_retained() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Minus,
             &[(100, 200), (300, 350), (400, 500)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
+            read_tx(
                 "early_stop_a",
                 Strand::Minus,
                 &[(160, 200), (300, 350), (400, 500)],
-                "nanopore_read",
                 0,
             ),
-            make_tx(
+            read_tx(
                 "early_stop_b",
                 Strand::Minus,
                 &[(162, 200), (300, 350), (400, 500)],
-                "nanopore_read",
                 0,
             ),
-            make_tx(
+            read_tx(
                 "early_stop_c",
                 Strand::Minus,
                 &[(164, 200), (300, 350), (400, 500)],
-                "nanopore_read",
                 0,
             ),
-            make_tx(
+            read_tx(
                 "early_stop_d",
                 Strand::Minus,
                 &[(166, 200), (300, 350), (400, 500)],
-                "nanopore_read",
                 0,
             ),
-            make_tx(
+            read_tx(
                 "early_stop_e",
                 Strand::Minus,
                 &[(168, 200), (300, 350), (400, 500)],
-                "nanopore_read",
                 0,
             ),
         ];
@@ -4956,20 +4711,13 @@ mod tests {
 
     #[test]
     fn terminal_evidence_single_sl_is_not_upgraded_by_ordinary_duplicates() {
-        let reference = make_tx(
-            "ref",
-            Strand::Plus,
-            &[(0, 200), (500, 1000)],
-            "isoform_anno",
-            100,
-        );
+        let reference = reference_tx("ref", Strand::Plus, &[(0, 200), (500, 1000)]);
         let reads = (0..8)
             .map(|i| {
-                make_tx(
+                read_tx(
                     &format!("read_{i}"),
                     Strand::Plus,
                     &[(100, 200), (500, 1000)],
-                    "nanopore_read",
                     if i == 0 { 12 } else { 0 },
                 )
             })
@@ -5199,13 +4947,7 @@ mod tests {
 
     #[test]
     fn terminal_evidence_coalescing_respects_identity_and_raw_metadata() {
-        let tx = make_tx(
-            "same_name",
-            Strand::Plus,
-            &[(100, 200), (500, 800)],
-            "nanopore_read",
-            12,
-        );
+        let tx = read_tx("same_name", Strand::Plus, &[(100, 200), (500, 800)], 12);
         let mut other_metadata = tx.clone();
         other_metadata.item_rgb = "255,0,0".into();
         let mut other_gene = tx.clone();
@@ -5258,20 +5000,18 @@ mod tests {
     fn terminal_evidence_truncated_chain_does_not_donate_three_prime_support() {
         let mut tracks = (0..5)
             .map(|i| {
-                make_track(
+                read_track(
                     &format!("partial_{i}"),
                     Strand::Plus,
                     &[(300, 400), (500, 800)],
-                    "nanopore_read",
                     0,
                 )
             })
             .collect::<Vec<_>>();
-        tracks.push(make_track(
+        tracks.push(read_track(
             "long",
             Strand::Plus,
             &[(0, 200), (300, 400), (500, 1000)],
-            "nanopore_read",
             0,
         ));
         freeze_terminal_cluster_support(
@@ -5383,146 +5123,38 @@ mod tests {
     }
 
     #[test]
-    fn same_junction_read_merges_into_reference_when_read_is_longer() {
-        let refs = vec![make_tx(
+    fn single_sl_read_maps_to_the_reference_across_terminal_variants() {
+        let refs = [reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
-        let reads = vec![make_tx(
-            "read_longer",
-            Strand::Plus,
-            &[(97, 110), (120, 130), (140, 153)],
-            "nanopore_read",
-            12,
-        )];
-
-        let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
-        let iso_names: HashSet<_> = result.isoforms.iter().map(|tx| tx.name.as_str()).collect();
-
-        assert!(iso_names.contains("ref"));
-        assert!(!iso_names.contains("read_longer"));
-
-        let ref_tx = result
-            .isoforms
-            .iter()
-            .find(|tx| tx.name == "ref")
-            .expect("ref isoform missing");
-        assert!(ref_tx
-            .extra_fields
-            .first()
-            .is_some_and(|name2| name2.contains("read_longer")));
-    }
-
-    #[test]
-    fn sl_supported_same_junction_read_merges_within_wide_5prime_offset() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
-            "read_19bp_offset",
-            Strand::Plus,
-            &[(81, 110), (120, 130), (140, 150)],
-            "nanopore_read",
-            12,
-        )];
-
-        let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
-        let iso_names: HashSet<_> = result.isoforms.iter().map(|tx| tx.name.as_str()).collect();
-
-        assert!(iso_names.contains("ref"));
-        assert!(!iso_names.contains("read_19bp_offset"));
-    }
-
-    #[test]
-    fn sl_supported_singleton_5prime_junction_variant_merges_as_possible_degradation() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
-            "read_sl_trunc",
-            Strand::Plus,
-            &[(120, 130), (140, 150)],
-            "nanopore_read",
-            12,
-        )];
-
-        let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
-        let iso_names: HashSet<_> = result.isoforms.iter().map(|tx| tx.name.as_str()).collect();
-
-        assert!(iso_names.contains("ref"));
-        assert!(!iso_names.contains("read_sl_trunc"));
-    }
-
-    #[test]
-    fn sl_supported_5prime_junction_variant_cluster_is_retained() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![
-            make_tx(
-                "read_sl_trunc_a",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                12,
-            ),
-            make_tx(
-                "read_sl_trunc_b",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                12,
-            ),
-        ];
-
-        let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
-        let iso_names: HashSet<_> = result.isoforms.iter().map(|tx| tx.name.as_str()).collect();
-
-        assert!(iso_names.contains("ref"));
-        let retained = mapped_isoform_id(&result, "read_sl_trunc_a");
-        assert_eq!(retained, mapped_isoform_id(&result, "read_sl_trunc_b"));
-        assert!(retained.starts_with(crate::identity::NOVEL_ISOFORM_PREFIX));
+        for (id, exons) in [
+            ("read_longer", &[(97, 110), (120, 130), (140, 153)][..]),
+            ("read_19bp_offset", &[(81, 110), (120, 130), (140, 150)]),
+            ("read_sl_trunc", &[(120, 130), (140, 150)]),
+        ] {
+            let reads = [read_tx(id, Strand::Plus, exons, 12)];
+            let result =
+                clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
+            assert_eq!(
+                result.read_to_isoform,
+                [(id.to_owned(), "ref".to_owned())],
+                "{id}"
+            );
+            assert_eq!(result.isoforms.len(), 1, "{id}");
+            let reference = &result.isoforms[0];
+            assert_eq!(reference.name, "ref");
+            assert!(decoded_subreads(reference).contains(id), "{id}");
+        }
     }
 
     #[test]
     fn batching_preserves_distinct_alignments_with_the_same_read_id() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(80, 170)],
-            "isoform_anno",
-            100,
-        )];
+        let refs = vec![reference_tx("ref", Strand::Plus, &[(80, 170)])];
         let reads = vec![
-            make_tx(
-                "duplicate_id",
-                Strand::Plus,
-                &[(50, 150)],
-                "nanopore_read",
-                100,
-            ),
-            make_tx(
-                "duplicate_id",
-                Strand::Plus,
-                &[(100, 200)],
-                "nanopore_read",
-                100,
-            ),
+            read_tx("duplicate_id", Strand::Plus, &[(50, 150)], 100),
+            read_tx("duplicate_id", Strand::Plus, &[(100, 200)], 100),
         ];
 
         let unbatched =
@@ -5542,31 +5174,28 @@ mod tests {
 
     #[test]
     fn sw_score_minus_one_removes_junction_sl_cluster_protection() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
+            read_tx(
                 "read_sl_trunc_a",
                 Strand::Plus,
                 &[(120, 130), (140, 150)],
-                "nanopore_read",
                 12,
             ),
-            make_tx(
+            read_tx(
                 "read_sl_trunc_b",
                 Strand::Plus,
                 &[(120, 130), (140, 150)],
-                "nanopore_read",
                 12,
             ),
         ];
 
         let protected = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
+        assert!(protected.isoforms.iter().any(|tx| tx.name == "ref"));
         let protected_target = mapped_isoform_id(&protected, "read_sl_trunc_a");
         assert_eq!(
             protected_target,
@@ -5584,45 +5213,29 @@ mod tests {
                 10,
                 Name2Mode::Full,
             );
-            let no_signal_names: HashSet<_> = no_signal
-                .isoforms
-                .iter()
-                .map(|tx| tx.name.as_str())
-                .collect();
-            assert!(no_signal_names.contains("ref"));
-            assert!(!no_signal_names.contains("read_sl_trunc_a"));
-            assert!(!no_signal_names.contains("read_sl_trunc_b"));
-            assert!(no_signal
-                .read_to_isoform
-                .iter()
-                .all(|(_, isoform_id)| isoform_id == "ref"));
+            assert_eq!(no_signal.isoforms.len(), 1);
+            assert_eq!(no_signal.isoforms[0].name, "ref");
+            assert_eq!(
+                no_signal.read_to_isoform,
+                [
+                    ("read_sl_trunc_a".to_owned(), "ref".to_owned()),
+                    ("read_sl_trunc_b".to_owned(), "ref".to_owned()),
+                ],
+                "batch size {batch_size}"
+            );
         }
     }
 
     #[test]
     fn no_sl_default_merges_high_score_terminal_single_exon_reads() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 150), (220, 260), (320, 350)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
-                "terminal_a",
-                Strand::Plus,
-                &[(320, 350)],
-                "nanopore_read",
-                60,
-            ),
-            make_tx(
-                "terminal_b",
-                Strand::Plus,
-                &[(332, 350)],
-                "nanopore_read",
-                60,
-            ),
+            read_tx("terminal_a", Strand::Plus, &[(320, 350)], 60),
+            read_tx("terminal_b", Strand::Plus, &[(332, 350)], 60),
         ];
 
         let result = clusterj_with_name2_mode(
@@ -5659,28 +5272,14 @@ mod tests {
 
     #[test]
     fn sl_supported_terminal_single_exon_cluster_is_retained() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 150), (220, 260), (320, 350)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
-                "terminal_sl_a",
-                Strand::Plus,
-                &[(320, 350)],
-                "nanopore_read",
-                12,
-            ),
-            make_tx(
-                "terminal_sl_b",
-                Strand::Plus,
-                &[(320, 350)],
-                "nanopore_read",
-                12,
-            ),
+            read_tx("terminal_sl_a", Strand::Plus, &[(320, 350)], 12),
+            read_tx("terminal_sl_b", Strand::Plus, &[(320, 350)], 12),
         ];
 
         let result = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
@@ -5701,26 +5300,17 @@ mod tests {
 
     #[test]
     fn sw_score_minus_one_keeps_normal_junction_merge() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
-                "read_trunc",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                1,
-            ),
-            make_tx(
+            read_tx("read_trunc", Strand::Plus, &[(120, 130), (140, 150)], 1),
+            read_tx(
                 "read_full",
                 Strand::Plus,
                 &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 1,
             ),
         ];
@@ -6045,30 +5635,12 @@ mod tests {
     #[test]
     fn threaded_execution_is_deterministic() {
         let refs = vec![
-            make_tx(
-                "ref_plus",
-                Strand::Plus,
-                &[(0, 10), (20, 30)],
-                "isoform_anno",
-                100,
-            ),
-            make_tx(
-                "ref_minus",
-                Strand::Minus,
-                &[(100, 110), (120, 130)],
-                "isoform_anno",
-                100,
-            ),
+            reference_tx("ref_plus", Strand::Plus, &[(0, 10), (20, 30)]),
+            reference_tx("ref_minus", Strand::Minus, &[(100, 110), (120, 130)]),
         ];
         let reads = vec![
-            make_tx("read_plus", Strand::Plus, &[(20, 30)], "nanopore_read", 1),
-            make_tx(
-                "read_minus",
-                Strand::Minus,
-                &[(120, 130)],
-                "nanopore_read",
-                1,
-            ),
+            read_tx("read_plus", Strand::Plus, &[(20, 30)], 1),
+            read_tx("read_minus", Strand::Minus, &[(120, 130)], 1),
         ];
 
         let single = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
@@ -6080,16 +5652,10 @@ mod tests {
 
     #[test]
     fn stable_novel_ids_and_payloads_are_input_order_independent() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 200)],
-            "isoform_anno",
-            100,
-        )];
+        let refs = vec![reference_tx("ref", Strand::Plus, &[(100, 200)])];
         let reads = vec![
-            make_tx("read,z|%", Strand::Plus, &[(50, 150)], "nanopore_read", 1),
-            make_tx("read,a", Strand::Plus, &[(50, 150)], "nanopore_read", 1),
+            read_tx("read,z|%", Strand::Plus, &[(50, 150)], 1),
+            read_tx("read,a", Strand::Plus, &[(50, 150)], 1),
         ];
 
         let forward = clusterj_with_name2_mode(&reads, Some(&refs), 1, 11, 0, 1, Name2Mode::Full);
@@ -6120,18 +5686,16 @@ mod tests {
     #[test]
     fn clustering_rejects_duplicate_or_reserved_reference_ids() {
         let duplicate = vec![
-            make_tx("same", Strand::Plus, &[(0, 10)], "isoform_anno", 100),
-            make_tx("same", Strand::Plus, &[(20, 30)], "isoform_anno", 100),
+            reference_tx("same", Strand::Plus, &[(0, 10)]),
+            reference_tx("same", Strand::Plus, &[(20, 30)]),
         ];
         let error = try_clusterj(&[], Some(&duplicate), 1, DEFAULT_SW_SCORE, 0, 1).unwrap_err();
         assert!(error.to_string().contains("duplicate reference isoform id"));
 
-        let reserved = vec![make_tx(
+        let reserved = vec![reference_tx(
             &format!("{}claimed", crate::identity::NOVEL_ISOFORM_PREFIX),
             Strand::Plus,
             &[(0, 10)],
-            "isoform_anno",
-            100,
         )];
         let error = try_clusterj(&[], Some(&reserved), 1, DEFAULT_SW_SCORE, 0, 1).unwrap_err();
         assert!(error
@@ -6185,20 +5749,13 @@ mod tests {
             ThreePrimeMergeOptions::default(),
             DEFAULT_JUNCTION_CORRECTION_OFFSET,
         );
-        let mut tracks = vec![make_track(
-            "long",
-            Strand::Plus,
-            &[(0, 5000)],
-            "nanopore_read",
-            1,
-        )];
+        let mut tracks = vec![read_track("long", Strand::Plus, &[(0, 5000)], 1)];
         for index in 0..40 {
             let start = 100 + index * 120;
-            tracks.push(make_track(
+            tracks.push(read_track(
                 &format!("short_{index}"),
                 Strand::Plus,
                 &[(start, start + 40)],
-                "nanopore_read",
                 1,
             ));
         }
@@ -6261,11 +5818,10 @@ mod tests {
             100,
         )];
         for index in 0..6 {
-            tracks.push(make_track(
+            tracks.push(read_track(
                 &format!("read_{index}"),
                 Strand::Plus,
                 &[(100, 150), (200, 250), (300, 350)],
-                "nanopore_read",
                 1,
             ));
         }
@@ -6297,23 +5853,9 @@ mod tests {
 
     #[test]
     fn locus_read_cap_sends_dropped_reads_to_unused() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(0, 500)],
-            "isoform_anno",
-            100,
-        )];
+        let refs = vec![reference_tx("ref", Strand::Plus, &[(0, 500)])];
         let reads = (0..10)
-            .map(|index| {
-                make_tx(
-                    &format!("read_{index}"),
-                    Strand::Plus,
-                    &[(100, 200)],
-                    "nanopore_read",
-                    1,
-                )
-            })
+            .map(|index| read_tx(&format!("read_{index}"), Strand::Plus, &[(100, 200)], 1))
             .collect::<Vec<_>>();
         let (result, summary) = try_clusterj_with_runtime_options_and_summary(
             &reads,
@@ -6445,13 +5987,7 @@ mod tests {
                 } else {
                     &[(1010, 1100), (1400, 1590)]
                 };
-                tracks.push(make_track(
-                    &format!("r{index:02}"),
-                    Strand::Plus,
-                    exons,
-                    "nanopore_read",
-                    0,
-                ));
+                tracks.push(read_track(&format!("r{index:02}"), Strand::Plus, exons, 0));
             }
             let mut dropped = Vec::new();
             let mut kept: Vec<String> = downsample_locus_tracks(tracks, runtime, &mut dropped)
@@ -6612,15 +6148,9 @@ mod tests {
     fn reads_on_an_unknown_strand_merge_only_when_identical() {
         // Without a strand the ends cannot be told apart.
         let mut tracks = [
-            make_track("long", Strand::Unknown, &[(1000, 2000)], "nanopore_read", 0),
-            make_track(
-                "inside",
-                Strand::Unknown,
-                &[(1100, 1900)],
-                "nanopore_read",
-                0,
-            ),
-            make_track("copy", Strand::Unknown, &[(1000, 2000)], "nanopore_read", 0),
+            read_track("long", Strand::Unknown, &[(1000, 2000)], 0),
+            read_track("inside", Strand::Unknown, &[(1100, 1900)], 0),
+            read_track("copy", Strand::Unknown, &[(1000, 2000)], 0),
         ];
         let merged = merged(&mut tracks);
         assert_eq!(merged.len(), 2);
@@ -6760,21 +6290,19 @@ mod tests {
         for strand in [Strand::Plus, Strand::Minus] {
             let mut tracks: Vec<Track> = (0..60)
                 .map(|index| {
-                    make_track(
+                    read_track(
                         &format!("exact{index}"),
                         strand,
                         &[(100, 200), (300, 400), (500, 600)],
-                        "nanopore_read",
                         0,
                     )
                 })
                 .collect();
             for index in 0..5 {
-                tracks.push(make_track(
+                tracks.push(read_track(
                     &format!("off{index}"),
                     strand,
                     &[(90, 200), (304, 400), (500, 610)],
-                    "nanopore_read",
                     0,
                 ));
             }
@@ -6804,20 +6332,18 @@ mod tests {
         // better-supported one, 4 bases on, would leave nothing of that exon.
         let mut tracks: Vec<Track> = (0..60)
             .map(|index| {
-                make_track(
+                read_track(
                     &format!("exact{index}"),
                     Strand::Plus,
                     &[(100, 200), (304, 400), (500, 600)],
-                    "nanopore_read",
                     0,
                 )
             })
             .collect();
-        tracks.push(make_track(
+        tracks.push(read_track(
             "microexon",
             Strand::Plus,
             &[(100, 200), (300, 303), (500, 600)],
-            "nanopore_read",
             0,
         ));
         correct_weak_introns(&mut tracks, CORRECTION, |track| track.tx.introns());
@@ -6839,20 +6365,18 @@ mod tests {
             0,
         )];
         for index in 0..8 {
-            tracks.push(make_track(
+            tracks.push(read_track(
                 &format!("alt{index}"),
                 Strand::Plus,
                 &[(100, 200), (306, 400)],
-                "nanopore_read",
                 0,
             ));
         }
         for index in 0..3 {
-            tracks.push(make_track(
+            tracks.push(read_track(
                 &format!("canonical{index}"),
                 Strand::Plus,
                 &[(100, 200), (300, 400)],
-                "nanopore_read",
                 0,
             ));
         }
@@ -6879,11 +6403,10 @@ mod tests {
             0,
         )];
         for index in 0..4 {
-            tracks.push(make_track(
+            tracks.push(read_track(
                 &format!("alt{index}"),
                 Strand::Plus,
                 &[(100, 200), (306, 400)],
-                "nanopore_read",
                 0,
             ));
         }
@@ -6934,13 +6457,7 @@ mod tests {
             })
             .collect();
         for (name, exons) in reads {
-            tracks.push(make_track(
-                name,
-                strand,
-                &on_strand(strand, exons),
-                "nanopore_read",
-                0,
-            ));
+            tracks.push(read_track(name, strand, &on_strand(strand, exons), 0));
         }
         let (corrected, rare) = flow_junction_correct(tracks, 5, 10);
         // Compare in plus-strand terms, whichever strand the locus was placed on.
@@ -7067,6 +6584,7 @@ mod tests {
         assert!(rebuild(&[200, 309, 299, 500]).is_none());
         assert!(rebuild(&[500, 308, 300, 200]).is_none());
         assert!(rebuild(&[200, 300, 300, 500]).is_none());
+        assert!(rebuild(&[110, 110, 200, 200]).is_none());
     }
 
     // ---- Alternative starts ------------------------------------------------------------
@@ -7100,9 +6618,7 @@ mod tests {
         )];
         let reads: Vec<Transcript> = reads
             .iter()
-            .map(|(name, exons)| {
-                make_tx(name, strand, &on_strand(strand, exons), "nanopore_read", 0)
-            })
+            .map(|(name, exons)| read_tx(name, strand, &on_strand(strand, exons), 0))
             .collect();
         let (result, _) = cluster_with_summary(&reads, Some(&references));
         assert!(result.unused.is_empty(), "{strand:?}");
@@ -7262,11 +6778,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, &start)| {
-                    make_track(
+                    read_track(
                         &format!("read{index}"),
                         strand,
                         &on_strand(strand, &starting_at(start)),
-                        "nanopore_read",
                         0,
                     )
                 })
@@ -7308,11 +6823,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, &start)| {
-                    make_track(
+                    read_track(
                         &format!("even{index}"),
                         strand,
                         &on_strand(strand, &starting_at(start)),
-                        "nanopore_read",
                         0,
                     )
                 })
@@ -7424,15 +6938,7 @@ mod tests {
         )];
         let reads: Vec<Transcript> = reads
             .iter()
-            .map(|(name, exons, score)| {
-                make_tx(
-                    name,
-                    strand,
-                    &on_strand(strand, exons),
-                    "nanopore_read",
-                    *score,
-                )
-            })
+            .map(|(name, exons, score)| read_tx(name, strand, &on_strand(strand, exons), *score))
             .collect();
         let result = clusterj(&reads, Some(&references), 1, sw_score, batch_size, 100);
         let mut isoforms: Vec<CatalogIsoform> = result
@@ -7512,7 +7018,7 @@ mod tests {
     fn tracks_are_examined_from_the_best_container_down() {
         for strand in [Strand::Plus, Strand::Minus] {
             let track = |name: &str, exons: &[(u32, u32)]| {
-                make_track(name, strand, &on_strand(strand, exons), "nanopore_read", 0)
+                read_track(name, strand, &on_strand(strand, exons), 0)
             };
             // Given in the reverse of the expected order. The truncated read runs far
             // past the others and has the most exon bases of all. One read ends at a
@@ -7575,11 +7081,10 @@ mod tests {
             };
             let mut tracks: Vec<Track> = (0..7)
                 .map(|step| {
-                    make_track(
+                    read_track(
                         &format!("gap{step}"),
                         strand,
                         &on_strand(strand, &gap(step)),
-                        "nanopore_read",
                         0,
                     )
                 })
@@ -7855,21 +7360,9 @@ mod tests {
         };
         let merge = |lone: &[(u32, u32)]| {
             let mut tracks = vec![
-                make_track(
-                    "pile0",
-                    Strand::Plus,
-                    &ending_at(1000, 2000),
-                    "nanopore_read",
-                    0,
-                ),
-                make_track(
-                    "pile1",
-                    Strand::Plus,
-                    &ending_at(1000, 2000),
-                    "nanopore_read",
-                    0,
-                ),
-                make_track("lone", Strand::Plus, lone, "nanopore_read", 0),
+                read_track("pile0", Strand::Plus, &ending_at(1000, 2000), 0),
+                read_track("pile1", Strand::Plus, &ending_at(1000, 2000), 0),
+                read_track("lone", Strand::Plus, lone, 0),
             ];
             let keep = junction_simple_merge_with_options(
                 &mut tracks,
@@ -8107,27 +7600,9 @@ mod tests {
         // read and not coalesced with it.
         let merge = |settled: bool| {
             let mut tracks = vec![
-                make_track(
-                    "short",
-                    Strand::Plus,
-                    &ending_at(1010, 2000),
-                    "nanopore_read",
-                    0,
-                ),
-                make_track(
-                    "long",
-                    Strand::Plus,
-                    &ending_at(1000, 2000),
-                    "nanopore_read",
-                    0,
-                ),
-                make_track(
-                    "copy",
-                    Strand::Plus,
-                    &ending_at(1010, 2000),
-                    "nanopore_read",
-                    0,
-                ),
+                read_track("short", Strand::Plus, &ending_at(1010, 2000), 0),
+                read_track("long", Strand::Plus, &ending_at(1000, 2000), 0),
+                read_track("copy", Strand::Plus, &ending_at(1010, 2000), 0),
             ];
             freeze_terminal_cluster_support(
                 &mut tracks,

@@ -243,30 +243,10 @@ impl CatalogOutputPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand};
+    use crate::model::Strand;
 
     fn tx(name: &str, exons: &[(u32, u32)]) -> Transcript {
-        let start = Coord::new(exons[0].0);
-        let end = Coord::new(exons.last().unwrap().1);
-        Transcript::new(
-            "chr1".to_owned(),
-            Strand::Plus,
-            start,
-            end,
-            name.to_owned(),
-            exons
-                .iter()
-                .map(|&(s, e)| Interval::new(Coord::new(s), Coord::new(e)).unwrap())
-                .collect(),
-            Bed12Attrs {
-                score: 0,
-                thick_start: start,
-                thick_end: end,
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
+        crate::test_support::transcript("chr1", Strand::Plus, name, exons, &[])
     }
 
     fn assign(reads: &[Transcript], isoforms: &[Transcript]) -> CatalogAssignmentResult {

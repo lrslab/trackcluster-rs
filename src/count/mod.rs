@@ -2326,7 +2326,8 @@ pub fn write_unique_assignment_provenance_to_writer<W: std::io::Write>(
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::model::{Coord, Interval, Strand, Transcript};
+    use crate::test_support::TestDir;
 
     use super::*;
 
@@ -2339,29 +2340,7 @@ mod tests {
     }
 
     fn make_tx(name: &str, exons: &[(u32, u32)], name2: &str) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            "chr1".to_owned(),
-            Strand::Plus,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
-            exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(tx_start),
-                thick_end: Coord::new(tx_end),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![name2.to_owned()],
-            },
-        )
-        .unwrap()
+        make_tx_in_domain(name, "chr1", Strand::Plus, exons, name2, None)
     }
 
     fn make_tx_with_gene(name: &str, exons: &[(u32, u32)], name2: &str, gene: &str) -> Transcript {
@@ -2386,82 +2365,48 @@ mod tests {
         name2: &str,
         gene: Option<&str>,
     ) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        let extra_fields = match gene {
-            Some(gene) => vec![
-                name2.to_owned(),
-                "none".to_owned(),
-                "none".to_owned(),
-                "none".to_owned(),
-                "none".to_owned(),
-                gene.to_owned(),
-            ],
-            None => vec![name2.to_owned()],
+        let fields = [
+            name2,
+            "none",
+            "none",
+            "none",
+            "none",
+            gene.unwrap_or("none"),
+        ];
+        let fields = if gene.is_some() {
+            &fields[..]
+        } else {
+            &fields[..1]
         };
-
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
-            exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(tx_start),
-                thick_end: Coord::new(tx_end),
-                item_rgb: "0".to_owned(),
-                extra_fields,
-            },
-        )
-        .unwrap()
+        crate::test_support::transcript(chrom, strand, name, exons, fields)
     }
 
     #[test]
     fn counts_split_duplicates_across_isoforms() {
-        let references = vec![make_tx("ref1", &[(0, 10)], "ref1")];
-        let isoforms = vec![
+        let isoforms = [
             make_tx("iso1", &[(0, 10)], "r1,r2,|0"),
             make_tx("iso2", &[(0, 10)], "r2,|0"),
-            make_tx("iso3", &[(0, 10)], ",|0"), // empty
+            make_tx("iso3", &[(0, 10)], ",|0"),
         ];
-
-        let records = count_by_subreads(&isoforms, &references).unwrap();
-        let iso1 = records.iter().find(|r| r.isoform_id == "iso1").unwrap();
-        let iso2 = records.iter().find(|r| r.isoform_id == "iso2").unwrap();
-        let iso3 = records.iter().find(|r| r.isoform_id == "iso3").unwrap();
-
-        assert!((iso1.count - 1.5).abs() < 1e-9);
-        assert!((iso2.count - 0.5).abs() < 1e-9);
-        assert!((iso3.count - 0.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn mapping_counts_match_subread_counts() {
-        let references = vec![make_tx("ref1", &[(0, 10)], "ref1")];
-        let isoforms = vec![
-            make_tx("iso1", &[(0, 10)], "r1,r2,|0"),
-            make_tx("iso2", &[(0, 10)], "r2,|0"),
-        ];
-        let pairs = vec![
+        let pairs = [
             ("r1".to_owned(), "iso1".to_owned()),
             ("r2".to_owned(), "iso1".to_owned()),
             ("r2".to_owned(), "iso2".to_owned()),
         ];
-
-        let by_subreads = count_by_subreads(&isoforms, &references).unwrap();
-        let by_mapping = count_by_read_to_isoform(&isoforms, &pairs).unwrap();
-        assert_eq!(by_subreads.len(), by_mapping.len());
-
-        for (left, right) in by_subreads.iter().zip(by_mapping.iter()) {
-            assert_eq!(left.isoform_id, right.isoform_id);
-            assert!((left.count - right.count).abs() < 1e-9);
+        // Check both input formats against known counts, including the empty isoform.
+        let records = count_by_subreads(&isoforms, &[]).unwrap();
+        assert_eq!(
+            records,
+            count_by_read_to_isoform(&isoforms, &pairs).unwrap()
+        );
+        assert_eq!(records.len(), 3);
+        for (row, (id, expected)) in
+            records
+                .iter()
+                .zip([("iso1", 1.5), ("iso2", 0.5), ("iso3", 0.0)])
+        {
+            assert_eq!(row.isoform_id, id);
+            assert_eq!(row.count, expected, "{id}");
         }
     }
 
@@ -2485,14 +2430,8 @@ mod tests {
 
     #[test]
     fn mapping_tsv_round_trips_boundary_whitespace_in_ids() {
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-mapping-whitespace-{}-{}.tsv",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = TestDir::new("count");
+        let path = dir.join("mapping.tsv");
         let pairs = vec![
             ("r".to_owned(), "iso1".to_owned()),
             (" r ".to_owned(), "iso1".to_owned()),
@@ -2504,7 +2443,6 @@ mod tests {
         let isoforms = vec![make_tx_with_gene("iso1", &[(0, 10)], "none", "GENEA")];
         let counts = count_by_read_to_isoform(&isoforms, &round_tripped).unwrap();
         assert_eq!(counts[0].count, 2.0);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2519,14 +2457,8 @@ mod tests {
 
     #[test]
     fn count_csv_writes_gene_and_escapes_csv_fields() {
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-count-csv-{}-{}.csv",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = TestDir::new("count");
+        let path = dir.join("count.csv");
         let rows = vec![CountRecord {
             gene: "GENE,\"quoted\"".to_owned(),
             isoform_id: "iso,one".to_owned(),
@@ -2543,7 +2475,6 @@ mod tests {
         assert_eq!(&record[0], "GENE,\"quoted\"");
         assert_eq!(&record[1], "iso,one");
         assert_eq!(&record[2], "1.25");
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2568,30 +2499,22 @@ mod tests {
 
     #[test]
     fn unique_assignment_selects_closest_isoform() {
-        let reads = vec![make_tx("r1", &[(100, 110), (200, 210)], "none")];
-        let isoforms = vec![
+        let reads = [make_tx("r1", &[(100, 110), (200, 210)], "none")];
+        let isoforms = [
             make_tx("long_ref", &[(50, 60), (100, 110), (200, 210)], "none"),
             make_tx("closest_novel", &[(100, 110), (200, 210)], "none"),
         ];
-        let pairs = vec![
+        let pairs = [
             ("r1".to_owned(), "long_ref".to_owned()),
             ("r1".to_owned(), "closest_novel".to_owned()),
         ];
-
-        let unique = select_unique_best_read_to_isoform(&reads, &isoforms, &pairs).unwrap();
-        assert_eq!(unique, vec![("r1".to_owned(), "closest_novel".to_owned())]);
-
-        let counts = count_by_read_to_isoform(&isoforms, &unique).unwrap();
-        let long_ref = counts
-            .iter()
-            .find(|record| record.isoform_id == "long_ref")
-            .unwrap();
-        let closest = counts
-            .iter()
-            .find(|record| record.isoform_id == "closest_novel")
-            .unwrap();
-        assert_eq!(long_ref.count, 0.0);
-        assert_eq!(closest.count, 1.0);
+        // Even if clustering supplied only long_ref, the full catalog is eligible.
+        for candidates in [&pairs[..], &pairs[..1]] {
+            let unique = select_unique_best_read_to_isoform(&reads, &isoforms, candidates).unwrap();
+            assert_eq!(unique, pairs[1..], "candidates {candidates:?}");
+            let counts = count_by_read_to_isoform(&isoforms, &unique).unwrap();
+            assert_eq!((counts[0].count, counts[1].count), (0.0, 1.0));
+        }
     }
 
     #[test]
@@ -2612,19 +2535,6 @@ mod tests {
         let error = select_unique_best_read_to_isoform(&reads, &isoforms, &pairs).unwrap_err();
         assert!(error.to_string().contains("conflicting alignments"));
         assert!(error.to_string().contains("one unambiguous structure"));
-    }
-
-    #[test]
-    fn unique_assignment_expands_to_closer_catalog_isoform() {
-        let reads = vec![make_tx("r1", &[(100, 110), (200, 210)], "none")];
-        let isoforms = vec![
-            make_tx("long_ref", &[(50, 60), (100, 110), (200, 210)], "none"),
-            make_tx("closest_novel", &[(100, 110), (200, 210)], "none"),
-        ];
-        let pairs = vec![("r1".to_owned(), "long_ref".to_owned())];
-
-        let unique = select_unique_best_read_to_isoform(&reads, &isoforms, &pairs).unwrap();
-        assert_eq!(unique, vec![("r1".to_owned(), "closest_novel".to_owned())]);
     }
 
     #[test]

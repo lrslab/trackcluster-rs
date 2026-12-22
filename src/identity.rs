@@ -263,37 +263,17 @@ pub(crate) fn decode_name2(payload: &str) -> Result<Vec<String>, IdentityError> 
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Interval};
 
     use super::*;
 
     fn tx(name: &str, gene: &str) -> Transcript {
-        Transcript::new(
-            "chr/一".to_owned(),
+        crate::test_support::transcript(
+            "chr/一",
             Strand::Minus,
-            Coord::new(10),
-            Coord::new(40),
-            name.to_owned(),
-            vec![
-                Interval::new(Coord::new(10), Coord::new(20)).unwrap(),
-                Interval::new(Coord::new(30), Coord::new(40)).unwrap(),
-            ],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(10),
-                thick_end: Coord::new(40),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    gene.to_owned(),
-                ],
-            },
+            name,
+            &[(10, 20), (30, 40)],
+            &["none", "none", "none", "none", "none", gene],
         )
-        .unwrap()
     }
 
     #[test]

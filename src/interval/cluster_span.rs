@@ -108,28 +108,10 @@ pub fn cluster_by_span(records: &[Transcript], strand_mode: StrandMode) -> Vec<R
 #[cfg(test)]
 mod tests {
     use crate::interval::sort::sort_by_coord;
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::interval::test_support::make_tx;
+    use crate::model::{Coord, Interval, Strand};
 
     use super::*;
-
-    fn make_tx(chrom: &str, strand: Strand, start: u32, end: u32, name: &str) -> Transcript {
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(start),
-            Coord::new(end),
-            name.to_owned(),
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(start),
-                thick_end: Coord::new(end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
 
     #[test]
     fn cluster_by_span_groups_overlapping_records() {
@@ -147,27 +129,16 @@ mod tests {
     }
 
     #[test]
-    fn cluster_by_span_respects_strand_mode() {
-        let mut records = vec![
-            make_tx("chr1", Strand::Plus, 10, 20, "a"),
-            make_tx("chr1", Strand::Minus, 15, 25, "b"),
-        ];
-        sort_by_coord(&mut records);
-
-        let clusters = cluster_by_span(&records, StrandMode::Ignore);
-        assert_eq!(clusters.len(), 1);
-
-        let clusters = cluster_by_span(&records, StrandMode::Match);
-        assert_eq!(clusters.len(), 2);
-    }
-
-    #[test]
     fn cluster_by_span_handles_unsorted_strand_interleaving() {
         let records = vec![
             make_tx("chr1", Strand::Plus, 40, 60, "plus-right"),
             make_tx("chr1", Strand::Minus, 20, 30, "minus"),
             make_tx("chr1", Strand::Plus, 10, 50, "plus-left"),
         ];
+
+        let unstranded = cluster_by_span(&records, StrandMode::Ignore);
+        assert_eq!(unstranded.len(), 1);
+        assert_eq!(unstranded[0].members, [2, 1, 0]);
 
         let clusters = cluster_by_span(&records, StrandMode::Match);
         assert_eq!(clusters.len(), 2);

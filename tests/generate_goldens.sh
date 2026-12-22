@@ -9,13 +9,13 @@ rm -rf "$tmp_dir"
 mkdir -p "$tmp_dir"
 
 cargo run -- clusterj \
-  -s tests/fixtures/reads.bed \
-  -r tests/fixtures/ref.bed \
+  -s examples/reads.bed \
+  -r examples/ref.bed \
   -o "$tmp_dir/isoform.bed"
 
 cargo run -- count \
-  -s tests/fixtures/reads.bed \
-  -r tests/fixtures/ref.bed \
+  -s examples/reads.bed \
+  -r examples/ref.bed \
   -i "$tmp_dir/isoform.bed" \
   --out "$tmp_dir/isoform_count.csv"
 

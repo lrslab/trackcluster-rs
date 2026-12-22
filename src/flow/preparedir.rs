@@ -1424,14 +1424,19 @@ impl GeneWriterCache {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
     use std::io;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::model::{Coord, Interval};
     use proptest::prelude::*;
 
     use super::*;
+
+    fn example(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(name)
+    }
 
     #[derive(Default)]
     struct FlushFails;
@@ -1452,25 +1457,9 @@ mod tests {
         assert!(write_bed12_indices_to_writer(&mut writer, &[], &[]).is_err());
     }
 
-    fn fresh_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "trackcluster_rs_{}_{}_{}",
-            prefix,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
     #[test]
     fn bucket_temp_reservation_never_removes_a_preexisting_directory() {
-        let root = fresh_temp_dir("bucket_temp_reservation");
+        let root = TestDir::new("bucket_temp_reservation");
         let (first, _) = create_bucket_paths(&root, "sample").unwrap();
         let scratch_name = first.path().file_name().unwrap().to_str().unwrap();
         assert!(scratch_name.len() > 180);
@@ -1482,13 +1471,11 @@ mod tests {
         let (second, _) = create_bucket_paths(&root, "sample").unwrap();
         assert_ne!(first.path(), second.path());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep\n");
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn bucket_writers_append_across_flushes_and_preserve_empty_buckets() {
-        let root = fresh_temp_dir("bucket_flush");
+        let root = TestDir::new("bucket_flush");
         let paths = [root.join("used.bed"), root.join("empty.bed")];
         let mut writers = create_bucket_writers(&paths).unwrap();
         for row in ["first\n", "second\n"] {
@@ -1497,16 +1484,14 @@ mod tests {
         }
         assert_eq!(fs::read(&paths[0]).unwrap(), b"first\nsecond\n");
         assert!(fs::read(&paths[1]).unwrap().is_empty());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn preparedir_bucketed_creates_gene_folders_and_files() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads = repo_root.join("tests/fixtures/reads.bed");
-        let reference = repo_root.join("tests/fixtures/ref.bed");
+        let reads = example("reads.bed");
+        let reference = example("ref.bed");
 
-        let out_root = fresh_temp_dir("preparedir_bucketed");
+        let out_root = TestDir::new("preparedir_bucketed");
         let prefix = "sample";
 
         let refs: Vec<Transcript> = read_bed12(&reference)
@@ -1578,11 +1563,10 @@ mod tests {
 
     #[test]
     fn preparedir_manifest_bucketed_writes_pooled_reads_with_sample_tags() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let manifest = repo_root.join("tests/fixtures/samples.tsv");
-        let reference = repo_root.join("tests/fixtures/ref.bed");
+        let manifest = example("samples.tsv");
+        let reference = example("ref.bed");
 
-        let out_root = fresh_temp_dir("preparedir_manifest_bucketed");
+        let out_root = TestDir::new("preparedir_manifest_bucketed");
         let prefix = "pooled";
 
         let sample_rows = crate::io::manifest::read_manifest_tsv(&manifest).unwrap();
@@ -1611,10 +1595,9 @@ mod tests {
 
     #[test]
     fn manifest_paths_reject_empty_read_id_before_sample_tagging() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reference = repo_root.join("tests/fixtures/ref.bed");
-        let out_root = fresh_temp_dir("preparedir_manifest_empty_read_id");
-        let input_root = fresh_temp_dir("preparedir_manifest_empty_read_id_input");
+        let reference = example("ref.bed");
+        let out_root = TestDir::new("preparedir_manifest_empty_read_id");
+        let input_root = TestDir::new("preparedir_manifest_empty_read_id_input");
         let reads = input_root.join("reads.bed");
         fs::write(
             &reads,
@@ -1645,7 +1628,7 @@ mod tests {
         assert!(pooled_text.contains("\tS1::good\t"), "{pooled_text}");
         assert!(!pooled_text.contains("\tS1::\t"), "{pooled_text}");
 
-        let bucket_root = fresh_temp_dir("preparedir_manifest_empty_read_id_bucket");
+        let bucket_root = TestDir::new("preparedir_manifest_empty_read_id_bucket");
         let (_bucket_dir, bucket_paths) = create_bucket_paths(&bucket_root, "sample").unwrap();
         let bucket_pooled = bucket_root.join("sample_pooled_reads.bed");
         let rejected = partition_manifest_into_buckets_with_policy(
@@ -1659,16 +1642,14 @@ mod tests {
         let bucket_pooled_text = fs::read_to_string(bucket_pooled).unwrap();
         assert!(bucket_pooled_text.contains("\tS1::good\t"));
         assert!(!bucket_pooled_text.contains("\tS1::\t"));
-        fs::remove_dir_all(input_root).unwrap();
     }
 
     #[test]
     fn manifest_preparation_rejects_noncanonical_pooled_output_before_mutation() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let manifest = repo_root.join("tests/fixtures/samples.tsv");
-        let reference = repo_root.join("tests/fixtures/ref.bed");
+        let manifest = example("samples.tsv");
+        let reference = example("ref.bed");
         let rows = crate::io::manifest::read_manifest_tsv(&manifest).unwrap();
-        let output_root = fresh_temp_dir("preparedir_manifest_bad_pooled_path");
+        let output_root = TestDir::new("preparedir_manifest_bad_pooled_path");
         let alias = output_root.join("sample_gene.txt");
         fs::write(&alias, "previous committed genes\n").unwrap();
 
@@ -1691,7 +1672,6 @@ mod tests {
             "previous committed genes\n"
         );
         assert!(!output_root.join("sample_dedup.bed").exists());
-        fs::remove_dir_all(output_root).unwrap();
     }
 
     fn assert_plain_bed_novel_result(out_root: &Path, prefix: &str, result: &PrepareDirResult) {
@@ -1721,9 +1701,8 @@ mod tests {
 
     #[test]
     fn preparedir_plain_bed_unmatched_read_is_novel_in_memory_and_bucketed() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/minimal.bed");
-        let reference_path = repo_root.join("tests/fixtures/ref.bed");
+        let reads_path = example("minimal.bed");
+        let reference_path = example("ref.bed");
         let prefix = "plain";
 
         let reads: Vec<Transcript> = read_bed12(&reads_path)
@@ -1735,7 +1714,7 @@ mod tests {
             .collect::<Result<Vec<_>, BedError>>()
             .unwrap();
 
-        let in_memory_root = fresh_temp_dir("preparedir_plain_in_memory");
+        let in_memory_root = TestDir::new("preparedir_plain_in_memory");
         let in_memory = prepare_dir_for_test(
             &reads,
             &refs,
@@ -1746,7 +1725,7 @@ mod tests {
         .expect("in-memory plain BED preparation");
         assert_plain_bed_novel_result(&in_memory_root, prefix, &in_memory);
 
-        let bucketed_root = fresh_temp_dir("preparedir_plain_bucketed");
+        let bucketed_root = TestDir::new("preparedir_plain_bucketed");
         let bucketed = prepare_dir_from_paths_bucketed(
             &reads_path,
             &refs,
@@ -1756,16 +1735,12 @@ mod tests {
         )
         .expect("bucketed plain BED preparation");
         assert_plain_bed_novel_result(&bucketed_root, prefix, &bucketed);
-
-        fs::remove_dir_all(in_memory_root).unwrap();
-        fs::remove_dir_all(bucketed_root).unwrap();
     }
 
     #[test]
     fn preparedir_rejects_unsafe_gene_ids_and_prefixes() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/reads.bed");
-        let reference_path = repo_root.join("tests/fixtures/ref.bed");
+        let reads_path = example("reads.bed");
+        let reference_path = example("ref.bed");
         let reads: Vec<Transcript> = read_bed12(&reads_path)
             .unwrap()
             .collect::<Result<Vec<_>, BedError>>()
@@ -1778,7 +1753,7 @@ mod tests {
             reference.metadata_mut().set_gene_id("../escape");
         }
 
-        let out_root = fresh_temp_dir("preparedir_unsafe_gene");
+        let out_root = TestDir::new("preparedir_unsafe_gene");
         let escaped = out_root.parent().unwrap().join("escape");
         let err = prepare_dir(&reads, &refs, &out_root, "sample", AddGeneOpts::default())
             .unwrap_err()
@@ -1786,7 +1761,7 @@ mod tests {
         assert!(err.contains("gene id"));
         assert!(!escaped.exists());
 
-        let bucketed_root = fresh_temp_dir("preparedir_unsafe_gene_bucketed");
+        let bucketed_root = TestDir::new("preparedir_unsafe_gene_bucketed");
         let err = prepare_dir_from_paths_bucketed(
             &reads_path,
             &refs,
@@ -1809,16 +1784,12 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("output prefix"));
-
-        fs::remove_dir_all(out_root).unwrap();
-        fs::remove_dir_all(bucketed_root).unwrap();
     }
 
     #[test]
     fn failed_reprepare_preserves_the_previous_committed_generation() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/reads.bed");
-        let reference_path = repo_root.join("tests/fixtures/ref.bed");
+        let reads_path = example("reads.bed");
+        let reference_path = example("ref.bed");
         let reads: Vec<Transcript> = read_bed12(&reads_path)
             .unwrap()
             .collect::<Result<Vec<_>, BedError>>()
@@ -1844,7 +1815,7 @@ mod tests {
         ];
 
         for (label, bucketed) in [("in_memory", false), ("bucketed", true)] {
-            let root = fresh_temp_dir(&format!("preparedir_failed_reprepare_{label}"));
+            let root = TestDir::new(&format!("preparedir_failed_reprepare_{label}"));
             if bucketed {
                 prepare_dir_from_paths_bucketed(
                     &reads_path,
@@ -1890,15 +1861,13 @@ mod tests {
                     "failed {label} rerun changed {relative}"
                 );
             }
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn late_publish_failure_leaves_the_generation_commit_marker_empty() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/reads.bed");
-        let reference_path = repo_root.join("tests/fixtures/ref.bed");
+        let reads_path = example("reads.bed");
+        let reference_path = example("ref.bed");
         let reads: Vec<Transcript> = read_bed12(&reads_path)
             .unwrap()
             .collect::<Result<Vec<_>, BedError>>()
@@ -1909,7 +1878,7 @@ mod tests {
             .unwrap();
 
         for (label, bucketed) in [("in_memory", false), ("bucketed", true)] {
-            let root = fresh_temp_dir(&format!("preparedir_late_failure_{label}"));
+            let root = TestDir::new(&format!("preparedir_late_failure_{label}"));
             if bucketed {
                 prepare_dir_from_paths_bucketed(
                     &reads_path,
@@ -1951,21 +1920,19 @@ mod tests {
                 b"",
                 "late {label} failure left a mixed generation active"
             );
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn case_collisions_preserve_prepared_files_in_memory_and_bucketed_modes() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         // A gene only gets a folder when a read is assigned to it, so the collision
         // needs one read per colliding gene: the fixture read ends closest to `ref_a`,
         // and the second read uses the upstream intron that only `ref_b` annotates.
-        let input_root = fresh_temp_dir("preparedir_case_collision_input");
+        let input_root = TestDir::new("preparedir_case_collision_input");
         let reads_path = input_root.join("reads.bed");
         fs::write(
             &reads_path,
-            fs::read_to_string(repo_root.join("tests/fixtures/reads.bed")).unwrap()
+            fs::read_to_string(example("reads.bed")).unwrap()
                 + "chr1\t80\t110\tread_upstream\t1\t+\t0\t0\t0\t2\t10,10,\t0,20,\tnone\tnone\tnone\t-1,-1,\tnanopore_read\tnone\tgroup1\tnone\n",
         )
         .unwrap();
@@ -1973,14 +1940,14 @@ mod tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let refs = read_bed12(repo_root.join("tests/fixtures/ref.bed"))
+        let refs = read_bed12(example("ref.bed"))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let mut conflicting_refs = refs.clone();
         conflicting_refs[1].metadata_mut().set_gene_id("genea");
         for bucketed in [false, true] {
-            let root = fresh_temp_dir("preparedir_case_collision");
+            let root = TestDir::new("preparedir_case_collision");
             let run = |refs: &[Transcript]| {
                 if bucketed {
                     prepare_dir_from_paths_bucketed(
@@ -2016,16 +1983,13 @@ mod tests {
                     "{name}; bucketed={bucketed}"
                 );
             }
-            fs::remove_dir_all(root).unwrap();
         }
-        fs::remove_dir_all(input_root).unwrap();
     }
 
     #[test]
     fn preparedir_rejects_gene_keys_that_collide_with_global_artifacts() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/reads.bed");
-        let reference_path = repo_root.join("tests/fixtures/ref.bed");
+        let reads_path = example("reads.bed");
+        let reference_path = example("ref.bed");
         let reads: Vec<Transcript> = read_bed12(&reads_path)
             .unwrap()
             .collect::<Result<Vec<_>, BedError>>()
@@ -2045,7 +2009,7 @@ mod tests {
             for reference in &mut refs {
                 reference.metadata_mut().set_gene_id(reserved_name);
             }
-            let root = fresh_temp_dir("preparedir_reserved_global_name");
+            let root = TestDir::new("preparedir_reserved_global_name");
             let error =
                 prepare_dir(&reads, &refs, &root, "sample", AddGeneOpts::default()).unwrap_err();
             assert!(
@@ -2054,15 +2018,13 @@ mod tests {
             );
             assert!(!root.join(reserved_name).exists());
             assert!(!root.join("sample_gene.txt").exists());
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn preparedir_round_trips_unicode_and_long_gene_ids_in_both_paths() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let reads_path = repo_root.join("tests/fixtures/reads.bed");
-        let reference_path = repo_root.join("tests/fixtures/ref.bed");
+        let reads_path = example("reads.bed");
+        let reference_path = example("ref.bed");
         let reads: Vec<Transcript> = read_bed12(&reads_path)
             .unwrap()
             .collect::<Result<Vec<_>, BedError>>()
@@ -2089,7 +2051,7 @@ mod tests {
                 assert_ne!(key.as_str(), gene.as_str());
             }
 
-            let in_memory_root = fresh_temp_dir(&format!("preparedir_{label}_in_memory"));
+            let in_memory_root = TestDir::new(&format!("preparedir_{label}_in_memory"));
             let in_memory = prepare_dir_for_test(
                 &reads,
                 &refs,
@@ -2099,7 +2061,7 @@ mod tests {
             )
             .expect("in-memory special gene preparation");
 
-            let bucketed_root = fresh_temp_dir(&format!("preparedir_{label}_bucketed"));
+            let bucketed_root = TestDir::new(&format!("preparedir_{label}_bucketed"));
             let bucketed = prepare_dir_from_paths_bucketed(
                 &reads_path,
                 &refs,
@@ -2130,9 +2092,6 @@ mod tests {
                 assert!(gene_dir.join(format!("{}_gff.bed", key.as_str())).exists());
                 assert!(gene_dir.join(format!("{}_nano.bed", key.as_str())).exists());
             }
-
-            fs::remove_dir_all(in_memory_root).unwrap();
-            fs::remove_dir_all(bucketed_root).unwrap();
         }
     }
 
@@ -2144,29 +2103,7 @@ mod tests {
         gene: &str,
         is_reference: bool,
     ) -> Transcript {
-        let mut extra_fields = vec!["none".to_owned(); 8];
-        extra_fields[4] = if is_reference {
-            "isoform_anno".to_owned()
-        } else {
-            "nanopore_read".to_owned()
-        };
-        extra_fields[5] = gene.to_owned();
-        Transcript::new(
-            "chrP".to_owned(),
-            strand,
-            Coord::new(start),
-            Coord::new(end),
-            name,
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            crate::model::Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(0),
-                thick_end: Coord::new(0),
-                item_rgb: "0".to_owned(),
-                extra_fields,
-            },
-        )
-        .unwrap()
+        preparation_transcript(&name, strand, &[(start, end)], gene, is_reference)
     }
 
     fn spliced_transcript(
@@ -2175,33 +2112,30 @@ mod tests {
         gene: &str,
         is_reference: bool,
     ) -> Transcript {
-        let mut extra_fields = vec!["none".to_owned(); 8];
-        extra_fields[4] = if is_reference {
-            "isoform_anno".to_owned()
+        preparation_transcript(name, Strand::Plus, exons, gene, is_reference)
+    }
+
+    fn preparation_transcript(
+        name: &str,
+        strand: Strand,
+        exons: &[(u32, u32)],
+        gene: &str,
+        is_reference: bool,
+    ) -> Transcript {
+        let kind = if is_reference {
+            "isoform_anno"
         } else {
-            "nanopore_read".to_owned()
+            "nanopore_read"
         };
-        extra_fields[5] = gene.to_owned();
-        let exons = exons
-            .iter()
-            .map(|&(start, end)| Interval::new(Coord::new(start), Coord::new(end)).unwrap())
-            .collect::<Vec<_>>();
-        Transcript::new(
-            "chrP".to_owned(),
-            Strand::Plus,
-            exons[0].start,
-            exons[exons.len() - 1].end,
-            name.to_owned(),
+        crate::test_support::scored_transcript(
+            "chrP",
+            strand,
+            name,
             exons,
-            crate::model::Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(0),
-                thick_end: Coord::new(0),
-                item_rgb: "0".to_owned(),
-                extra_fields,
-            },
+            0,
+            Some((0, 0)),
+            &["none", "none", "none", "none", kind, gene, "none", "none"],
         )
-        .unwrap()
     }
 
     /// Run both preparation paths on the same input and return each result with its root.
@@ -2209,8 +2143,8 @@ mod tests {
         label: &str,
         reads: &[Transcript],
         references: &[Transcript],
-    ) -> Vec<(PathBuf, PrepareDirResult)> {
-        let in_memory_root = fresh_temp_dir(&format!("{label}_in_memory"));
+    ) -> Vec<(TestDir, PrepareDirResult)> {
+        let in_memory_root = TestDir::new(&format!("{label}_in_memory"));
         let in_memory = prepare_dir_for_test(
             reads,
             references,
@@ -2220,8 +2154,8 @@ mod tests {
         )
         .unwrap();
 
-        let bucketed_root = fresh_temp_dir(&format!("{label}_bucketed"));
-        let input_root = fresh_temp_dir(&format!("{label}_input"));
+        let bucketed_root = TestDir::new(&format!("{label}_bucketed"));
+        let input_root = TestDir::new(&format!("{label}_input"));
         let reads_path = input_root.join("reads.bed");
         crate::io::bed::write_bed12(&reads_path, reads.iter()).unwrap();
         let bucketed = prepare_dir_from_paths_bucketed(
@@ -2232,7 +2166,6 @@ mod tests {
             AddGeneOpts::default(),
         )
         .unwrap();
-        fs::remove_dir_all(input_root).unwrap();
         vec![(in_memory_root, in_memory), (bucketed_root, bucketed)]
     }
 
@@ -2288,7 +2221,6 @@ mod tests {
                 .unwrap();
             assert_eq!(dedup.len(), 1);
             assert_eq!(dedup[0].metadata().gene_id_field(), Some("none"));
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -2317,7 +2249,6 @@ mod tests {
                 gene_read_names(&root, "NESTED"),
                 ["nested_full", "nested_short"]
             );
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -2341,7 +2272,6 @@ mod tests {
             assert_eq!(result.genes, ["GENEA"]);
             assert_eq!(gene_read_names(&root, "GENEA"), ["read"]);
             assert!(!root.join("GENEB").exists());
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -2387,8 +2317,8 @@ mod tests {
                 })
                 .collect();
 
-            let in_memory_root = fresh_temp_dir("property_in_memory");
-            let bucketed_root = fresh_temp_dir("property_bucketed");
+            let in_memory_root = TestDir::new("property_in_memory");
+            let bucketed_root = TestDir::new("property_bucketed");
             let reads_path = bucketed_root.join("input.bed");
             crate::io::bed::write_bed12(&reads_path, reads.iter()).unwrap();
 
@@ -2445,8 +2375,6 @@ mod tests {
             // Every molecule is in exactly one gene folder or in the unmatched set.
             prop_assert_eq!(prepared_reads + in_memory.novel_reads, in_memory.dedup_reads);
 
-            fs::remove_dir_all(in_memory_root).unwrap();
-            fs::remove_dir_all(bucketed_root).unwrap();
         }
     }
 }

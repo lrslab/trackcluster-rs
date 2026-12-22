@@ -1,14 +1,8 @@
-mod common;
-
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use common::TestDir;
-
-fn temp_dir(label: &str) -> TestDir {
-    TestDir::new(&format!("validate-bed-{label}"))
-}
+use crate::common::TestDir;
 
 fn run_validate(path: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_trackcluster"))
@@ -63,7 +57,7 @@ fn strict_validate_bed_rejects_each_malformed_structure() {
         ),
     ];
 
-    let root = temp_dir("strict");
+    let root = TestDir::new("validate-bed-strict");
     for (label, contents) in cases {
         let input = root.join(format!("{label}.bed"));
         fs::write(&input, contents).unwrap();
@@ -83,7 +77,7 @@ fn strict_validate_bed_rejects_each_malformed_structure() {
 
 #[test]
 fn lenient_validate_bed_reports_repairs_and_writes_report() {
-    let root = temp_dir("lenient");
+    let root = TestDir::new("validate-bed-lenient");
     let input = root.join("legacy.bed");
     let report = root.join("report.tsv");
     fs::write(

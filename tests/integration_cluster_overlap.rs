@@ -1,33 +1,14 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use common::{assert_success, TestDir};
-
-fn repo_path(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
-}
-
-fn fresh_temp_dir(prefix: &str) -> TestDir {
-    TestDir::new(prefix)
-}
-
-fn normalized_lines(path: &Path) -> Vec<String> {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<String> = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    lines
-}
+use common::{
+    assert_success, normalized_lines, repo_path, run_trackcluster, trackcluster, TestDir,
+};
 
 #[test]
 fn overlap_cli_retains_sl_structure_through_ordinary_intermediates() {
-    let root = fresh_temp_dir("overlap_sl_intermediate");
+    let root = TestDir::new("overlap_sl_intermediate");
     let reads = root.join("reads.bed");
     let reference = root.join("reference.bed");
     fs::write(
@@ -47,7 +28,7 @@ fn overlap_cli_retains_sl_structure_through_ordinary_intermediates() {
     let mut expected_bed = None;
     for batch in [None, Some(0), Some(1), Some(2), Some(3)] {
         let out = root.join(format!("batch_{batch:?}.bed"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+        let mut command = trackcluster();
         command
             .args(["cluster", "--reads"])
             .arg(&reads)
@@ -99,7 +80,7 @@ fn overlap_cli_retains_sl_structure_through_ordinary_intermediates() {
 
 #[test]
 fn overlap_cli_applies_configured_sl_five_prime_window() {
-    let root = fresh_temp_dir("overlap_sl_window");
+    let root = TestDir::new("overlap_sl_window");
     let reads = root.join("reads.bed");
     let reference = root.join("reference.bed");
     fs::write(
@@ -117,7 +98,7 @@ fn overlap_cli_applies_configured_sl_five_prime_window() {
     .unwrap();
     for (window, expected_isoforms) in [(14, 3), (15, 2)] {
         let out = root.join(format!("offset_{window}.bed"));
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .args([
                 "cluster",
                 "--cutoff1",
@@ -146,29 +127,24 @@ fn overlap_cli_applies_configured_sl_five_prime_window() {
 
 #[test]
 fn cluster_overlap_plain_bed12_reference_and_unmatched_reads_match_goldens() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-
     let reads = repo_path("tests/fixtures/cluster_overlap/plain_reads.bed");
     let reference = repo_path("tests/fixtures/cluster_overlap/plain_ref.bed");
     let golden_isoforms = repo_path("tests/golden/cluster/plain_isoform.bed");
     let golden_mapping = repo_path("tests/golden/cluster/plain_isoform.read_to_isoform.tsv");
     let golden_unused = repo_path("tests/golden/cluster/plain_isoform.unused.bed");
 
-    let out_dir = fresh_temp_dir("cluster_overlap_plain");
+    let out_dir = TestDir::new("cluster_overlap_plain");
     let out_bed = out_dir.join("isoform.bed");
 
-    let output = Command::new(exe)
-        .args([
-            "cluster",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_bed.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run overlap cluster");
+    let output = run_trackcluster(&[
+        "cluster",
+        "-s",
+        reads.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        out_bed.to_str().unwrap(),
+    ]);
     assert_success(&output, "overlap-cluster golden run");
 
     let produced_mapping = out_bed.with_extension("read_to_isoform.tsv");

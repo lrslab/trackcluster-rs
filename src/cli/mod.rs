@@ -291,18 +291,21 @@ pub fn run_from_env() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use clap::Parser;
 
     use super::*;
 
+    fn parse_args(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("trackcluster").chain(args.iter().copied()))
+    }
+
     #[test]
     fn parses_standard_flags() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "clusterj",
             "-s",
             "reads.bed",
@@ -352,8 +355,7 @@ mod tests {
 
     #[test]
     fn clusterj_rna002_preset_expands_and_explicit_flags_override() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "clusterj",
             "-s",
             "reads.bed",
@@ -392,8 +394,7 @@ mod tests {
             _ => panic!("expected clusterj args"),
         }
 
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "clusterj",
             "-s",
             "reads.bed",
@@ -423,8 +424,7 @@ mod tests {
 
     #[test]
     fn clusterj_rna004_preset_uses_generic_cutoffs() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "clusterj",
             "-s",
             "reads.bed",
@@ -466,12 +466,12 @@ mod tests {
 
     #[test]
     fn parses_flow_flags() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "flow",
             "--cluster-mode",
             "cluster",
-            "-s",
+            "--strict-gene-errors",
+            "--reads",
             "reads.bed",
             "-r",
             "ref.bed",
@@ -493,6 +493,7 @@ mod tests {
         match cli.command {
             Commands::Flow(args) => {
                 assert_eq!(args.cluster_mode, crate::flow::full::ClusterMode::Cluster);
+                assert!(args.strict_gene_errors);
                 assert_eq!(args.reads, Some(PathBuf::from("reads.bed")));
                 assert_eq!(args.manifest, None);
                 assert_eq!(args.reference, PathBuf::from("ref.bed"));
@@ -509,8 +510,7 @@ mod tests {
 
     #[test]
     fn parses_cluster_flags() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "cluster",
             "-s",
             "reads.bed",
@@ -542,8 +542,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_batch_rounds_at_cli_boundary() {
-        let error = Cli::try_parse_from([
-            "trackcluster",
+        let error = parse_args(&[
             "cluster",
             "-s",
             "reads.bed",
@@ -560,8 +559,7 @@ mod tests {
 
     #[test]
     fn parses_flow_manifest_flags() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "flow",
             "--manifest",
             "samples.tsv",
@@ -581,6 +579,7 @@ mod tests {
                 assert_eq!(args.manifest, Some(PathBuf::from("samples.tsv")));
                 assert_eq!(args.reference, PathBuf::from("ref.bed"));
                 assert!(args.emit_pooled_reads);
+                assert!(!args.strict_gene_errors);
             }
             _ => panic!("expected flow args"),
         }
@@ -588,13 +587,12 @@ mod tests {
 
     #[test]
     fn parses_flow_count_only_without_reads_or_manifest() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "flow",
             "--count-only",
-            "-r",
+            "--reference",
             "ref.bed",
-            "-o",
+            "--output-root",
             "outdir",
             "--prefix",
             "sample",
@@ -613,32 +611,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_strict_gene_error_policy_for_normal_flow() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
-            "flow",
-            "--reads",
-            "reads.bed",
-            "--reference",
-            "ref.bed",
-            "--output-root",
-            "outdir",
-            "--prefix",
-            "sample",
-            "--strict-gene-errors",
-        ])
-        .unwrap();
-
-        match cli.command {
-            Commands::Flow(args) => assert!(args.strict_gene_errors),
-            _ => panic!("expected flow args"),
-        }
-    }
-
-    #[test]
     fn parses_count_output_root_flags() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "count",
             "-r",
             "ref.bed",
@@ -669,8 +643,7 @@ mod tests {
 
     #[test]
     fn parses_count_multi_flags() {
-        let cli = Cli::try_parse_from([
-            "trackcluster",
+        let cli = parse_args(&[
             "count-multi",
             "--manifest",
             "samples.tsv",
@@ -701,22 +674,9 @@ mod tests {
         }
     }
 
-    fn distinct_path_test_dir(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "trackcluster-distinct-path-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
-
     #[test]
     fn distinct_path_preflight_normalizes_nonexistent_parent_components() {
-        let root = distinct_path_test_dir("lexical");
+        let root = TestDir::new("lexical");
         let input = root.join("input.bed");
         fs::write(&input, "input\n").unwrap();
         let alias = root.join("new-directory").join("..").join("input.bed");
@@ -726,13 +686,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("refer to the same file"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn distinct_path_preflight_rejects_hard_linked_outputs() {
-        let root = distinct_path_test_dir("hardlink");
+        let root = TestDir::new("hardlink");
         let input = root.join("input.bed");
         let left = root.join("left.tsv");
         let right = root.join("right.tsv");
@@ -748,6 +707,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("refer to the same file"));
-        fs::remove_dir_all(root).unwrap();
     }
 }

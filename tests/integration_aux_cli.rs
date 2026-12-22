@@ -2,8 +2,6 @@ mod common;
 
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use noodles_sam::alignment::io::Write as _;
 use noodles_sam::{
@@ -18,17 +16,7 @@ use noodles_sam::{
     header::record::value::{map::ReferenceSequence, Map},
 };
 
-use common::{assert_success, TestDir};
-
-fn temp_dir(label: &str) -> TestDir {
-    TestDir::new(&format!("aux-cli-{label}"))
-}
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
+use common::{assert_success, example, trackcluster, TestDir};
 
 fn bam_record(name: &str, start1: usize, cigar: Cigar, mapq: u8) -> RecordBuf {
     let read_len = cigar.read_length();
@@ -84,14 +72,13 @@ fn zero_length_intron_cigar() -> Cigar {
 
 #[test]
 fn addgene_and_desc_cli_publish_valid_outputs() {
-    let root = temp_dir("annotate");
+    let root = TestDir::new("aux-cli-annotate");
     let annotated = root.join("reads_gene.bed");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["addgene", "--reads"])
-        .arg(fixture("reads.bed"))
+        .arg(example("reads.bed"))
         .arg("--reference")
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--out")
         .arg(&annotated)
         .output()
@@ -109,11 +96,11 @@ fn addgene_and_desc_cli_publish_valid_outputs() {
     assert_eq!(records[0].extra_fields[5], "GENEA");
 
     let prefix = root.join("catalog");
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["desc", "--isoform"])
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--reference")
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--out")
         .arg(&prefix)
         .output()
@@ -131,14 +118,13 @@ fn addgene_and_desc_cli_publish_valid_outputs() {
 
 #[test]
 fn export_cli_writes_standard_formats() {
-    let root = temp_dir("interchange");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-interchange");
     let gtf = root.join("catalog.gtf");
     let gff3 = root.join("catalog.gff3");
     let sqanti = root.join("catalog.sqanti.tsv");
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["export", "--input"])
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--gtf")
         .arg(&gtf)
         .arg("--gff3")
@@ -160,13 +146,13 @@ fn export_cli_writes_standard_formats() {
         .unwrap()
         .contains("#schema\ttrackcluster-sqanti-input-v1"));
 
-    let original = trackcluster_rs::io::bed::read_bed12(fixture("ref.bed"))
+    let original = trackcluster_rs::io::bed::read_bed12(example("ref.bed"))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     for (annotation, format) in [(&gtf, "gtf"), (&gff3, "gff3")] {
         let round_trip = root.join(format!("round-trip.{format}.bed"));
-        let output = Command::new(executable)
+        let output = trackcluster()
             .args(["gff2bigg", "--gff"])
             .arg(annotation)
             .arg("--out")
@@ -199,13 +185,12 @@ fn export_cli_writes_standard_formats() {
 
 #[test]
 fn standalone_aux_commands_reject_output_aliases_without_clobbering_inputs() {
-    let root = temp_dir("output-aliases");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-output-aliases");
     let reference = root.join("reference.bed");
-    fs::copy(fixture("ref.bed"), &reference).unwrap();
+    fs::copy(example("ref.bed"), &reference).unwrap();
     let reference_before = fs::read(&reference).unwrap();
 
-    let export = Command::new(executable)
+    let export = trackcluster()
         .args(["export", "--input"])
         .arg(&reference)
         .arg("--gtf")
@@ -218,7 +203,7 @@ fn standalone_aux_commands_reject_output_aliases_without_clobbering_inputs() {
 
     let shared = root.join("shared-output.txt");
     fs::write(&shared, "previous output\n").unwrap();
-    let export = Command::new(executable)
+    let export = trackcluster()
         .args(["export", "--input"])
         .arg(&reference)
         .arg("--gtf")
@@ -232,9 +217,9 @@ fn standalone_aux_commands_reject_output_aliases_without_clobbering_inputs() {
     assert_eq!(fs::read_to_string(&shared).unwrap(), "previous output\n");
 
     let reads = root.join("reads.bed");
-    fs::copy(fixture("reads.bed"), &reads).unwrap();
+    fs::copy(example("reads.bed"), &reads).unwrap();
     let reads_before = fs::read(&reads).unwrap();
-    let addgene = Command::new(executable)
+    let addgene = trackcluster()
         .args(["addgene", "--reads"])
         .arg(&reads)
         .arg("--reference")
@@ -249,7 +234,7 @@ fn standalone_aux_commands_reject_output_aliases_without_clobbering_inputs() {
     let description_input = root.join("catalog_desc.txt");
     fs::copy(&reference, &description_input).unwrap();
     let description_before = fs::read(&description_input).unwrap();
-    let desc = Command::new(executable)
+    let desc = trackcluster()
         .args(["desc", "--isoform"])
         .arg(&description_input)
         .arg("--reference")
@@ -261,7 +246,7 @@ fn standalone_aux_commands_reject_output_aliases_without_clobbering_inputs() {
     assert!(!desc.status.success());
     assert_eq!(fs::read(&description_input).unwrap(), description_before);
 
-    let validate = Command::new(executable)
+    let validate = trackcluster()
         .args(["validate-bed", "--input"])
         .arg(&reference)
         .arg("--report")
@@ -274,8 +259,7 @@ fn standalone_aux_commands_reject_output_aliases_without_clobbering_inputs() {
 
 #[test]
 fn gff2bigg_cli_converts_minimal_gff3_and_gtf() {
-    let root = temp_dir("gff2bigg");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-gff2bigg");
 
     let gff3 = root.join("annotation.gff3");
     let gff3_bed = root.join("annotation.gff3.bed");
@@ -290,7 +274,7 @@ fn gff2bigg_cli_converts_minimal_gff3_and_gtf() {
         ),
     )
     .unwrap();
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["gff2bigg", "--gff"])
         .arg(&gff3)
         .arg("--out")
@@ -340,7 +324,7 @@ fn gff2bigg_cli_converts_minimal_gff3_and_gtf() {
         ),
     )
     .unwrap();
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["gff2bigg", "--gff"])
         .arg(&gtf)
         .arg("--out")
@@ -373,8 +357,7 @@ fn gff2bigg_cli_converts_minimal_gff3_and_gtf() {
 
 #[test]
 fn gff2bigg_cli_quarantines_identifiable_bad_models_and_audits_them() {
-    let root = temp_dir("gff2bigg-recovery");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-gff2bigg-recovery");
     let gtf = root.join("annotation.gtf");
     let bed = root.join("annotation.bed");
     let rejected = root.join("rejected.tsv");
@@ -389,7 +372,7 @@ fn gff2bigg_cli_quarantines_identifiable_bad_models_and_audits_them() {
     )
     .unwrap();
 
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["gff2bigg", "--gff"])
         .arg(&gtf)
         .arg("--out")
@@ -417,7 +400,7 @@ fn gff2bigg_cli_quarantines_identifiable_bad_models_and_audits_them() {
     assert!(audit.contains("not-a-coordinate"), "{audit}");
 
     fs::write(&bed, "previous output\n").unwrap();
-    let strict = Command::new(executable)
+    let strict = trackcluster()
         .args(["gff2bigg", "--gff"])
         .arg(&gtf)
         .arg("--out")
@@ -435,7 +418,7 @@ fn gff2bigg_cli_quarantines_identifiable_bad_models_and_audits_them() {
         "chr1\ttest\texon\tnot-a-coordinate\t100\t.\t+\t.\tgene_id \"G3\"; transcript_id \"only_bad\";\n",
     )
     .unwrap();
-    let recovered = Command::new(executable)
+    let recovered = trackcluster()
         .args(["gff2bigg", "--gff"])
         .arg(&all_bad)
         .arg("--out")
@@ -451,8 +434,7 @@ fn gff2bigg_cli_quarantines_identifiable_bad_models_and_audits_them() {
 
 #[test]
 fn bam2bigg_cli_converts_spliced_bam_and_filters_low_mapq() {
-    let root = temp_dir("bam2bigg");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-bam2bigg");
     let bam = root.join("reads.bam");
     let bed = root.join("reads.bed");
 
@@ -475,7 +457,7 @@ fn bam2bigg_cli_converts_spliced_bam_and_filters_low_mapq() {
         .unwrap();
     writer.try_finish().unwrap();
 
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")
@@ -511,7 +493,7 @@ fn bam2bigg_cli_converts_spliced_bam_and_filters_low_mapq() {
 
     // The legacy --score flag and its alias filter MAPQ, not the emitted score.
     for flag in ["--score", "--min-mapq"] {
-        let output = Command::new(executable)
+        let output = trackcluster()
             .args(["bam2bigg", "--bamfile"])
             .arg(&bam)
             .arg("--out")
@@ -531,8 +513,7 @@ fn bam2bigg_cli_converts_spliced_bam_and_filters_low_mapq() {
 
 #[test]
 fn bam2bigg_high_mapq_without_sl_does_not_protect_alternative_five_prime_ends() {
-    let root = temp_dir("bam2bigg-no-sl");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-bam2bigg-no-sl");
     let bam = root.join("reads.bam");
     let bed = root.join("reads.bed");
     let reference = root.join("reference.bed");
@@ -576,7 +557,7 @@ fn bam2bigg_high_mapq_without_sl_does_not_protect_alternative_five_prime_ends() 
         ),
     )
     .unwrap();
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")
@@ -596,7 +577,7 @@ fn bam2bigg_high_mapq_without_sl_does_not_protect_alternative_five_prime_ends() 
     for mode in ["clusterj", "cluster"] {
         for sw_score in [None, Some("11")] {
             let out = root.join("isoform.bed");
-            let mut command = Command::new(executable);
+            let mut command = trackcluster();
             command
                 .args([mode, "--reads"])
                 .arg(&bed)
@@ -635,8 +616,7 @@ fn bam2bigg_high_mapq_without_sl_does_not_protect_alternative_five_prime_ends() 
 
 #[test]
 fn bam2bigg_skips_only_invalid_decoded_records_and_reports_bounded_diagnostics() {
-    let root = temp_dir("bam2bigg-invalid-record");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-bam2bigg-invalid-record");
     let bam = root.join("mixed.bam");
     let bed = root.join("mixed.bed");
 
@@ -695,7 +675,7 @@ fn bam2bigg_skips_only_invalid_decoded_records_and_reports_bounded_diagnostics()
     std::io::Write::write_all(&mut encoder, &raw_bam).unwrap();
     fs::write(&bam, encoder.finish().unwrap()).unwrap();
 
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")
@@ -735,7 +715,7 @@ fn bam2bigg_skips_only_invalid_decoded_records_and_reports_bounded_diagnostics()
     );
 
     fs::write(&bed, "previous output\n").unwrap();
-    let strict = Command::new(executable)
+    let strict = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")
@@ -750,8 +730,7 @@ fn bam2bigg_skips_only_invalid_decoded_records_and_reports_bounded_diagnostics()
 
 #[test]
 fn bam2bigg_does_not_recover_from_a_truncated_record_stream() {
-    let root = temp_dir("bam2bigg-truncated-record");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-bam2bigg-truncated-record");
     let bam = root.join("truncated.bam");
     let bed = root.join("existing.bed");
 
@@ -788,7 +767,7 @@ fn bam2bigg_does_not_recover_from_a_truncated_record_stream() {
         .unwrap();
     fs::write(&bed, "previous output\n").unwrap();
 
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")
@@ -802,8 +781,7 @@ fn bam2bigg_does_not_recover_from_a_truncated_record_stream() {
 
 #[test]
 fn converter_failures_preserve_inputs_and_previous_outputs() {
-    let root = temp_dir("converter-failures");
-    let executable = env!("CARGO_BIN_EXE_trackcluster");
+    let root = TestDir::new("aux-cli-converter-failures");
 
     let gff3 = root.join("same.gff3");
     let gff3_text = concat!(
@@ -813,7 +791,7 @@ fn converter_failures_preserve_inputs_and_previous_outputs() {
     );
     fs::write(&gff3, gff3_text).unwrap();
     let alias = root.join(".").join("same.gff3");
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["gff2bigg", "--gff"])
         .arg(&gff3)
         .arg("--out")
@@ -843,7 +821,7 @@ fn converter_failures_preserve_inputs_and_previous_outputs() {
     writer.try_finish().unwrap();
     fs::write(&bed, "previous output\n").unwrap();
 
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")
@@ -855,7 +833,7 @@ fn converter_failures_preserve_inputs_and_previous_outputs() {
         .contains("produced no valid records after skipping 1 invalid decoded record"));
     assert_eq!(fs::read_to_string(&bed).unwrap(), "previous output\n");
 
-    let output = Command::new(executable)
+    let output = trackcluster()
         .args(["bam2bigg", "--bamfile"])
         .arg(&bam)
         .arg("--out")

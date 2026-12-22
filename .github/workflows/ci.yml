@@ -63,8 +63,8 @@ jobs:
           "$bin_dir/clusterj_batch" --help
           smoke_root=$(mktemp -d)
           "$bin_dir/trackcluster" flow \
-            --reads tests/fixtures/reads.bed \
-            --reference tests/fixtures/ref.bed \
+            --reads examples/reads.bed \
+            --reference examples/ref.bed \
             --output-root "$smoke_root" \
             --prefix smoke \
             --threads 1 \
@@ -76,7 +76,7 @@ jobs:
             "$smoke_root/clusterj_batch_summary.txt"
 
           mod_smoke_root=$(mktemp -d)
-          printf 'sample\tgroup\treads\nS1\tcontrol\t%s/tests/fixtures/reads.bed\n' \
+          printf 'sample\tgroup\treads\nS1\tcontrol\t%s/examples/reads.bed\n' \
             "$PWD" > "$mod_smoke_root/samples.tsv"
           printf '%b\n' \
             'assay_id\tsample\tread_id\tchrom\tpos0\tstrand\tmod_code\tprobability\tobservation_state\tcontext\tsource_transcript_id\tsource_pos0' \
@@ -90,7 +90,7 @@ jobs:
             > "$mod_smoke_root/mod_samples.tsv"
           "$bin_dir/trackcluster" flow \
             --manifest "$mod_smoke_root/samples.tsv" \
-            --reference tests/fixtures/ref.bed \
+            --reference examples/ref.bed \
             --output-root "$mod_smoke_root/output" \
             --prefix pooled \
             --threads 1 \
@@ -121,8 +121,8 @@ jobs:
           tampered_bin_dir="$PWD/target/package-install-tampered/bin"
           tampered_root=$(mktemp -d)
           "$tampered_bin_dir/trackcluster" flow \
-            --reads tests/fixtures/reads.bed \
-            --reference tests/fixtures/ref.bed \
+            --reads examples/reads.bed \
+            --reference examples/ref.bed \
             --output-root "$tampered_root" \
             --prefix smoke \
             --threads 1 \

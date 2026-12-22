@@ -263,9 +263,9 @@ pub(crate) fn read_primary_bam_coverage_for_reads(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
     use std::num::NonZero;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use noodles_sam::alignment::io::Write;
     use noodles_sam::alignment::record::cigar::Op;
@@ -274,20 +274,10 @@ mod tests {
 
     use super::*;
 
-    fn temp_bam() -> std::path::PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "trackcluster-coverage-{}-{nonce}.bam",
-            std::process::id()
-        ))
-    }
-
     #[test]
     fn exact_coverage_excludes_deletions_splices_and_query_only_operations() {
-        let path = temp_bam();
+        let dir = TestDir::new("coverage");
+        let path = dir.join("coverage.bam");
         let header = sam::Header::builder()
             .add_reference_sequence(
                 "chr1",
@@ -340,7 +330,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(100, 105), (107, 109), (114, 115)]
         );
-        let _ = fs::remove_file(path);
     }
 
     #[test]

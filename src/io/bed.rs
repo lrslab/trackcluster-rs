@@ -693,8 +693,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use std::io::{Cursor, Read};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_reader(input: &str) -> Bed12Reader<Cursor<Vec<u8>>> {
         Bed12Reader {
@@ -821,14 +821,8 @@ mod tests {
 
     #[test]
     fn rejected_read_tsv_round_trips_count_and_escapes_fields() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-rejected-{}-{nanos}.tsv",
-            std::process::id()
-        ));
+        let dir = TestDir::new("io");
+        let path = dir.join("rejected.tsv");
         let records = vec![RejectedReadRecord {
             path: PathBuf::from("source\treads.bed"),
             line: 7,
@@ -851,7 +845,6 @@ mod tests {
             count_rejected_reads_tsv(&path).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -142,31 +142,14 @@ pub fn read_manifest_tsv(path: &Path) -> anyhow::Result<Vec<SampleRow>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
-    fn fresh_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "trackcluster_rs_manifest_{}_{}_{}",
-            prefix,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
     #[test]
     fn parses_manifest_with_optional_group() {
-        let dir = fresh_temp_dir("ok");
+        let dir = TestDir::new("ok");
         let reads1 = dir.join("S1.reads.bed");
         let reads2 = dir.join("S2.reads.bed");
         fs::write(&reads1, "chr1\t0\t10\tr1\t0\t+\t0\t10\t0\t1\t10,\t0,\n").unwrap();
@@ -190,7 +173,7 @@ mod tests {
 
     #[test]
     fn errors_on_missing_required_columns() {
-        let dir = fresh_temp_dir("missing_cols");
+        let dir = TestDir::new("missing_cols");
         let manifest = dir.join("samples.tsv");
         fs::write(&manifest, "sample\tgroup\nS1\tcontrol\n").unwrap();
 
@@ -200,7 +183,7 @@ mod tests {
 
     #[test]
     fn errors_on_duplicate_samples() {
-        let dir = fresh_temp_dir("dup");
+        let dir = TestDir::new("dup");
         let reads = dir.join("reads.bed");
         fs::write(&reads, "chr1\t0\t10\tr1\t0\t+\t0\t10\t0\t1\t10,\t0,\n").unwrap();
         let manifest = dir.join("samples.tsv");

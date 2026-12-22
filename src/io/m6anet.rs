@@ -987,28 +987,15 @@ pub fn import_m6anet_with_site_probability(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use flate2::write::GzEncoder;
     use flate2::Compression;
 
     use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-m6anet-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        path
-    }
 
     fn write_gzip(path: &Path, contents: &str) {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -1060,7 +1047,7 @@ mod tests {
 
     #[test]
     fn site_probability_kmer_must_match_the_candidate_rule() {
-        let root = temp_dir("site-kmer");
+        let root = TestDir::new("site-kmer");
         let site_probability_path = root.join("data.site_proba.csv");
         fs::write(
             &site_probability_path,
@@ -1081,12 +1068,11 @@ mod tests {
         let error = audit_site_probability(&site_probability_path, &observed, Some(0.5), "DRACH")
             .unwrap_err();
         assert!(format!("{error:#}").contains("does not match candidate_rule"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn imports_plain_and_gzip_with_strand_aware_projection_and_prefix_audit() {
-        let root = temp_dir("projection");
+        let root = TestDir::new("projection");
         let annotation_path = root.join("annotation.gtf.gz");
         write_gzip(&annotation_path, annotation());
         let read_map_path = root.join("read-map.tsv");
@@ -1177,12 +1163,11 @@ mod tests {
             plain.metadata.coordinate_source,
             "m6anet_transcript_position_0_based_target_base_projected_via_annotation"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn read_map_requires_exact_header_complete_mapping_and_matching_prefix() {
-        let root = temp_dir("read-map-errors");
+        let root = TestDir::new("read-map-errors");
         let individual_path = root.join("data.indiv_proba.csv");
         fs::write(
             &individual_path,
@@ -1232,12 +1217,11 @@ mod tests {
             &options(),
         ));
         assert!(error.contains("contains no mappings"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn read_index_is_an_opaque_token_and_accepts_replicate_suffixes() {
-        let root = temp_dir("opaque-read-index");
+        let root = TestDir::new("opaque-read-index");
         let (annotation_path, read_map_path) = write_common(
             &root,
             annotation(),
@@ -1264,12 +1248,11 @@ mod tests {
         assert_eq!(imported.observations.len(), 1);
         assert_eq!(imported.observations[0].key.read_id, "S1::read1");
         assert_eq!(imported.qc.read_map_entries_used, 1);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn transcript_lookup_requires_exact_id_and_version() {
-        let root = temp_dir("transcript-identity");
+        let root = TestDir::new("transcript-identity");
         let (annotation_path, read_map_path) =
             write_common(&root, annotation(), "read_index\tread_id\n1\tread1\n");
         let individual_path = root.join("data.indiv_proba.csv");
@@ -1307,12 +1290,11 @@ mod tests {
             &options(),
         ));
         assert!(error.contains("is absent from the annotation"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn projection_rejects_out_of_bounds_and_unknown_strand() {
-        let root = temp_dir("projection-errors");
+        let root = TestDir::new("projection-errors");
         let (annotation_path, read_map_path) =
             write_common(&root, annotation(), "read_index\tread_id\n1\tread1\n");
         let individual_path = root.join("data.indiv_proba.csv");
@@ -1355,12 +1337,11 @@ mod tests {
             &options(),
         ));
         assert!(error.contains("has unknown strand"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn probability_and_coordinate_fields_are_strict() {
-        let root = temp_dir("numeric-errors");
+        let root = TestDir::new("numeric-errors");
         let (annotation_path, read_map_path) =
             write_common(&root, annotation(), "read_index\tread_id\n1\tread1\n");
         let individual_path = root.join("data.indiv_proba.csv");
@@ -1398,13 +1379,11 @@ mod tests {
             &options(),
         ));
         assert!(error.contains("invalid unsigned integer for transcript_position"));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn exact_duplicates_fold_but_conflicting_duplicates_fail() {
-        let root = temp_dir("duplicates");
+        let root = TestDir::new("duplicates");
         let (annotation_path, read_map_path) =
             write_common(&root, annotation(), "read_index\tread_id\n1\tread1\n");
         let individual_path = root.join("data.indiv_proba.csv");
@@ -1466,12 +1445,11 @@ mod tests {
             &options(),
         ));
         assert!(error.contains("conflicts with duplicate normalized key"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn data_info_audits_n_reads_and_exact_retention_threshold() {
-        let root = temp_dir("data-info");
+        let root = TestDir::new("data-info");
         let (annotation_path, read_map_path) = write_common(
             &root,
             annotation(),
@@ -1565,7 +1543,6 @@ mod tests {
             &options,
         ));
         assert!(error.contains("retained-site mismatch"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

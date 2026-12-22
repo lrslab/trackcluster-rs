@@ -233,20 +233,12 @@ fn complement(base: u8) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn sample_forward_and_reverse_across_windows_lines_and_contigs() {
-        let root = std::env::temp_dir().join(format!(
-            "tc-reference-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        fs::create_dir_all(&root).unwrap();
+        let root = TestDir::new("reference");
         let path = root.join("two.fa");
         let mut fasta = b">a\r\n".to_vec();
         let mut bases = Vec::new();
@@ -276,18 +268,11 @@ mod tests {
                 assert_eq!(fa.oriented_base("b", 3, Strand::Minus).unwrap(), b'G');
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn reads_wrapped_fasta_bases_in_both_orientations() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("trackcluster-fasta-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TestDir::new("fasta");
         let fasta = root.join("reference.fa");
         fs::write(&fasta, b">chr1\nACGT\nNATC\n").unwrap();
         fs::write(fai_path(&fasta), b"chr1\t8\t6\t4\t5\n").unwrap();
@@ -316,7 +301,5 @@ mod tests {
         assert_eq!(crlf.base("x", 2).unwrap(), b'G');
         assert_eq!(crlf.read_interval("x", 1, 7).unwrap(), b"CGTGCT");
         assert_eq!(crlf.base("x", 0).unwrap(), b'A');
-
-        fs::remove_dir_all(root).unwrap();
     }
 }

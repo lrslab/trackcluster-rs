@@ -1,9 +1,9 @@
+use crate::common::{repo_path, trackcluster, TestDir};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use trackcluster_rs::model::Transcript;
@@ -45,37 +45,6 @@ impl StructureKey {
     }
 }
 
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-scientific-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create managed test directory");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn repo_path(relative: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
-}
-
 fn read_transcripts(path: &Path) -> Vec<Transcript> {
     trackcluster_rs::io::bed::read_bed12(path)
         .unwrap_or_else(|error| panic!("open BED {path:?}: {error}"))
@@ -96,7 +65,7 @@ fn run_success(command: &mut Command) -> Output {
 }
 
 fn run_clusterj(reads: &Path, reference: &Path, output_bed: &Path, name2_mode: &str) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut command = trackcluster();
     command
         .arg("clusterj")
         .arg("--reads")
@@ -736,7 +705,7 @@ fn simulated_truth_reports_known_novel_stratified_accuracy_and_standard_exports(
         .is_empty());
 
     let count_path = output_dir.path().join("counts.csv");
-    let mut count_command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut count_command = trackcluster();
     count_command
         .arg("count")
         .arg("--reads")
@@ -809,7 +778,7 @@ fn simulated_truth_reports_known_novel_stratified_accuracy_and_standard_exports(
 
     let models_gtf = output_dir.path().join("models.gtf");
     let sqanti_input = output_dir.path().join("sqanti_input.tsv");
-    let mut export_command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut export_command = trackcluster();
     export_command
         .arg("export")
         .arg("--input")

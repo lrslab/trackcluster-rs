@@ -1,60 +1,27 @@
+//! Reused by separate integration binaries, each using part of this module.
+#![allow(dead_code)]
+
 use std::fs;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+#[path = "../../src/test_support/dir.rs"]
+mod dir;
+pub use dir::TestDir;
 
-/// An integration-test directory removed automatically, including during unwinding.
-#[derive(Debug)]
-pub struct TestDir {
-    path: PathBuf,
+pub fn trackcluster() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_trackcluster"))
 }
 
-impl TestDir {
-    pub fn new(label: &str) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let sequence = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-test-{label}-{}-{nonce}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create managed test directory");
-        Self { path }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl AsRef<Path> for TestDir {
-    fn as_ref(&self) -> &Path {
-        self.path()
-    }
-}
-
-impl Deref for TestDir {
-    type Target = Path;
-
-    fn deref(&self) -> &Self::Target {
-        self.path()
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+#[track_caller]
+pub fn run_trackcluster(args: &[&str]) -> Output {
+    trackcluster()
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run trackcluster {args:?}: {e}"))
 }
 
 /// Assert subprocess success while retaining both output streams in failure diagnostics.
-#[allow(dead_code)]
 pub fn assert_success(output: &Output, context: &str) {
     assert!(
         output.status.success(),
@@ -66,8 +33,32 @@ pub fn assert_success(output: &Output, context: &str) {
 }
 
 /// A bigGenePred row on the plus strand of chr1: an isoform of `gene`, or a read.
-#[allow(dead_code)]
 pub fn bed_row(name: &str, exons: &[(u32, u32)], gene: Option<&str>, score: u32) -> String {
+    scored_bed("chr1", "+", name, exons, gene, score)
+}
+
+pub fn bed(name: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
+    bed_row(name, exons, gene, 0)
+}
+
+pub fn bed_on(
+    chrom: &str,
+    strand: &str,
+    name: &str,
+    exons: &[(u32, u32)],
+    gene: Option<&str>,
+) -> String {
+    scored_bed(chrom, strand, name, exons, gene, 0)
+}
+
+pub fn scored_bed(
+    chrom: &str,
+    strand: impl std::fmt::Display,
+    name: &str,
+    exons: &[(u32, u32)],
+    gene: Option<&str>,
+    score: u32,
+) -> String {
     let start = exons[0].0;
     let end = exons.last().unwrap().1;
     let sizes: String = exons.iter().map(|(s, e)| format!("{},", e - s)).collect();
@@ -80,15 +71,34 @@ pub fn bed_row(name: &str, exons: &[(u32, u32)], gene: Option<&str>, score: u32)
         None => "nanopore_read",
     };
     format!(
-        "chr1\t{start}\t{end}\t{name}\t{score}\t+\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{}\t{kind}\t{}\tnone\tnone\n",
+        "{chrom}\t{start}\t{end}\t{name}\t{score}\t{strand}\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{}\t{kind}\t{}\tnone\tnone\n",
         exons.len(),
         "-1,".repeat(exons.len()),
         gene.unwrap_or("none")
     )
 }
 
+pub fn reads(prefix: &str, count: usize, exons: &[(u32, u32)]) -> String {
+    (0..count)
+        .map(|index| bed(&format!("{prefix}{index}"), exons, None))
+        .collect()
+}
+
+pub fn write_inputs(label: &str, reference: &str, reads: &str) -> TestDir {
+    let input = TestDir::new(label);
+    fs::write(input.join("ref.bed"), reference).unwrap();
+    fs::write(input.join("reads.bed"), reads).unwrap();
+    input
+}
+
+pub fn column(path: &Path, index: usize) -> Vec<String> {
+    nonempty_lines(path)
+        .iter()
+        .map(|line| line.split('\t').nth(index).unwrap().to_owned())
+        .collect()
+}
+
 /// Reads that are counted correctly only with the option their isoforms were clustered with.
-#[allow(dead_code)]
 pub struct ClusteringOption {
     pub name: &'static str,
     pub value: &'static str,
@@ -103,7 +113,6 @@ pub struct ClusteringOption {
 }
 
 /// The two clustering options that unique assignment depends on.
-#[allow(dead_code)]
 pub fn clustering_options() -> [ClusteringOption; 2] {
     let copies = |name: &str, count: usize, exons: &[(u32, u32)], score: u32| -> String {
         (0..count)
@@ -143,7 +152,6 @@ pub fn clustering_options() -> [ClusteringOption; 2] {
 /// past the transcript end, which the parser rejects. That one repair, documented as the
 /// lenient BED rule of `validate-bed --lenient`, is applied to a copy in `work`: the
 /// block is shortened by the one base. Anything else is left for `flow` to reject.
-#[allow(dead_code)]
 pub fn usable_reference(reference: &Path, work: &Path) -> (PathBuf, usize) {
     let text = fs::read_to_string(reference).unwrap();
     let mut repaired = 0usize;
@@ -183,4 +191,48 @@ pub fn usable_reference(reference: &Path, work: &Path) -> (PathBuf, usize) {
     let path = work.join("reference.repaired.bed");
     fs::write(&path, out).unwrap();
     (path, repaired)
+}
+
+pub fn repo_path(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+}
+
+pub fn example(name: &str) -> PathBuf {
+    repo_path("examples").join(name)
+}
+
+pub fn normalized_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn mapped_gene_key(path: &Path, biological_gene: &str) -> String {
+    fs::read_to_string(path)
+        .expect("read gene path mapping")
+        .lines()
+        .filter(|line| !line.starts_with('#') && *line != "gene_id\tpath_key")
+        .find_map(|line| {
+            let (gene, key) = line.split_once('\t')?;
+            (gene == biological_gene).then(|| key.to_owned())
+        })
+        .expect("biological gene is present in path mapping")
+}
+
+pub fn nonempty_lines(path: &Path) -> Vec<String> {
+    let mut rows = lines(path);
+    rows.retain(|line| !line.trim().is_empty());
+    rows
+}
+
+pub fn lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }

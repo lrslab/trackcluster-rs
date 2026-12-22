@@ -337,80 +337,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn introns_from_exons() {
-        let exons = vec![
-            Interval::new(Coord::new(100), Coord::new(150)).unwrap(),
-            Interval::new(Coord::new(170), Coord::new(200)).unwrap(),
-        ];
-        let transcript = Transcript::new(
-            "chr1".to_owned(),
-            Strand::Plus,
-            Coord::new(100),
-            Coord::new(200),
-            "tx1".to_owned(),
-            exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(100),
-                thick_end: Coord::new(200),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap();
-
-        assert_eq!(
-            transcript.introns(),
-            vec![Interval::new(Coord::new(150), Coord::new(170)).unwrap()]
-        );
-    }
-
-    #[test]
     fn junction_signature_is_stable() {
-        let exons_a = vec![
-            Interval::new(Coord::new(10), Coord::new(20)).unwrap(),
-            Interval::new(Coord::new(30), Coord::new(40)).unwrap(),
-        ];
-        let exons_b = vec![
-            Interval::new(Coord::new(10), Coord::new(20)).unwrap(),
-            Interval::new(Coord::new(30), Coord::new(40)).unwrap(),
-        ];
-
-        let a = Transcript::new(
-            "chr1".to_owned(),
-            Strand::Minus,
-            Coord::new(10),
-            Coord::new(40),
-            "a".to_owned(),
-            exons_a,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(10),
-                thick_end: Coord::new(40),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap();
-
-        let b = Transcript::new(
-            "chr1".to_owned(),
-            Strand::Minus,
-            Coord::new(10),
-            Coord::new(40),
-            "b".to_owned(),
-            exons_b,
-            Bed12Attrs {
-                score: 999,
-                thick_start: Coord::new(10),
-                thick_end: Coord::new(40),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec!["extra".to_owned()],
-            },
-        )
-        .unwrap();
-
-        assert_eq!(a.junction_signature(), b.junction_signature());
+        let mut a = with_blocks(&[(10, 20), (30, 40)], &[]);
+        a.strand = Strand::Minus;
+        let mut b = a.clone();
+        b.name = "b".to_owned();
+        b.score = 999;
+        b.extra_fields.push("extra".to_owned());
+        let signature = a.junction_signature();
+        assert_eq!(signature.chrom, "chr1");
+        assert_eq!(signature.strand, Strand::Minus);
+        assert_eq!(signature.introns, [interval(20, 30)]);
+        assert_eq!(signature, b.junction_signature());
     }
 
     fn attrs(start: u32, end: u32) -> Bed12Attrs {

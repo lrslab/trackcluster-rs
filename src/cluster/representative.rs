@@ -17,40 +17,21 @@ pub fn better_representative(candidate: &Transcript, current: &Transcript) -> bo
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::model::{Strand, Transcript};
 
     use super::*;
 
     fn make_tx(start: u32, end: u32, name: &str) -> Transcript {
-        Transcript::new(
-            "chr1".to_owned(),
-            Strand::Plus,
-            Coord::new(start),
-            Coord::new(end),
-            name.to_owned(),
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(start),
-                thick_end: Coord::new(end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
+        crate::test_support::transcript("chr1", Strand::Plus, name, &[(start, end)], &[])
     }
 
     #[test]
-    fn prefers_longer_transcript() {
+    fn length_precedes_name_in_representative_selection() {
         let current = make_tx(0, 10, "b");
-        let candidate = make_tx(0, 20, "a");
-        assert!(better_representative(&candidate, &current));
-    }
-
-    #[test]
-    fn tie_breaks_by_name() {
-        let current = make_tx(0, 10, "b");
-        let candidate = make_tx(0, 10, "a");
-        assert!(better_representative(&candidate, &current));
+        // Oppose name and length so sorting by name alone cannot pass.
+        assert!(better_representative(&make_tx(0, 20, "z"), &current));
+        assert!(!better_representative(&make_tx(0, 5, "a"), &current));
+        assert!(better_representative(&make_tx(0, 10, "a"), &current));
+        assert!(!better_representative(&make_tx(0, 10, "z"), &current));
     }
 }

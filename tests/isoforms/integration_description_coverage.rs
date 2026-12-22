@@ -12,14 +12,12 @@
 //!   a Figure 2 event and has no `class12` row. That is unchanged and deliberate; the
 //!   run log now says how many isoforms and reads this concerns.
 
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, TestDir};
 
 /// The annotated transcript of the gene the tests below add reads to.
 const REFERENCE: &[(u32, u32)] = &[(1000, 1200), (1400, 1600), (1800, 2600)];

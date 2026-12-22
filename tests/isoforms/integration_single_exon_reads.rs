@@ -5,46 +5,12 @@
 //! tolerance. It is stated in transcript orientation, and a read joins an isoform only
 //! as that isoform's own fragment, so neither strand nor input order changes the result.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use common::{assert_success, TestDir};
-
-fn bed(chrom: &str, strand: &str, name: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!(
-        "{chrom}\t{start}\t{end}\t{name}\t0\t{strand}\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n",
-        exons.len(),
-        gene.unwrap_or("none")
-    )
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
-}
+use crate::common::{
+    assert_success, bed_on as bed, nonempty_lines as lines, trackcluster, TestDir,
+};
 
 /// Span and read count of every read-derived isoform on `chrom`.
 fn novel_isoforms(out: &Path, chrom: &str) -> Vec<(u32, u32, usize)> {
@@ -95,7 +61,7 @@ fn truncated_reads_collapse_into_one_isoform_on_both_strands() {
     fs::write(input.join("reads.bed"), reads).unwrap();
 
     let out = input.join("iso.bed");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["clusterj", "--reads"])
         .arg(input.join("reads.bed"))
         .arg("--reference")
@@ -137,7 +103,7 @@ fn a_read_with_the_same_three_prime_end_is_merged_and_a_different_end_is_kept() 
     .unwrap();
 
     let out = input.join("iso.bed");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["clusterj", "--reads"])
         .arg(input.join("reads.bed"))
         .arg("--reference")
@@ -186,7 +152,7 @@ fn fragments_ending_just_past_an_annotated_end_belong_to_the_spliced_isoform() {
     fs::write(input.join("reads.bed"), reads).unwrap();
 
     let out = TestDir::new("single-exon-flow-out");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")
@@ -238,7 +204,7 @@ fn one_read_that_starts_before_an_annotated_isoform_does_not_take_its_reads() {
     fs::write(input.join("reads.bed"), reads).unwrap();
 
     let out = TestDir::new("single-exon-outlier-out");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")

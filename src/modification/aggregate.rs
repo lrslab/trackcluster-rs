@@ -1752,41 +1752,21 @@ pub fn write_isoform_mod_design_tsv<W: Write>(
 mod tests {
     use crate::io::coverage::{BamCoverageResult, ReadCoverage};
     use crate::io::mod_calls::ObservationReadResult;
-    use crate::model::{Bed12Attrs, Interval};
+    use crate::model::Interval;
     use crate::modification::{ModObservation, ModObservationKey, MODIFICATION_SCHEMA_VERSION};
 
     use super::*;
 
     fn transcript(name: &str, gene: &str, exons: &[(u32, u32)]) -> Transcript {
-        let intervals = exons
-            .iter()
-            .map(|&(start, end)| Interval::new(Coord::new(start), Coord::new(end)).unwrap())
-            .collect::<Vec<_>>();
-        Transcript::new(
-            "chr1".to_owned(),
+        crate::test_support::transcript(
+            "chr1",
             Strand::Plus,
-            intervals[0].start,
-            intervals.last().unwrap().end,
-            name.to_owned(),
-            intervals,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(exons[0].0),
-                thick_end: Coord::new(exons.last().unwrap().1),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "isoform".to_owned(),
-                    gene.to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                ],
-            },
+            name,
+            exons,
+            &[
+                "none", "none", "none", "none", "isoform", gene, "none", "none",
+            ],
         )
-        .unwrap()
     }
 
     fn metadata(complete: bool) -> AssayMetadata {

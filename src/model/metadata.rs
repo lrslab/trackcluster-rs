@@ -357,38 +357,25 @@ mod tests {
     }
 
     #[test]
-    fn codec_round_trips_missing_and_trailing_fields() {
-        let empty = BigGenePredAttrs::decode(&[]);
-        assert!(empty.encode().is_empty());
-
-        let fields = vec![
-            "reads,|2".to_owned(),
-            "none".to_owned(),
-            "none".to_owned(),
-            "-1,".to_owned(),
-            "isoform_anno".to_owned(),
-            "GENE1".to_owned(),
-            "group".to_owned(),
-            "none".to_owned(),
-            "future".to_owned(),
-        ];
-        assert_eq!(BigGenePredAttrs::decode(&fields).encode(), fields);
-    }
-
-    #[test]
-    fn codec_preserves_explicitly_empty_standard_fields() {
-        let fields = vec![
-            "".to_owned(),
-            "none".to_owned(),
-            "".to_owned(),
-            "-1,".to_owned(),
-            "".to_owned(),
-            "GENE1".to_owned(),
-            "".to_owned(),
-            "".to_owned(),
-        ];
-
-        assert_eq!(BigGenePredAttrs::decode(&fields).encode(), fields);
+    fn codec_round_trips_missing_empty_and_trailing_fields() {
+        for values in [
+            &[][..],
+            &["", "none", "", "-1,", "", "GENE1", "", ""],
+            &[
+                "reads,|2",
+                "none",
+                "none",
+                "-1,",
+                "isoform_anno",
+                "GENE1",
+                "group",
+                "none",
+                "future",
+            ],
+        ] {
+            let fields: Vec<_> = values.iter().map(|v| (*v).to_owned()).collect();
+            assert_eq!(BigGenePredAttrs::decode(&fields).encode(), fields);
+        }
     }
 
     #[test]
@@ -415,77 +402,48 @@ mod tests {
     }
 
     #[test]
-    fn geometry_projects_plus_single_exon_boundaries() {
-        let exons = [interval(100, 105)];
-        let tx = geometry(Strand::Plus, &exons);
-
-        assert_eq!(tx.spliced_len(), 5);
-        assert!(!tx.contains_genomic_base(Coord::new(99)));
-        assert!(tx.contains_genomic_base(Coord::new(100)));
-        assert!(tx.contains_genomic_base(Coord::new(104)));
-        assert!(!tx.contains_genomic_base(Coord::new(105)));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(100)), Some(0));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(104)), Some(4));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(105)), None);
-        assert_eq!(tx.spliced_offset_to_genomic(0), Some(Coord::new(100)));
-        assert_eq!(tx.spliced_offset_to_genomic(4), Some(Coord::new(104)));
-        assert_eq!(tx.spliced_offset_to_genomic(5), None);
-    }
-
-    #[test]
-    fn geometry_projects_plus_multi_exon_boundaries() {
-        let exons = [interval(100, 103), interval(110, 114)];
-        let tx = geometry(Strand::Plus, &exons);
-
-        assert_eq!(tx.spliced_len(), 7);
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(100)), Some(0));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(102)), Some(2));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(103)), None);
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(109)), None);
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(110)), Some(3));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(113)), Some(6));
-        assert_eq!(tx.spliced_offset_to_genomic(0), Some(Coord::new(100)));
-        assert_eq!(tx.spliced_offset_to_genomic(2), Some(Coord::new(102)));
-        assert_eq!(tx.spliced_offset_to_genomic(3), Some(Coord::new(110)));
-        assert_eq!(tx.spliced_offset_to_genomic(6), Some(Coord::new(113)));
-        assert_eq!(tx.spliced_offset_to_genomic(7), None);
-    }
-
-    #[test]
-    fn geometry_projects_minus_single_exon_boundaries() {
-        let exons = [interval(100, 105)];
-        let tx = geometry(Strand::Minus, &exons);
-
-        assert_eq!(tx.spliced_len(), 5);
-        assert!(!tx.contains_genomic_base(Coord::new(99)));
-        assert!(tx.contains_genomic_base(Coord::new(100)));
-        assert!(tx.contains_genomic_base(Coord::new(104)));
-        assert!(!tx.contains_genomic_base(Coord::new(105)));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(104)), Some(0));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(100)), Some(4));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(105)), None);
-        assert_eq!(tx.spliced_offset_to_genomic(0), Some(Coord::new(104)));
-        assert_eq!(tx.spliced_offset_to_genomic(4), Some(Coord::new(100)));
-        assert_eq!(tx.spliced_offset_to_genomic(5), None);
-    }
-
-    #[test]
-    fn geometry_projects_minus_multi_exon_boundaries() {
-        let exons = [interval(100, 103), interval(110, 114)];
-        let tx = geometry(Strand::Minus, &exons);
-
-        assert_eq!(tx.spliced_len(), 7);
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(113)), Some(0));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(110)), Some(3));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(109)), None);
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(103)), None);
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(102)), Some(4));
-        assert_eq!(tx.genomic_to_spliced_offset(Coord::new(100)), Some(6));
-        assert_eq!(tx.spliced_offset_to_genomic(0), Some(Coord::new(113)));
-        assert_eq!(tx.spliced_offset_to_genomic(3), Some(Coord::new(110)));
-        assert_eq!(tx.spliced_offset_to_genomic(4), Some(Coord::new(102)));
-        assert_eq!(tx.spliced_offset_to_genomic(6), Some(Coord::new(100)));
-        assert_eq!(tx.spliced_offset_to_genomic(7), None);
+    fn geometry_projects_exons_in_transcription_order() {
+        // Explicit base positions catch a reversed projection even if it round-trips.
+        for (exons, plus) in [
+            (&[interval(100, 105)][..], &[100, 101, 102, 103, 104][..]),
+            (
+                &[interval(100, 103), interval(110, 114)][..],
+                &[100, 101, 102, 110, 111, 112, 113][..],
+            ),
+        ] {
+            for strand in [Strand::Plus, Strand::Minus] {
+                let tx = geometry(strand, exons);
+                let len = plus.len() as u64;
+                assert_eq!(tx.spliced_len(), len);
+                assert_eq!(tx.spliced_offset_to_genomic(len), None);
+                for (index, &pos) in plus.iter().enumerate() {
+                    let offset = if strand == Strand::Plus {
+                        index as u64
+                    } else {
+                        len - 1 - index as u64
+                    };
+                    let base = Coord::new(pos);
+                    assert!(tx.contains_genomic_base(base));
+                    assert_eq!(
+                        tx.genomic_to_spliced_offset(base),
+                        Some(offset),
+                        "{strand:?} {pos}"
+                    );
+                    assert_eq!(
+                        tx.spliced_offset_to_genomic(offset),
+                        Some(base),
+                        "{strand:?} {offset}"
+                    );
+                }
+                for pos in 99..=114 {
+                    if !plus.contains(&pos) {
+                        let base = Coord::new(pos);
+                        assert!(!tx.contains_genomic_base(base));
+                        assert_eq!(tx.genomic_to_spliced_offset(base), None, "{strand:?} {pos}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

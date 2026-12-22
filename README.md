@@ -486,6 +486,14 @@ cargo test --locked --all --all-features
 bash tests/generate_goldens.sh
 ```
 
+Tests in `tests/cli/` and `tests/isoforms/` share one test binary per directory.
+To run a single module, use its filename without `.rs` followed by `::`.
+
+```bash
+cargo test --locked --test cli integration_mod_import::
+cargo test --locked --test isoforms integration_gene_choice::
+```
+
 `tests/genes/` holds real genes that are not in version control. When its
 gene folders are present, the test suite also runs `flow` on them
 ([`tests/integration_real_genes.rs`](tests/integration_real_genes.rs)). It

@@ -5,53 +5,16 @@
 //! transcript span. A 3' fragment in the last exon of a 40 kb gene covers 2%, so it was
 //! left unmatched, never counted, and reported by `--find-novel-genes` as a new gene.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use common::{assert_success, TestDir};
-
-fn bed(name: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!(
-        "chr1\t{start}\t{end}\t{name}\t0\t+\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n",
-        exons.len(),
-        gene.unwrap_or("none")
-    )
-}
-
-fn reads(prefix: &str, count: usize, exons: &[(u32, u32)]) -> String {
-    (0..count)
-        .map(|index| bed(&format!("{prefix}{index}"), exons, None))
-        .collect()
-}
-
-fn write_inputs(label: &str, reference: &str, reads: &str) -> TestDir {
-    let input = TestDir::new(label);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
-    input
-}
+use crate::common::{
+    assert_success, bed, column, nonempty_lines as lines, reads, trackcluster, write_inputs,
+    TestDir,
+};
 
 fn run(subcommand: &str, input: &Path, out: &Path, extra: &[&str]) {
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args([subcommand, "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")
@@ -64,22 +27,6 @@ fn run(subcommand: &str, input: &Path, out: &Path, extra: &[&str]) {
         .output()
         .unwrap();
     assert_success(&output, &format!("{subcommand} {extra:?}"));
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn column(path: &Path, index: usize) -> Vec<String> {
-    lines(path)
-        .iter()
-        .map(|line| line.split('\t').nth(index).unwrap().to_owned())
-        .collect()
 }
 
 /// Gene and count of every count row, without the isoform ID.
@@ -289,7 +236,7 @@ fn a_host_fragment_is_not_given_to_a_gene_nested_in_the_host_exon() {
 fn addgene_labels_a_read_lying_in_an_exon() {
     let input = host_with_gene_nested_in_its_last_exon();
     let annotated = input.join("annotated.bed");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .arg("addgene")
         .arg("--reads")
         .arg(input.join("reads.bed"))

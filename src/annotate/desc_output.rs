@@ -107,21 +107,15 @@ pub fn write_desc_outputs(prefix: &Path, result: &DescResult) -> anyhow::Result<
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
     #[test]
     fn outputs_have_schema_and_column_headers() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let prefix = std::env::temp_dir().join(format!(
-            "trackcluster-desc-output-{}-{nonce}",
-            std::process::id()
-        ));
+        let dir = TestDir::new("annotate");
+        let prefix = dir.join("desc-output");
         let retired = append_suffix(&prefix, RETIRED_SQANTI_CLASSIFICATION_SUFFIX);
         fs::write(&retired, "stale classification\n").unwrap();
         let paths = write_desc_outputs(&prefix, &DescResult::default()).unwrap();
@@ -130,7 +124,6 @@ mod tests {
             let text = fs::read_to_string(path).unwrap();
             assert!(text.starts_with("#schema\ttrackcluster-description-v2"));
             assert!(text.lines().count() >= 2);
-            fs::remove_file(path).unwrap();
         }
     }
 }

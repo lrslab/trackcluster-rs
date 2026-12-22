@@ -1,22 +1,16 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
 
-use common::TestDir;
+use common::{example, TestDir};
 use trackcluster_rs::annotate::addgene::AddGeneOpts;
-
-fn fresh_temp_dir(prefix: &str) -> TestDir {
-    TestDir::new(prefix)
-}
 
 #[test]
 fn preparedir_creates_gene_folders_and_files() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let reads = repo_root.join("tests/fixtures/reads.bed");
-    let reference = repo_root.join("tests/fixtures/ref.bed");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
 
-    let out_root = fresh_temp_dir("preparedir");
+    let out_root = TestDir::new("preparedir");
     let prefix = "sample";
 
     let res = trackcluster_rs::flow::preparedir::prepare_dir_from_paths(

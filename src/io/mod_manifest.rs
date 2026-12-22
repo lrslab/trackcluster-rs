@@ -145,27 +145,14 @@ pub fn read_mod_manifest_tsv(path: &Path) -> anyhow::Result<Vec<ModSampleRow>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-mod-manifest-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
     #[test]
     fn resolves_paths_and_rejects_duplicate_sample_assays() {
-        let dir = temp_dir("valid");
+        let dir = TestDir::new("valid");
         fs::write(dir.join("obs.tsv"), "header\n").unwrap();
         fs::write(dir.join("assay.json"), "{}\n").unwrap();
         let manifest = dir.join("mods.tsv");
@@ -195,6 +182,5 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("duplicates sample/assay pair"));
-        let _ = fs::remove_dir_all(dir);
     }
 }

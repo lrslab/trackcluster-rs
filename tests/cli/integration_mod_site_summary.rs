@@ -1,11 +1,9 @@
-mod common;
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, TestDir};
 
 const SITE_HEADER: &str = concat!(
     "assay_id\tanalysis_threshold\tsample\tgroup\tgene\tisoform_id\tsite_id\t",

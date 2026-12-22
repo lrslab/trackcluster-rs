@@ -3,9 +3,9 @@ mod common;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-use common::{assert_success, TestDir};
+use common::{assert_success, example, trackcluster, TestDir};
 use noodles_bam as bam;
 use noodles_sam as sam;
 use sam::alignment::io::Write as _;
@@ -80,7 +80,7 @@ fn tsv(path: &Path) -> Vec<HashMap<String, String>> {
 }
 
 fn aggregate(root: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    trackcluster()
         .args(["polya-aggregate", "--bam"])
         .arg(root.join("reads.bam"))
         .args(["--sample", "S1", "--isoforms"])
@@ -111,7 +111,7 @@ fn write_nanopolish(path: &Path, rows: &[(&str, &str, &str)], header: bool) {
 }
 
 fn aggregate_nanopolish(root: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    trackcluster()
         .args(["polya-aggregate", "--nanopolish"])
         .arg(root.join("tails.tsv"))
         .args(["--sample", "S1", "--isoforms"])
@@ -125,7 +125,7 @@ fn aggregate_nanopolish(root: &Path) -> Output {
 }
 
 fn aggregate_manifest(root: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    trackcluster()
         .args(["polya-aggregate", "--polya-manifest"])
         .arg(root.join("polya.tsv"))
         .arg("--isoforms")
@@ -496,7 +496,7 @@ fn manifest_keeps_identical_read_names_in_different_samples_separate() {
         "S1::shared\tlong\nS2::shared\tlong\n",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["polya-aggregate", "--polya-manifest"])
         .arg(root.join("polya.tsv"))
         .arg("--isoforms")
@@ -601,24 +601,18 @@ fn failed_estimates_and_zero_read_id_join_are_explicitly_missing_lengths() {
     assert_eq!(qc["read_join_rate"], "0.000000");
 }
 
-fn fixture(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(path)
-}
-
 #[test]
 fn flow_adds_polya_after_unique_assignment_and_removes_stale_summaries() {
     let root = TestDir::new("flow-polya-single");
     write_bam(&root.join("reads.bam"), &[primary("read_trunc", 80)]);
     let output_root = root.join("flow");
     let run_flow = |polya: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+        let mut command = trackcluster();
         command
             .args(["flow", "--reads"])
-            .arg(fixture("reads.bed"))
+            .arg(example("reads.bed"))
             .arg("--reference")
-            .arg(fixture("ref.bed"))
+            .arg(example("ref.bed"))
             .arg("--output-root")
             .arg(&output_root)
             .args(["--prefix", "sample", "--heartbeat-seconds", "0"]);
@@ -639,9 +633,9 @@ fn flow_adds_polya_after_unique_assignment_and_removes_stale_summaries() {
         fs::read_to_string(output_root.join("sample_read_to_isoform.unique.tsv")).unwrap();
     assert!(mapping.contains(&format!("read_trunc\t{}\n", calls[0]["isoform_id"])));
     let original = fs::read(output_root.join("sample.isoform_polya.tsv")).unwrap();
-    let recount = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let recount = trackcluster()
         .args(["flow", "--count-only", "--reference"])
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--output-root")
         .arg(&output_root)
         .args(["--prefix", "sample", "--heartbeat-seconds", "0"])
@@ -666,7 +660,7 @@ fn failed_flow_reruns_cannot_keep_polya_tables_for_replaced_assignments() {
     for with_polya in [true, false] {
         let root = TestDir::new("flow-polya-failed-rerun");
         let reads = root.join("reads.bed");
-        fs::copy(fixture("reads.bed"), &reads).unwrap();
+        fs::copy(example("reads.bed"), &reads).unwrap();
         write_nanopolish(
             &root.join("tails.tsv"),
             &[("read_trunc", "80.25", "PASS")],
@@ -674,12 +668,12 @@ fn failed_flow_reruns_cannot_keep_polya_tables_for_replaced_assignments() {
         );
         let output_root = root.join("flow");
         let run_flow = |polya: bool| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+            let mut command = trackcluster();
             command
                 .args(["flow", "--reads"])
                 .arg(&reads)
                 .arg("--reference")
-                .arg(fixture("ref.bed"))
+                .arg(example("ref.bed"))
                 .arg("--output-root")
                 .arg(&output_root)
                 .args([
@@ -734,16 +728,16 @@ fn nanopolish_flow_joins_final_assignments_and_regenerates_in_count_only_mode() 
     );
     let output_root = root.join("flow");
     let run_flow = |count_only: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+        let mut command = trackcluster();
         command.arg("flow");
         if count_only {
             command.arg("--count-only");
         } else {
-            command.arg("--reads").arg(fixture("reads.bed"));
+            command.arg("--reads").arg(example("reads.bed"));
         }
         command
             .arg("--reference")
-            .arg(fixture("ref.bed"))
+            .arg(example("ref.bed"))
             .arg("--output-root")
             .arg(&output_root)
             .args(["--prefix", "sample", "--heartbeat-seconds", "0"])
@@ -781,11 +775,11 @@ fn multisample_flow_inherits_groups_from_reads_manifest() {
     )
     .unwrap();
     let output_root = root.join("flow");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--manifest"])
-        .arg(fixture("samples.tsv"))
+        .arg(example("samples.tsv"))
         .arg("--reference")
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--output-root")
         .arg(&output_root)
         .args(["--prefix", "pooled", "--heartbeat-seconds", "0"])
@@ -815,11 +809,11 @@ fn mixed_caller_flow_inherits_groups_and_rejects_conflicting_manifest_groups() {
     .unwrap();
     let output_root = root.join("flow");
     let run_flow = || {
-        Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        trackcluster()
             .args(["flow", "--manifest"])
-            .arg(fixture("samples.tsv"))
+            .arg(example("samples.tsv"))
             .arg("--reference")
-            .arg(fixture("ref.bed"))
+            .arg(example("ref.bed"))
             .arg("--output-root")
             .arg(&output_root)
             .args(["--prefix", "pooled", "--heartbeat-seconds", "0"])
@@ -911,7 +905,7 @@ fn nanopolish_output_alias_and_multiple_caller_flags_fail_without_overwriting_in
             "tails.tsv",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .args(args)
             .current_dir(&root)
             .output()
@@ -927,11 +921,11 @@ fn flow_rejects_fractional_polya_before_creating_output() {
     let root = TestDir::new("flow-polya-fractional");
     write_bam(&root.join("reads.bam"), &[primary("read_trunc", 80)]);
     let output_root = root.join("flow");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--reads"])
-        .arg(fixture("reads.bed"))
+        .arg(example("reads.bed"))
         .arg("--reference")
-        .arg(fixture("ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--output-root")
         .arg(&output_root)
         .args(["--prefix", "sample", "--assignment-mode", "fractional"])
@@ -961,11 +955,11 @@ fn flow_polya_inputs_follow_the_existing_output_root_ownership_contract() {
         if hard_link {
             fs::hard_link(&bam, output_root.join("existing_artifact")).unwrap();
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .args(["flow", "--reads"])
-            .arg(fixture("reads.bed"))
+            .arg(example("reads.bed"))
             .arg("--reference")
-            .arg(fixture("ref.bed"))
+            .arg(example("ref.bed"))
             .arg("--output-root")
             .arg(&output_root)
             .args(["--prefix", "sample"])

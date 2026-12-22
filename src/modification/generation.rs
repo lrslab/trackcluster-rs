@@ -566,19 +566,7 @@ pub(crate) fn validate_current_flat(path: &Path, suffix: &str, role: &str) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_root(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("test clock is before Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-mod-generation-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).expect("create generation test directory");
-        path
-    }
+    use crate::test_support::TestDir;
 
     #[test]
     fn suffixes_preserve_dotted_prefixes() {
@@ -595,19 +583,18 @@ mod tests {
 
     #[test]
     fn standalone_prefix_cannot_overlap_flow_managed_state() {
-        let root = test_root("standalone-prefix");
+        let root = TestDir::new("standalone-prefix");
         let prefix = root.join("result");
         ensure_standalone_prefix(&prefix).expect("unused prefix is standalone-safe");
         ensure_managed(&prefix).expect("mark prefix flow-managed");
         let error = ensure_standalone_prefix(&prefix)
             .expect_err("flow-managed prefix must reject standalone aggregation");
         assert!(error.to_string().contains("flow-managed"), "{error:#}");
-        fs::remove_dir_all(&root).expect("remove generation test directory");
     }
 
     #[test]
     fn failure_after_first_flat_output_never_publishes_a_current_pointer() {
-        let root = test_root("partial-publish");
+        let root = TestDir::new("partial-publish");
         let prefix = root.join("result");
         let paths = begin(&prefix).expect("reserve generation");
         for output in [
@@ -644,7 +631,5 @@ mod tests {
         let stale = validate_current_flat(&first_flat, ".mod_join_qc.tsv", "mod_join_qc")
             .expect_err("partial compatibility output must be stale");
         assert!(stale.to_string().contains("stale"), "{stale:#}");
-
-        fs::remove_dir_all(&root).expect("remove generation test directory");
     }
 }

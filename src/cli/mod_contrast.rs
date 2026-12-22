@@ -58,20 +58,11 @@ pub(crate) fn run_with_output_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::TestDir;
 
     #[test]
     fn standalone_command_rejects_a_flow_managed_prefix_before_reading_inputs() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("test clock is before Unix epoch")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "trackcluster-mod-contrast-managed-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).expect("create temporary directory");
+        let root = TestDir::new("mod-contrast-managed");
         let prefix = root.join("result");
         crate::modification::generation::ensure_managed(&prefix)
             .expect("mark output prefix as flow-managed");
@@ -84,6 +75,5 @@ mod tests {
         .expect_err("standalone contrast must not replace a managed flat output");
 
         assert!(error.to_string().contains("flow-managed"), "{error:#}");
-        fs::remove_dir_all(root).expect("remove temporary directory");
     }
 }

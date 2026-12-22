@@ -21,28 +21,10 @@ pub fn sort_by_coord(transcripts: &mut [Transcript]) {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::interval::test_support::make_tx;
+    use crate::model::Strand;
 
     use super::*;
-
-    fn make_tx(chrom: &str, strand: Strand, start: u32, end: u32, name: &str) -> Transcript {
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(start),
-            Coord::new(end),
-            name.to_owned(),
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(start),
-                thick_end: Coord::new(end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
 
     #[test]
     fn sort_by_coord_is_stable() {

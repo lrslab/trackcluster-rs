@@ -22,14 +22,12 @@
 //! numbered blocks, not exons. It now compares isoforms and references with such blocks
 //! joined.
 
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, TestDir};
 
 /// How an exon that the tests cut in two is written.
 #[derive(Clone, Copy)]

@@ -359,24 +359,12 @@ pub fn write_assay_metadata_to_writer<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::modification::ImplicitSkipPolicy;
 
     use super::*;
-
-    fn temp_file(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "trackcluster-mod-calls-{label}-{}-{nonce}",
-            std::process::id()
-        ))
-    }
 
     fn row(probability: &str, state: &str) -> String {
         format!("rna004\tS1\tS1::read1\tchr1\t10\t+\tA+a\t{probability}\t{state}\tDRACH\tNA\tNA\n")
@@ -384,7 +372,8 @@ mod tests {
 
     #[test]
     fn observation_tsv_round_trips_and_folds_exact_duplicates() {
-        let path = temp_file("roundtrip.tsv");
+        let dir = TestDir::new("mod-calls");
+        let path = dir.join("roundtrip.tsv");
         let input = format!(
             "{}\n{}{}",
             OBSERVATION_COLUMNS.join("\t"),
@@ -403,12 +392,12 @@ mod tests {
         assert!(String::from_utf8(output)
             .unwrap()
             .contains("\t0\texplicit_probability\t"));
-        let _ = fs::remove_file(path);
     }
 
     #[test]
     fn observation_tsv_rejects_conflicts_and_invalid_state_probability_pairs() {
-        let conflict = temp_file("conflict.tsv");
+        let dir = TestDir::new("mod-calls");
+        let conflict = dir.join("conflict.tsv");
         let input = format!(
             "{}\n{}{}",
             OBSERVATION_COLUMNS.join("\t"),
@@ -421,7 +410,7 @@ mod tests {
             .to_string()
             .contains("conflicts with duplicate key"));
 
-        let invalid = temp_file("invalid.tsv");
+        let invalid = dir.join("invalid.tsv");
         fs::write(
             &invalid,
             format!(
@@ -432,13 +421,12 @@ mod tests {
         )
         .unwrap();
         assert!(read_observations_tsv(&invalid).is_err());
-        let _ = fs::remove_file(conflict);
-        let _ = fs::remove_file(invalid);
     }
 
     #[test]
     fn canonical_streaming_scan_folds_adjacent_duplicates_and_rejects_unsorted_keys() {
-        let canonical = temp_file("canonical-scan.tsv");
+        let dir = TestDir::new("mod-calls");
+        let canonical = dir.join("canonical-scan.tsv");
         let read1 = row("0.1", "explicit_probability");
         let read2 = read1.replace("S1::read1", "S1::read2");
         fs::write(
@@ -463,7 +451,7 @@ mod tests {
         assert_eq!(result.duplicate_exact, 1);
         assert_eq!(visited, ["S1::read1", "S1::read2"]);
 
-        let unsorted = temp_file("unsorted-scan.tsv");
+        let unsorted = dir.join("unsorted-scan.tsv");
         fs::write(
             &unsorted,
             format!("{}\n{}{}", OBSERVATION_COLUMNS.join("\t"), read2, read1),
@@ -473,12 +461,11 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not in canonical key order"));
-        let _ = fs::remove_file(canonical);
-        let _ = fs::remove_file(unsorted);
     }
 
     #[test]
     fn assay_metadata_json_round_trips_and_rejects_unknown_fields() {
+        let dir = TestDir::new("mod-calls");
         let metadata = AssayMetadata {
             schema_version: 1,
             assay_id: "rna002".to_owned(),
@@ -497,7 +484,7 @@ mod tests {
             read_id_mapping: "explicit_read_index_map".to_owned(),
             source_files: vec!["data.indiv_proba.csv".to_owned()],
         };
-        let path = temp_file("assay.json");
+        let path = dir.join("assay.json");
         let mut bytes = Vec::new();
         write_assay_metadata_to_writer(&mut bytes, &metadata).unwrap();
         fs::write(&path, bytes).unwrap();
@@ -509,6 +496,5 @@ mod tests {
         )
         .unwrap();
         assert!(read_assay_metadata(&path).is_err());
-        let _ = fs::remove_file(path);
     }
 }

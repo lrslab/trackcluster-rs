@@ -441,6 +441,7 @@ pub(super) fn run_count_multi_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
 
     #[test]
     fn a_fused_gene_field_is_not_scaled_ambiguously() {
@@ -543,12 +544,7 @@ matched_splice_chain_within_5_percent=2 (8.5 reads), no_reference_at_locus=1 (1 
 
     #[test]
     fn staging_validation_failure_preserves_every_existing_destination() {
-        let dir = std::env::temp_dir().join(format!(
-            "trackcluster-counting-stage-{}-{}",
-            std::process::id(),
-            STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("counting-stage");
         let staged = dir.join("staged-one");
         let missing = dir.join("missing-two");
         let first = dir.join("first");
@@ -561,6 +557,5 @@ matched_splice_chain_within_5_percent=2 (8.5 reads), no_reference_at_locus=1 (1 
         assert!(format!("{error:#}").contains("missing-two"));
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "old-one");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "old-two");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

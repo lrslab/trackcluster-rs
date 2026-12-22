@@ -10,14 +10,12 @@
 //! isoform whose splice sites it carries; an isoform that merely has no intron at the
 //! read's end is preferred only among isoforms whose splice sites fit the read equally.
 
-mod common;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, bed, lines, reads, run_trackcluster, trackcluster, TestDir};
 
 const REFERENCE_EXONS: &[(u32, u32)] = &[(100, 200), (300, 400), (500, 600)];
 /// Starts 2 bases inside the first intron: an alignment-end artifact.
@@ -25,42 +23,12 @@ const SHORT_OVERHANG: &[(u32, u32)] = &[(298, 400), (500, 600)];
 /// Starts 60 bases inside the first intron: not a truncation of the reference.
 const DEEP_START: &[(u32, u32)] = &[(240, 400), (500, 600)];
 
-fn bed(name: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!(
-        "chr1\t{start}\t{end}\t{name}\t0\t+\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n",
-        exons.len(),
-        gene.unwrap_or("none")
-    )
-}
-
-fn reads(prefix: &str, count: usize, exons: &[(u32, u32)]) -> String {
-    (0..count)
-        .map(|index| bed(&format!("{prefix}{index}"), exons, None))
-        .collect()
-}
-
 fn write_reference(input: &Path) {
     fs::write(input.join("ref.bed"), bed("R1", REFERENCE_EXONS, Some("G"))).unwrap();
 }
 
 fn flow(input: &Path, out: &Path, extra: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reference")
@@ -79,14 +47,6 @@ fn flow_reads(input: &Path, out: &Path, extra: &[&str]) -> Output {
     let mut args = vec!["--reads", reads.to_str().unwrap()];
     args.extend_from_slice(extra);
     flow(input, out, &args)
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }
 
 fn first_column(path: &Path) -> BTreeSet<String> {
@@ -385,10 +345,7 @@ fn manifest_runs_report_sample_tagged_read_ids() {
 }
 
 fn run(args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = run_trackcluster(args);
     assert_success(&output, &format!("{args:?}"));
     output
 }

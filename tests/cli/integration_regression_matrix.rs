@@ -1,10 +1,8 @@
-mod common;
-
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, TestDir};
 
 fn reference_bed_line(chrom: &str, start: u32, name: &str, strand: char, gene: &str) -> String {
     let end = start + 30;

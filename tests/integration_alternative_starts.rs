@@ -18,9 +18,9 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use common::{assert_success, TestDir};
+use common::{assert_success, lines, trackcluster, TestDir};
 
 const REFERENCE: &[(u32, u32)] = &[(1000, 1200), (1400, 1600), (1800, 2600)];
 
@@ -113,7 +113,7 @@ fn write_inputs_with(label: &str, groups: &[(&str, &[u32])], others: &[MoreReads
 }
 
 fn flow(input: &Path, out: &Path) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0", "--max-reads-per-gene", "0"])
         .arg("--reads")
@@ -126,14 +126,6 @@ fn flow(input: &Path, out: &Path) -> Output {
         .unwrap();
     assert_success(&output, "flow");
     output
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }
 
 /// One catalog isoform: its exons in plus-strand terms and its count.

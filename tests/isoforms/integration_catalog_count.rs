@@ -1,11 +1,9 @@
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, TestDir};
 
 const CATALOG: &str = "chr1\t100\t400\tshort\t0\t+\t100\t400\t0\t2\t100,100\t0,200\nchr1\t100\t500\tlong\t0\t+\t100\t500\t0\t2\t100,200\t0,200\nchr2\t100\t200\tzero\t0\t+\t100\t200\t0\t1\t100\t0\n";
 const SHORT_READ: &str = "chr1\t100\t400\tr_short\t0\t+\t100\t400\t0\t2\t100,100\t0,200\n";

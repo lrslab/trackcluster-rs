@@ -1,41 +1,13 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use common::{assert_success, TestDir};
-
-fn repo_path(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
-}
-
-fn fresh_temp_dir(prefix: &str) -> TestDir {
-    TestDir::new(prefix)
-}
-
-fn normalized_lines(path: &Path) -> Vec<String> {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<String> = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    lines
-}
-
-fn mapped_gene_key(path: &Path, biological_gene: &str) -> String {
-    fs::read_to_string(path)
-        .expect("read gene path mapping")
-        .lines()
-        .filter(|line| !line.starts_with('#') && *line != "gene_id\tpath_key")
-        .find_map(|line| {
-            let (gene, key) = line.split_once('\t')?;
-            (gene == biological_gene).then(|| key.to_owned())
-        })
-        .expect("biological gene is present in path mapping")
-}
+use common::{
+    assert_success, example, mapped_gene_key, normalized_lines, repo_path, run_trackcluster,
+    TestDir,
+};
 
 fn write_gene_inputs(root: &Path, gene: &str, reads: &str, reference: &str) {
     let gene_dir = root.join(gene);
@@ -45,9 +17,8 @@ fn write_gene_inputs(root: &Path, gene: &str, reads: &str, reference: &str) {
 }
 
 fn write_mixed_outcome_inputs(root: &Path) {
-    let reads = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let reads = fs::read_to_string(example("reads.bed")).expect("read reads");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
 
     let missing_dir = root.join("MISSING");
     fs::create_dir_all(&missing_dir).expect("create missing gene dir");
@@ -115,12 +86,12 @@ fn assert_resume_decision(root: &Path, action: &str, reason: &str) {
 fn clusterj_batch_keeps_compat_behavior() {
     let exe = env!("CARGO_BIN_EXE_clusterj_batch");
 
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
     let golden_isoforms = repo_path("tests/golden/clusterj/isoform.bed");
     let golden_unused = repo_path("tests/golden/clusterj/isoform.unused.bed");
 
-    let out_dir = fresh_temp_dir("clusterj_batch");
+    let out_dir = TestDir::new("clusterj_batch");
     let prefix = "sample";
 
     let output = Command::new(exe)
@@ -171,9 +142,9 @@ fn clusterj_batch_keeps_compat_behavior() {
 
 #[test]
 fn clusterj_batch_requires_explicit_gene_selection_without_inline_prepare() {
-    let root = fresh_temp_dir("clusterj_batch_explicit_gene_selection");
-    let reads = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).unwrap();
-    let reference = fs::read_to_string(repo_path("tests/fixtures/ref.bed")).unwrap();
+    let root = TestDir::new("clusterj_batch_explicit_gene_selection");
+    let reads = fs::read_to_string(example("reads.bed")).unwrap();
+    let reference = fs::read_to_string(example("ref.bed")).unwrap();
     write_gene_inputs(&root, "GENEA", &reads, &reference);
 
     let output = Command::new(env!("CARGO_BIN_EXE_clusterj_batch"))
@@ -198,9 +169,9 @@ fn clusterj_batch_requires_explicit_gene_selection_without_inline_prepare() {
 
 #[test]
 fn clusterj_batch_rejects_gene_keys_reserved_for_batch_artifacts() {
-    let root = fresh_temp_dir("clusterj_batch_reserved_gene_key");
-    let reads = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).unwrap();
-    let reference = fs::read_to_string(repo_path("tests/fixtures/ref.bed")).unwrap();
+    let root = TestDir::new("clusterj_batch_reserved_gene_key");
+    let reads = fs::read_to_string(example("reads.bed")).unwrap();
+    let reference = fs::read_to_string(example("ref.bed")).unwrap();
     let gene = "clusterj_batch_gene_paths.tsv";
     write_gene_inputs(&root, gene, &reads, &reference.replace("GENEA", gene));
 
@@ -218,9 +189,9 @@ fn clusterj_batch_rejects_gene_keys_reserved_for_batch_artifacts() {
 
 #[test]
 fn clusterj_batch_inline_prepare_ignores_stale_gene_directories() {
-    let root = fresh_temp_dir("clusterj_batch_inline_prepare_stale_gene");
-    let reads_path = repo_path("tests/fixtures/reads.bed");
-    let reference_path = repo_path("tests/fixtures/ref.bed");
+    let root = TestDir::new("clusterj_batch_inline_prepare_stale_gene");
+    let reads_path = example("reads.bed");
+    let reference_path = example("ref.bed");
     let reads = fs::read_to_string(&reads_path).unwrap();
     let reference = fs::read_to_string(&reference_path).unwrap();
     write_gene_inputs(&root, "STALE", &reads, &reference);
@@ -260,10 +231,9 @@ fn clusterj_batch_inline_prepare_ignores_stale_gene_directories() {
 
 #[test]
 fn clusterj_batch_manifest_verifies_fingerprint_and_outputs_before_resume() {
-    let root = fresh_temp_dir("clusterj_batch_artifact_manifest");
-    let reads = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let root = TestDir::new("clusterj_batch_artifact_manifest");
+    let reads = fs::read_to_string(example("reads.bed")).expect("read reads");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     write_gene_inputs(&root, "GENEA", &reads, &reference);
 
     let first = run_batch(&root, &["--force", "--max-reads-per-gene", "0"]);
@@ -372,10 +342,9 @@ fn clusterj_batch_manifest_verifies_fingerprint_and_outputs_before_resume() {
 
 #[test]
 fn clusterj_batch_skips_only_bad_read_tracks_within_a_gene() {
-    let root = fresh_temp_dir("clusterj_batch_bad_read_tracks");
-    let good = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let root = TestDir::new("clusterj_batch_bad_read_tracks");
+    let good = fs::read_to_string(example("reads.bed")).expect("read reads");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     let dirty = format!(
         "not-a-bed-record\n{good}chr1\t120\t150\tbad_score\tNaN\t+\t120\t150\t0\t1\t30,\t0,\n"
     );
@@ -427,18 +396,15 @@ fn clusterj_batch_skips_only_bad_read_tracks_within_a_gene() {
         .expect("manifest records rejected-read artifact");
     assert_eq!(rejected_output["records"], 2);
 
-    let count = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args([
-            "count",
-            "--output-root",
-            root.to_str().unwrap(),
-            "--prefix",
-            "recounted",
-            "--reference",
-            repo_path("tests/fixtures/ref.bed").to_str().unwrap(),
-        ])
-        .output()
-        .expect("run count-only unique assignment on dirty per-gene reads");
+    let count = run_trackcluster(&[
+        "count",
+        "--output-root",
+        root.to_str().unwrap(),
+        "--prefix",
+        "recounted",
+        "--reference",
+        example("ref.bed").to_str().unwrap(),
+    ]);
     assert!(
         count.status.success(),
         "unique assignment re-failed on rejected reads: {}",
@@ -448,27 +414,23 @@ fn clusterj_batch_skips_only_bad_read_tracks_within_a_gene() {
 
     fs::write(root.join("GENEA/rejected_reads.tsv"), "tampered\n")
         .expect("tamper rejected-read diagnostic");
-    let rejected_cache = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args([
-            "count",
-            "--output-root",
-            root.to_str().unwrap(),
-            "--prefix",
-            "tampered",
-            "--reference",
-            repo_path("tests/fixtures/ref.bed").to_str().unwrap(),
-        ])
-        .output()
-        .expect("run count-only after diagnostic tamper");
+    let rejected_cache = run_trackcluster(&[
+        "count",
+        "--output-root",
+        root.to_str().unwrap(),
+        "--prefix",
+        "tampered",
+        "--reference",
+        example("ref.bed").to_str().unwrap(),
+    ]);
     assert!(!rejected_cache.status.success());
     assert!(!root.join("tampered_isoform.bed").exists());
 }
 
 #[test]
 fn clusterj_batch_all_bad_reads_publish_verified_empty_result_and_resume() {
-    let root = fresh_temp_dir("clusterj_batch_all_bad_read_tracks");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let root = TestDir::new("clusterj_batch_all_bad_read_tracks");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     write_gene_inputs(
         &root,
         "GENEA",
@@ -534,10 +496,9 @@ fn clusterj_batch_all_bad_reads_publish_verified_empty_result_and_resume() {
 
 #[test]
 fn clusterj_batch_fail_policy_preserves_strict_read_behavior() {
-    let root = fresh_temp_dir("clusterj_batch_strict_bad_read");
-    let good = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let root = TestDir::new("clusterj_batch_strict_bad_read");
+    let good = fs::read_to_string(example("reads.bed")).expect("read reads");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     write_gene_inputs(
         &root,
         "GENEA",
@@ -561,11 +522,10 @@ fn clusterj_batch_fail_policy_preserves_strict_read_behavior() {
 
 #[test]
 fn clusterj_batch_downsampling_ignores_rejected_tracks_in_count_and_rng() {
-    let clean_root = fresh_temp_dir("clusterj_batch_downsample_clean_reads");
-    let dirty_root = fresh_temp_dir("clusterj_batch_downsample_dirty_reads");
-    let template = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let clean_root = TestDir::new("clusterj_batch_downsample_clean_reads");
+    let dirty_root = TestDir::new("clusterj_batch_downsample_dirty_reads");
+    let template = fs::read_to_string(example("reads.bed")).expect("read reads");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     let valid = (1..=4)
         .map(|index| template.replace("read_trunc", &format!("read_{index}")))
         .collect::<String>();
@@ -625,10 +585,9 @@ fn clusterj_batch_downsampling_ignores_rejected_tracks_in_count_and_rng() {
 
 #[test]
 fn clusterj_batch_default_subsamples_a_cox1_sized_locus_before_clustering() {
-    let root = fresh_temp_dir("clusterj_batch_default_cox1_cap");
-    let template = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let root = TestDir::new("clusterj_batch_default_cox1_cap");
+    let template = fs::read_to_string(example("reads.bed")).expect("read reads");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     let cap = trackcluster_rs::flow::config::DEFAULT_MAX_READS_PER_GENE;
     let original_reads = cap + 1;
     let mut reads = String::with_capacity(template.len() * original_reads);
@@ -664,22 +623,22 @@ fn clusterj_batch_default_subsamples_a_cox1_sized_locus_before_clustering() {
 #[test]
 fn clusterj_batch_uses_encoded_paths_for_unicode_and_long_gene_ids() {
     let exe = env!("CARGO_BIN_EXE_clusterj_batch");
-    let reads = repo_path("tests/fixtures/reads.bed");
+    let reads = example("reads.bed");
     let reference_template =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference fixture");
+        fs::read_to_string(example("ref.bed")).expect("read reference fixture");
 
     for (label, biological_gene) in [
         ("unicode", "基因-α.1".to_owned()),
         ("long", "very-long-biological-gene-".repeat(30)),
     ] {
-        let fixture_dir = fresh_temp_dir(&format!("batch_encoded_fixture_{label}"));
+        let fixture_dir = TestDir::new(&format!("batch_encoded_fixture_{label}"));
         let reference = fixture_dir.join("reference.bed");
         fs::write(
             &reference,
             reference_template.replace("GENEA", &biological_gene),
         )
         .expect("write special-gene reference");
-        let out_dir = fresh_temp_dir(&format!("batch_encoded_{label}"));
+        let out_dir = TestDir::new(&format!("batch_encoded_{label}"));
 
         let output = Command::new(exe)
             .args([
@@ -729,7 +688,7 @@ fn clusterj_batch_uses_encoded_paths_for_unicode_and_long_gene_ids() {
 
 #[test]
 fn clusterj_batch_rejects_traversal_in_user_gene_lists() {
-    let root = fresh_temp_dir("clusterj_batch_gene_list_traversal");
+    let root = TestDir::new("clusterj_batch_gene_list_traversal");
     let outside_name = format!("{}_escape", root.file_name().unwrap().to_string_lossy());
     let outside = root.parent().unwrap().join(&outside_name);
     let gene_list = root.join("genes.txt");
@@ -756,13 +715,13 @@ fn clusterj_batch_rejects_traversal_in_user_gene_lists() {
 fn clusterj_batch_rejects_gene_directory_symlinks_outside_root() {
     use std::os::unix::fs::symlink;
 
-    let parent = fresh_temp_dir("clusterj_batch_symlink_escape");
+    let parent = TestDir::new("clusterj_batch_symlink_escape");
     let root = parent.join("root");
     let outside = parent.join("outside");
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    let reads = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).unwrap();
-    let reference = fs::read_to_string(repo_path("tests/fixtures/ref.bed")).unwrap();
+    let reads = fs::read_to_string(example("reads.bed")).unwrap();
+    let reference = fs::read_to_string(example("ref.bed")).unwrap();
     fs::write(outside.join("GENEA_nano.bed"), reads).unwrap();
     fs::write(outside.join("GENEA_gff.bed"), reference).unwrap();
     symlink(&outside, root.join("GENEA")).unwrap();
@@ -788,14 +747,13 @@ fn clusterj_batch_rejects_gene_directory_symlinks_outside_root() {
 
 #[test]
 fn clusterj_batch_rebuilds_downsample_state_across_partial_resume_and_forced_disable() {
-    let root = fresh_temp_dir("clusterj_batch_downsample_resume");
+    let root = TestDir::new("clusterj_batch_downsample_resume");
     let reads = format!(
         "{}{}",
-        fs::read_to_string(repo_path("tests/fixtures/S1.reads.bed")).expect("read S1"),
-        fs::read_to_string(repo_path("tests/fixtures/S2.reads.bed")).expect("read S2")
+        fs::read_to_string(example("S1.reads.bed")).expect("read S1"),
+        fs::read_to_string(example("S2.reads.bed")).expect("read S2")
     );
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     for gene in ["GENEA", "GENEB"] {
         write_gene_inputs(&root, gene, &reads, &reference);
     }
@@ -863,7 +821,7 @@ fn clusterj_batch_rebuilds_downsample_state_across_partial_resume_and_forced_dis
 
 #[test]
 fn clusterj_batch_fails_and_reports_distinct_gene_outcomes() {
-    let root = fresh_temp_dir("clusterj_batch_failure_outcomes");
+    let root = TestDir::new("clusterj_batch_failure_outcomes");
     write_mixed_outcome_inputs(&root);
 
     let output = run_batch(
@@ -910,7 +868,7 @@ fn clusterj_batch_fails_and_reports_distinct_gene_outcomes() {
 
 #[test]
 fn clusterj_batch_logs_gene_errors_and_continues_by_default() {
-    let root = fresh_temp_dir("clusterj_batch_continue_outcomes");
+    let root = TestDir::new("clusterj_batch_continue_outcomes");
     write_mixed_outcome_inputs(&root);
 
     let output = run_batch(&root, &["--max-reads-per-gene", "0"]);
@@ -952,8 +910,8 @@ fn clusterj_batch_logs_gene_errors_and_continues_by_default() {
 
 #[test]
 fn clusterj_batch_still_fails_when_no_verified_gene_exists() {
-    let root = fresh_temp_dir("clusterj_batch_all_failed");
-    let reads = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read reads");
+    let root = TestDir::new("clusterj_batch_all_failed");
+    let reads = fs::read_to_string(example("reads.bed")).expect("read reads");
     write_gene_inputs(&root, "FAILED", &reads, "not-a-reference-record\n");
 
     let output = run_batch(&root, &["--max-reads-per-gene", "0"]);
@@ -968,16 +926,14 @@ fn clusterj_batch_still_fails_when_no_verified_gene_exists() {
 
 #[test]
 fn partial_batch_rebuilds_downsample_state_from_verified_genes_only() {
-    let root = fresh_temp_dir("clusterj_batch_partial_downsample");
-    let one_read =
-        fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read fixture read");
+    let root = TestDir::new("clusterj_batch_partial_downsample");
+    let one_read = fs::read_to_string(example("reads.bed")).expect("read fixture read");
     let two_reads = format!(
         "{}{}",
         one_read,
         one_read.replace("read_trunc", "read_trunc_second")
     );
-    let reference =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference");
+    let reference = fs::read_to_string(example("ref.bed")).expect("read reference");
     write_gene_inputs(
         &root,
         "GOOD",

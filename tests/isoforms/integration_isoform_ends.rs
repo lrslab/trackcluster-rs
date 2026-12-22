@@ -6,79 +6,13 @@
 //! that clustering kept apart because enough reads end there lies where most of those
 //! reads end, and reads within the offset of that coordinate end there too.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use common::{assert_success, TestDir};
-
-/// Mirror axis for the minus-strand copy of a plus-strand locus.
-const AXIS: u32 = 3000;
-
-fn bed(chrom: &str, strand: &str, name: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
-    let mut exons = exons.to_vec();
-    exons.sort_unstable();
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!(
-        "{chrom}\t{start}\t{end}\t{name}\t0\t{strand}\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n",
-        exons.len(),
-        gene.unwrap_or("none")
-    )
-}
-
-fn mirrored(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    exons.iter().map(|&(s, e)| (AXIS - e, AXIS - s)).collect()
-}
-
-/// A plus-strand locus on chr1 and its mirror image on the minus strand of chr2.
-fn both_strands(
-    reference: &[(&str, Vec<(u32, u32)>)],
-    reads: &[(String, Vec<(u32, u32)>)],
-) -> (String, String) {
-    let mut ref_bed = String::new();
-    for (name, exons) in reference {
-        ref_bed += &bed("chr1", "+", &format!("{name}P"), exons, Some("P"));
-        ref_bed += &bed(
-            "chr2",
-            "-",
-            &format!("{name}M"),
-            &mirrored(exons),
-            Some("M"),
-        );
-    }
-    let mut read_bed = String::new();
-    for (name, exons) in reads {
-        read_bed += &bed("chr1", "+", &format!("p_{name}"), exons, None);
-        read_bed += &bed("chr2", "-", &format!("m_{name}"), &mirrored(exons), None);
-    }
-    (ref_bed, read_bed)
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
-}
+use crate::common::{
+    assert_success, bed_on as bed, nonempty_lines as lines, trackcluster, TestDir,
+};
+use crate::strands::{clusterj, write_both_strands, AXIS};
 
 /// Span and member-read count of every read-derived isoform on `chrom`, by start.
 fn novel_isoforms(out: &Path, chrom: &str) -> Vec<(u32, u32, usize)> {
@@ -101,21 +35,6 @@ fn novel_isoforms(out: &Path, chrom: &str) -> Vec<(u32, u32, usize)> {
         .collect();
     isoforms.sort_unstable();
     isoforms
-}
-
-fn clusterj(input: &Path) -> std::path::PathBuf {
-    let out = input.join("iso.bed");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(["clusterj", "--reads"])
-        .arg(input.join("reads.bed"))
-        .arg("--reference")
-        .arg(input.join("ref.bed"))
-        .arg("--out")
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert_success(&output, "clusterj");
-    out
 }
 
 /// The annotated transcript splices differently, so the reads make an isoform of their own.
@@ -163,9 +82,7 @@ fn reads_with_one_long_read() -> Vec<(String, Vec<(u32, u32)>)> {
 #[test]
 fn one_long_read_does_not_set_where_an_isoform_starts() {
     let input = TestDir::new("isoform-ends-long-read");
-    let (reference, reads) = both_strands(&reference(), &reads_with_one_long_read());
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &reference(), &reads_with_one_long_read());
     let out = clusterj(&input);
 
     // The isoform used to span the long read, 750-2003. The six truncated reads,
@@ -210,9 +127,7 @@ fn an_alternative_poly_a_site_ends_where_most_of_its_reads_end() {
             vec![(start, 1100), (1500, 1600), (1800, end)],
         ));
     }
-    let (reference, reads) = both_strands(&reference(), &reads);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &reference(), &reads);
     let out = clusterj(&input);
 
     assert_eq!(
@@ -240,7 +155,7 @@ fn reads_running_past_a_voted_end_are_still_counted() {
     fs::write(input.join("reads.bed"), read_bed).unwrap();
 
     let out = TestDir::new("isoform-ends-flow-out");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")
@@ -320,7 +235,7 @@ fn the_three_prime_offset_decides_which_read_ends_count_as_the_same() {
     fs::write(input.join("read_to_isoform.tsv"), &mapping).unwrap();
 
     let count = |offset: Option<&str>, out: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+        let mut command = trackcluster();
         command
             .args(["count", "--reads"])
             .arg(input.join("reads.bed"))
@@ -384,9 +299,7 @@ fn the_longest_read_with_an_unsupported_end_does_not_make_a_second_isoform() {
             vec![(start, 1100), (1500, 1600), (1800, end)],
         ));
     }
-    let (reference, reads) = both_strands(&reference(), &reads);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &reference(), &reads);
     let out = clusterj(&input);
 
     // One isoform with the supported 3' end and the start most reads share.
@@ -404,7 +317,7 @@ fn flow_catalog_and_counts(
     out: &Path,
     batch_size: &str,
 ) -> (Vec<Vec<String>>, Vec<String>) {
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0", "--batch-size", batch_size])
         .arg("--reads")
@@ -460,9 +373,7 @@ fn reads_ending_at_the_annotated_end_are_counted_with_the_annotated_isoform() {
         ));
     }
     let annotated = vec![("ann", vec![(1000, 1100), (1500, 1600), (1800, 2060)])];
-    let (reference, reads) = both_strands(&annotated, &reads);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &annotated, &reads);
 
     for batch_size in ["500", "1", "0"] {
         let out = TestDir::new(&format!("isoform-ends-annotated-out-{batch_size}"));
@@ -502,9 +413,7 @@ fn a_pile_is_one_isoform_whichever_of_its_reads_reaches_furthest() {
             ));
         }
     }
-    let (reference, reads) = both_strands(&reference(), &reads);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &reference(), &reads);
 
     for batch_size in ["500", "1", "0"] {
         let out = TestDir::new(&format!("isoform-ends-one-pile-out-{batch_size}"));
@@ -552,9 +461,7 @@ fn a_lone_longer_read_is_counted_with_the_pile() {
         "lone".to_owned(),
         vec![(900, 1100), (1500, 1600), (1800, 2228)],
     ));
-    let (reference, reads) = both_strands(&reference(), &reads);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &reference(), &reads);
 
     for batch_size in ["500", "1", "0"] {
         let out = TestDir::new(&format!("isoform-ends-lone-read-out-{batch_size}"));
@@ -649,9 +556,7 @@ fn a_read_without_introns_is_counted_with_an_isoform_only_as_the_isoform_ends() 
         ("near", near, vec![(1010, 2000, "10")]),
     ] {
         let input = TestDir::new(&format!("isoform-ends-fragment-{label}"));
-        let (reference, reads) = both_strands(&annotated, &reads);
-        fs::write(input.join("ref.bed"), reference).unwrap();
-        fs::write(input.join("reads.bed"), reads).unwrap();
+        write_both_strands(&input, &annotated, &reads);
         for batch_size in ["500", "1", "0"] {
             let out = TestDir::new(&format!("isoform-ends-fragment-{label}-out-{batch_size}"));
             // No read is left unassigned: `flow_catalog_and_counts` checks that.
@@ -696,9 +601,7 @@ fn a_read_without_introns_runs_on_as_far_as_the_reads_of_one_end_scatter() {
         .collect();
     reads.push(("on".to_owned(), vec![(1850, 2040)]));
     let input = TestDir::new("isoform-ends-reach");
-    let (reference, reads) = both_strands(&annotated, &reads);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
+    write_both_strands(&input, &annotated, &reads);
 
     for (offset, expected) in [
         (None, vec![(1010, 2000, "9")]),
@@ -709,7 +612,7 @@ fn a_read_without_introns_runs_on_as_far_as_the_reads_of_one_end_scatter() {
             offset.unwrap_or("default")
         ));
         let flow = |count_only: bool| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+            let mut command = trackcluster();
             command
                 .args(["flow", "--prefix", "s", "--threads", "1"])
                 .args(["--heartbeat-seconds", "0", "--reference"])

@@ -1017,7 +1017,8 @@ pub fn try_cluster_with_options(
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::model::{Strand, Transcript};
+    use crate::test_support::scored_transcript;
 
     use super::*;
 
@@ -1031,12 +1032,10 @@ mod tests {
         for _ in 0..64 {
             let mut tracks = (0..12)
                 .map(|index| {
-                    Track::reference(make_tx(
+                    Track::reference(reference_tx(
                         &format!("isoform_{index:02}"),
                         Strand::Plus,
                         &[(100, 200)],
-                        "isoform_anno",
-                        100,
                     ))
                 })
                 .collect::<Vec<_>>();
@@ -1058,6 +1057,14 @@ mod tests {
         }
     }
 
+    fn reference_tx(name: &str, strand: Strand, exons: &[(u32, u32)]) -> Transcript {
+        make_tx(name, strand, exons, "isoform_anno", 100)
+    }
+
+    fn read_tx(name: &str, strand: Strand, exons: &[(u32, u32)], score: u32) -> Transcript {
+        make_tx(name, strand, exons, "nanopore_read", score)
+    }
+
     fn make_tx(
         name: &str,
         strand: Strand,
@@ -1076,38 +1083,15 @@ mod tests {
         ttype: &str,
         score: u32,
     ) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            chrom.to_owned(),
+        scored_transcript(
+            chrom,
             strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
+            name,
             exons,
-            Bed12Attrs {
-                score,
-                thick_start: Coord::new(0),
-                thick_end: Coord::new(0),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "-1,".to_owned(),
-                    ttype.to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                ],
-            },
+            score,
+            Some((0, 0)),
+            &["none", "none", "none", "-1,", ttype, "none", "none", "none"],
         )
-        .unwrap()
     }
 
     fn make_plain_bed12_tx(
@@ -1117,66 +1101,20 @@ mod tests {
         exons: &[(u32, u32)],
         score: u32,
     ) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
-            exons,
-            Bed12Attrs {
-                score,
-                thick_start: Coord::new(0),
-                thick_end: Coord::new(0),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn merges_near_identical_reads_into_longer() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
-            "read",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "nanopore_read",
-            0,
-        )];
-
-        let result = cluster(&reads, Some(&refs), 1);
-        assert!(!result.isoforms.is_empty());
+        scored_transcript(chrom, strand, name, exons, score, Some((0, 0)), &[])
     }
 
     #[test]
     fn name2_mode_coverage_writes_only_coverage_but_keeps_mapping() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
-        let reads = vec![make_tx(
+        let reads = vec![read_tx(
             "read1",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "nanopore_read",
             0,
         )];
 
@@ -1190,7 +1128,10 @@ mod tests {
             },
         );
 
-        assert_eq!(result.read_to_isoform.len(), 1);
+        assert_eq!(
+            result.read_to_isoform,
+            [("read1".to_owned(), "ref".to_owned())]
+        );
         let ref_isoform = result
             .isoforms
             .iter()
@@ -1213,11 +1154,10 @@ mod tests {
             &[(100, 110), (120, 130), (140, 150)],
             100,
         )];
-        let reads = vec![make_tx(
+        let reads = vec![read_tx(
             "read",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "nanopore_read",
             0,
         )];
 
@@ -1250,25 +1190,12 @@ mod tests {
             100,
         )];
         let reads = vec![
-            make_tx(
-                "read_match",
-                Strand::Plus,
-                &[(100, 110), (120, 130)],
-                "nanopore_read",
-                0,
-            ),
-            make_tx(
-                "read_disjoint",
-                Strand::Plus,
-                &[(500, 510), (520, 530)],
-                "nanopore_read",
-                0,
-            ),
-            make_tx(
+            read_tx("read_match", Strand::Plus, &[(100, 110), (120, 130)], 0),
+            read_tx("read_disjoint", Strand::Plus, &[(500, 510), (520, 530)], 0),
+            read_tx(
                 "read_wrong_strand",
                 Strand::Minus,
                 &[(100, 110), (120, 130)],
-                "nanopore_read",
                 0,
             ),
             make_tx_on(
@@ -1348,261 +1275,63 @@ mod tests {
     }
 
     #[test]
-    fn sw_score_minus_one_keeps_ratio_short_truncation_merge() {
-        use std::collections::HashSet;
+    fn short_truncation_is_protected_only_at_or_above_the_sl_cutoff() {
+        let exons = [(100, 110), (120, 130), (140, 150)];
+        let refs = [reference_tx("ref", Strand::Plus, &exons)];
+        let cutoff = DEFAULT_SW_SCORE as u32;
+        for score in [0, cutoff - 1, cutoff, cutoff + 1] {
+            let reads = [
+                read_tx("long", Strand::Plus, &exons, 20),
+                read_tx("short", Strand::Plus, &exons[1..], score),
+            ];
+            let result = cluster(&reads, Some(&refs), 1);
+            let targets: Vec<_> = result
+                .read_to_isoform
+                .iter()
+                .filter(|(id, _)| id == "short")
+                .map(|(_, target)| target.as_str())
+                .collect();
+            assert_eq!(targets.len(), 1, "score {score}");
+            assert!(result.read_to_isoform.iter().any(|(id, _)| id == "long"));
+            if score < cutoff {
+                assert_eq!(targets[0], "ref", "score {score}");
+            } else {
+                assert!(
+                    targets[0].starts_with(crate::identity::NOVEL_ISOFORM_PREFIX),
+                    "score {score}"
+                );
+            }
 
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![
-            make_tx(
-                "read_long",
-                Strand::Plus,
-                &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
-                20,
-            ),
-            make_tx(
-                "read_short",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                0,
-            ),
-        ];
-
-        let merged = cluster_with_options(&reads, Some(&refs), 1, ClusterOptions::default());
-        let no_signal_merge = cluster_with_options(
-            &reads,
-            Some(&refs),
-            1,
-            ClusterOptions {
-                sw_score: -1,
-                ..ClusterOptions::default()
-            },
-        );
-
-        let merged_reads: HashSet<&str> = merged
-            .read_to_isoform
-            .iter()
-            .map(|(read_id, _)| read_id.as_str())
-            .collect();
-        let no_signal_merge_reads: HashSet<&str> = no_signal_merge
-            .read_to_isoform
-            .iter()
-            .map(|(read_id, _)| read_id.as_str())
-            .collect();
-        assert_eq!(merged_reads.len(), 2);
-        assert_eq!(no_signal_merge_reads.len(), 2);
-
-        let no_signal_merge_targets: HashSet<&str> = no_signal_merge
-            .read_to_isoform
-            .iter()
-            .map(|(_, isoform_id)| isoform_id.as_str())
-            .collect();
-
-        assert_eq!(no_signal_merge_targets.len(), 1);
-
-        let merged_short_targets: HashSet<&str> = merged
-            .read_to_isoform
-            .iter()
-            .filter(|(read_id, _)| read_id == "read_short")
-            .map(|(_, isoform_id)| isoform_id.as_str())
-            .collect();
-        let no_signal_merge_short_targets: HashSet<&str> = no_signal_merge
-            .read_to_isoform
-            .iter()
-            .filter(|(read_id, _)| read_id == "read_short")
-            .map(|(_, isoform_id)| isoform_id.as_str())
-            .collect();
-
-        assert_eq!(merged_short_targets.len(), 1);
-        assert!(merged_short_targets.contains("ref"));
-        assert_eq!(no_signal_merge_short_targets.len(), 1);
-        assert!(no_signal_merge_short_targets.contains("ref"));
-    }
-
-    #[test]
-    fn sw_score_equal_to_cutoff_keeps_sl_read_as_its_own_track() {
-        use std::collections::HashSet;
-
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![
-            make_tx(
-                "read_long",
-                Strand::Plus,
-                &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
-                20,
-            ),
-            make_tx(
-                "read_sl",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                DEFAULT_SW_SCORE as u32,
-            ),
-        ];
-
-        let result = cluster_with_options(&reads, Some(&refs), 1, ClusterOptions::default());
-
-        let sl_targets: HashSet<&str> = result
-            .read_to_isoform
-            .iter()
-            .filter(|(read_id, _)| read_id == "read_sl")
-            .map(|(_, isoform_id)| isoform_id.as_str())
-            .collect();
-
-        assert_eq!(sl_targets.len(), 1);
-        assert!(sl_targets
-            .iter()
-            .all(|id| id.starts_with(crate::identity::NOVEL_ISOFORM_PREFIX)));
-    }
-
-    #[test]
-    fn sw_score_above_cutoff_keeps_sl_read_as_its_own_track() {
-        use std::collections::HashSet;
-
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![
-            make_tx(
-                "read_long",
-                Strand::Plus,
-                &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
-                20,
-            ),
-            make_tx(
-                "read_sl",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                DEFAULT_SW_SCORE as u32 + 1,
-            ),
-        ];
-
-        let result = cluster_with_options(&reads, Some(&refs), 1, ClusterOptions::default());
-
-        let sl_targets: HashSet<&str> = result
-            .read_to_isoform
-            .iter()
-            .filter(|(read_id, _)| read_id == "read_sl")
-            .map(|(_, isoform_id)| isoform_id.as_str())
-            .collect();
-
-        assert_eq!(sl_targets.len(), 1);
-        assert!(sl_targets
-            .iter()
-            .all(|id| id.starts_with(crate::identity::NOVEL_ISOFORM_PREFIX)));
-    }
-
-    #[test]
-    fn sw_score_minus_one_removes_overlap_sl_protection() {
-        use std::collections::HashSet;
-
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![
-            make_tx(
-                "read_long",
-                Strand::Plus,
-                &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
-                20,
-            ),
-            make_tx(
-                "read_sl",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                DEFAULT_SW_SCORE as u32 + 1,
-            ),
-        ];
-
-        let protected = cluster_with_options(&reads, Some(&refs), 1, ClusterOptions::default());
-        let protected_targets: HashSet<&str> = protected
-            .read_to_isoform
-            .iter()
-            .filter(|(read_id, _)| read_id == "read_sl")
-            .map(|(_, isoform_id)| isoform_id.as_str())
-            .collect();
-        assert_eq!(protected_targets.len(), 1);
-        assert!(protected_targets
-            .iter()
-            .all(|id| id.starts_with(crate::identity::NOVEL_ISOFORM_PREFIX)));
-
-        for batch_size in [0, 1] {
-            let no_signal = cluster_with_options(
-                &reads,
-                Some(&refs),
-                1,
-                ClusterOptions {
+            // Disabling SL protection restores the same assignment even across batches.
+            for batch_size in [0, 1] {
+                let options = ClusterOptions {
                     sw_score: -1,
                     batch_size,
                     ..ClusterOptions::default()
-                },
-            );
-            let no_signal_targets: HashSet<&str> = no_signal
-                .read_to_isoform
-                .iter()
-                .filter(|(read_id, _)| read_id == "read_sl")
-                .map(|(_, isoform_id)| isoform_id.as_str())
-                .collect();
-
-            assert_eq!(no_signal_targets.len(), 1);
-            assert!(no_signal_targets.contains("ref"));
+                };
+                let merged = cluster_with_options(&reads, Some(&refs), 1, options);
+                assert_eq!(
+                    merged.read_to_isoform,
+                    [
+                        ("long".to_owned(), "ref".to_owned()),
+                        ("short".to_owned(), "ref".to_owned())
+                    ],
+                    "score {score}, batch size {batch_size}"
+                );
+            }
         }
     }
 
     #[test]
     fn exon_candidate_generation_is_sparse_and_ordered() {
         let tracks = vec![
-            Track::reference(make_tx(
-                "ref",
-                Strand::Plus,
-                &[(100, 110), (120, 130)],
-                "isoform_anno",
-                100,
-            )),
+            Track::reference(reference_tx("ref", Strand::Plus, &[(100, 110), (120, 130)])),
             Track::read(
-                make_tx(
-                    "read_overlap",
-                    Strand::Plus,
-                    &[(105, 115), (125, 135)],
-                    "nanopore_read",
-                    0,
-                ),
+                read_tx("read_overlap", Strand::Plus, &[(105, 115), (125, 135)], 0),
                 0,
             ),
             Track::read(
-                make_tx(
-                    "read_disjoint",
-                    Strand::Plus,
-                    &[(200, 210), (220, 230)],
-                    "nanopore_read",
-                    0,
-                ),
+                read_tx("read_disjoint", Strand::Plus, &[(200, 210), (220, 230)], 0),
                 1,
             ),
         ];
@@ -1616,18 +1345,11 @@ mod tests {
 
     #[test]
     fn high_cutoff_preserves_no_exon_overlap_intron_merge_behavior() {
-        let refs = vec![make_tx(
-            "ref",
-            Strand::Plus,
-            &[(100, 110), (130, 140)],
-            "isoform_anno",
-            100,
-        )];
-        let reads = vec![make_tx(
+        let refs = vec![reference_tx("ref", Strand::Plus, &[(100, 110), (130, 140)])];
+        let reads = vec![read_tx(
             "read_no_exon_overlap",
             Strand::Plus,
             &[(111, 120), (140, 150)],
-            "nanopore_read",
             0,
         )];
 
@@ -1697,26 +1419,22 @@ mod tests {
 
     #[test]
     fn stable_novel_ids_and_safe_name2_are_input_order_independent() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
+            read_tx(
                 "read,z|%",
                 Strand::Plus,
                 &[(120, 130), (140, 150)],
-                "nanopore_read",
                 DEFAULT_SW_SCORE as u32 + 1,
             ),
-            make_tx(
+            read_tx(
                 "read,a",
                 Strand::Plus,
                 &[(120, 130), (140, 150)],
-                "nanopore_read",
                 DEFAULT_SW_SCORE as u32 + 1,
             ),
         ];
@@ -1755,8 +1473,8 @@ mod tests {
     #[test]
     fn overlap_clustering_rejects_duplicate_reference_ids() {
         let refs = vec![
-            make_tx("same", Strand::Plus, &[(0, 10)], "isoform_anno", 100),
-            make_tx("same", Strand::Plus, &[(20, 30)], "isoform_anno", 100),
+            reference_tx("same", Strand::Plus, &[(0, 10)]),
+            reference_tx("same", Strand::Plus, &[(20, 30)]),
         ];
         let error = try_cluster(&[], Some(&refs), 1).unwrap_err();
         assert!(error.to_string().contains("duplicate reference isoform id"));
@@ -1764,35 +1482,25 @@ mod tests {
 
     #[test]
     fn overlap_batching_matches_unbatched_on_simple_locus() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             Strand::Plus,
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            100,
         )];
         let reads = vec![
-            make_tx(
+            read_tx(
                 "read1",
                 Strand::Plus,
                 &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 0,
             ),
-            make_tx(
+            read_tx(
                 "read2",
                 Strand::Plus,
                 &[(100, 110), (120, 130), (140, 150)],
-                "nanopore_read",
                 0,
             ),
-            make_tx(
-                "read3",
-                Strand::Plus,
-                &[(120, 130), (140, 150)],
-                "nanopore_read",
-                0,
-            ),
+            read_tx("read3", Strand::Plus, &[(120, 130), (140, 150)], 0),
         ];
 
         let single_pass = cluster_with_options(&reads, Some(&refs), 1, ClusterOptions::default());
@@ -1841,13 +1549,7 @@ mod tests {
         } else {
             (start, end)
         };
-        make_tx(
-            name,
-            strand,
-            &[exon],
-            "nanopore_read",
-            DEFAULT_SW_SCORE as u32,
-        )
+        read_tx(name, strand, &[exon], DEFAULT_SW_SCORE as u32)
     }
 
     #[test]
@@ -1859,7 +1561,7 @@ mod tests {
                 } else {
                     vec![(start, 200), (500, end)]
                 };
-                make_tx(name, strand, &exons, "nanopore_read", score)
+                read_tx(name, strand, &exons, score)
             };
             let refs = vec![transcript("ref", 0, 1200, 100)];
             for score in [DEFAULT_SW_SCORE as u32, 20] {

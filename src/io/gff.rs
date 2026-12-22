@@ -1224,28 +1224,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use flate2::write::GzEncoder;
     use flate2::Compression;
 
     use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-gff-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        path
-    }
 
     fn parse_rows(text: &str, format: AnnotationFormat) -> Vec<FeatureRow> {
         text.lines()
@@ -1343,7 +1330,7 @@ mod tests {
 
     #[test]
     fn annotation_reader_accepts_plain_and_gzip_without_changing_api() {
-        let root = temp_dir("plain-gzip");
+        let root = TestDir::new("plain-gzip");
         let plain = root.join("annotation.gtf");
         let gzip = root.join("annotation.gtf.gz");
         let annotation = concat!(
@@ -1375,12 +1362,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{recovering_error:#}").contains("not gzip-compressed"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn filtered_reader_keeps_only_selected_gff3_transcript_parents() {
-        let root = temp_dir("filtered");
+        let root = TestDir::new("filtered");
         let path = root.join("annotation.gff3");
         fs::write(
             &path,
@@ -1414,12 +1400,11 @@ mod tests {
             })
             .unwrap();
         assert!(empty.is_empty());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn recovering_reader_skips_only_irrelevant_bad_rows() {
-        let root = temp_dir("recover-irrelevant");
+        let root = TestDir::new("recover-irrelevant");
         let path = root.join("annotation.gff3");
         fs::write(
             &path,
@@ -1451,12 +1436,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{strict:#}").contains("not-a-coordinate"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn recovering_reader_quarantines_whole_identifiable_bad_transcript() {
-        let root = temp_dir("recover-model");
+        let root = TestDir::new("recover-model");
         let path = root.join("annotation.gtf");
         fs::write(
             &path,
@@ -1485,12 +1469,11 @@ mod tests {
         assert_eq!(recovered.rejected_records[0].line, 2);
         assert_eq!(recovered.rejected_records[0].kind, "parse");
         assert_eq!(recovered.rejected_records[0].transcript_ids, ["bad_tx"]);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn recovering_reader_refuses_unowned_bad_exon() {
-        let root = temp_dir("recover-unsafe");
+        let root = TestDir::new("recover-unsafe");
         let path = root.join("annotation.gtf");
         fs::write(
             &path,
@@ -1515,12 +1498,11 @@ mod tests {
             message.contains("no recoverable transcript identity"),
             "{message}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn recovering_reader_refuses_invalid_feature_type() {
-        let root = temp_dir("recover-feature-type");
+        let root = TestDir::new("recover-feature-type");
         let path = root.join("annotation.gff3");
         fs::write(
             &path,
@@ -1540,12 +1522,11 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("refusing unsafe recovery"), "{message}");
         assert!(message.contains("invalid feature type"), "{message}");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn recovering_reader_isolates_graph_invalid_model() {
-        let root = temp_dir("recover-graph");
+        let root = TestDir::new("recover-graph");
         let path = root.join("annotation.gff3");
         fs::write(
             &path,
@@ -1574,12 +1555,11 @@ mod tests {
         assert!(recovered.rejected_records[0]
             .reason
             .contains("no declared transcript feature"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn recovering_reader_rejects_empty_or_all_quarantined_catalogs() {
-        let root = temp_dir("recover-empty");
+        let root = TestDir::new("recover-empty");
         let no_exons = root.join("no-exons.gff3");
         fs::write(&no_exons, "chr1\ttest\tmRNA\t1\t20\t.\t+\t.\tID=tx1\n").unwrap();
         let error = read_annotation_transcripts_with_policy(
@@ -1608,7 +1588,6 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("no valid transcript models"), "{message}");
         assert!(message.contains("rejected_transcripts=1"), "{message}");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

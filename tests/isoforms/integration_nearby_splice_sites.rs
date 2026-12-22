@@ -9,99 +9,13 @@
 //! its own kind. It used to go to the supported site on its right first, whatever the
 //! distance and whether an exon starts or ends there, so the two strands disagreed.
 
-mod common;
-
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-use common::{assert_success, TestDir};
-
-/// Mirror axis for the minus-strand copy of a plus-strand locus.
-const AXIS: u32 = 3000;
-
-fn bed(chrom: &str, strand: &str, name: &str, exons: &[(u32, u32)], gene: Option<&str>) -> String {
-    let mut exons = exons.to_vec();
-    exons.sort_unstable();
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!(
-        "{chrom}\t{start}\t{end}\t{name}\t0\t{strand}\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n",
-        exons.len(),
-        gene.unwrap_or("none")
-    )
-}
-
-fn mirrored(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut exons: Vec<(u32, u32)> = exons.iter().map(|&(s, e)| (AXIS - e, AXIS - s)).collect();
-    exons.sort_unstable();
-    exons
-}
-
-/// Write a plus-strand locus on chr1 (gene `P`) and its mirror image on the minus
-/// strand of chr2 (gene `M`).
-fn write_both_strands(
-    input: &Path,
-    reference: &[(&str, Vec<(u32, u32)>)],
-    reads: &[(String, Vec<(u32, u32)>)],
-) {
-    let mut ref_bed = String::new();
-    for (name, exons) in reference {
-        ref_bed += &bed("chr1", "+", &format!("{name}P"), exons, Some("P"));
-        ref_bed += &bed(
-            "chr2",
-            "-",
-            &format!("{name}M"),
-            &mirrored(exons),
-            Some("M"),
-        );
-    }
-    let mut read_bed = String::new();
-    for (name, exons) in reads {
-        read_bed += &bed("chr1", "+", &format!("p_{name}"), exons, None);
-        read_bed += &bed("chr2", "-", &format!("m_{name}"), &mirrored(exons), None);
-    }
-    fs::write(input.join("ref.bed"), ref_bed).unwrap();
-    fs::write(input.join("reads.bed"), read_bed).unwrap();
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn clusterj(input: &Path) -> PathBuf {
-    let out = input.join("iso.bed");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(["clusterj", "--reads"])
-        .arg(input.join("reads.bed"))
-        .arg("--reference")
-        .arg(input.join("ref.bed"))
-        .arg("--out")
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert_success(&output, "clusterj");
-    out
-}
+use crate::common::{
+    assert_success, bed_on as bed, nonempty_lines as lines, trackcluster, TestDir,
+};
+use crate::strands::{clusterj, mirrored, write_both_strands};
 
 /// An isoform as `(annotated, exons, member reads)`.
 type Isoform = (bool, Vec<(u32, u32)>, usize);
@@ -188,7 +102,7 @@ fn reads_are_counted_with_the_isoform_that_has_their_splice_site() {
     fs::write(input.join("reads.bed"), reads).unwrap();
 
     let out = TestDir::new("nearby-sites-flow-out");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")
@@ -294,7 +208,7 @@ fn gaps_that_no_two_reads_share_are_still_merged() {
             ));
         }
         write_both_strands(&input, &[("ref", vec![(100, 200), (300, 900)])], &reads);
-        let out = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let out = trackcluster()
             .args([
                 "clusterj",
                 "--junction-correction-min-support",
@@ -466,7 +380,7 @@ fn reads_of_a_short_exon_are_kept_and_counted_on_both_strands() {
     }
 
     let flow_out = TestDir::new("nearby-sites-short-exon-out");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")

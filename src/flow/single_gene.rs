@@ -799,20 +799,8 @@ pub(crate) fn validate_count_only(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use proptest::prelude::*;
-
-    fn temporary_root() -> StageDir {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-single-selection-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        StageDir(path)
-    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
@@ -823,8 +811,8 @@ mod tests {
             read_fraction in prop::sample::select(vec![0.0, 0.01, 0.5, 1.0]),
             ref_fraction in prop::sample::select(vec![0.0, 0.05, 0.5, 1.0]),
         ) {
-            let root = temporary_root();
-            let path = root.0.join("reads.bed");
+            let root = TestDir::new("single-selection");
+            let path = root.join("reads.bed");
             let mut bytes = String::new();
             for (id, chr, strand, start, width, spliced) in tracks {
                 let strand = ["+", "-", "."][strand as usize];
@@ -835,7 +823,7 @@ mod tests {
                 bytes.push_str(&format!("chr{chr}\t{start}\t{end}\tr{id}\t0\t{strand}\t0\t0\t0\t{count}\t{sizes}\t{starts}\n"));
             }
             fs::write(&path, bytes).unwrap();
-            let reference_path = root.0.join("ref.bed");
+            let reference_path = root.join("ref.bed");
             let strand = if minus { "-" } else { "+" };
             fs::write(&reference_path, format!(
                 "chr1\t100\t220\tref1\t0\t{strand}\t0\t0\t0\t1\t120,\t0,\nchr1\t120\t180\tref2\t0\t{strand}\t0\t0\t0\t1\t60,\t0,\n"
@@ -847,7 +835,7 @@ mod tests {
             for tx in &mut selected { tx.metadata_mut().set_gene_id("GENE"); }
             sorted_records(&mut selected);
             let raw = read_bed12(&path).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-            let output = root.0.join("prepared");
+            let output = root.join("prepared");
             let prepared = crate::flow::preparedir::prepare_dir_for_test(&raw, &refs, &output, "all", opts).unwrap();
             let expected = if prepared.genes.is_empty() { Vec::new() } else {
                 read_bed12(output.join("GENE/GENE_nano.bed")).unwrap().collect::<Result<Vec<_>, _>>().unwrap()

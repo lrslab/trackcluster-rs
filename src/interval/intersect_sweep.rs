@@ -172,91 +172,32 @@ pub fn sweep_intersect_pairs(
 #[cfg(test)]
 mod tests {
     use crate::interval::sort::sort_by_coord;
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::interval::test_support::{generated_tx, make_tx, naive_pairs};
+    use crate::model::{Strand, Transcript};
     use proptest::prelude::*;
 
     use super::*;
 
-    fn make_tx(chrom: &str, strand: Strand, start: u32, end: u32, name: &str) -> Transcript {
-        Transcript::new(
-            chrom.to_owned(),
-            strand,
-            Coord::new(start),
-            Coord::new(end),
-            name.to_owned(),
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(start),
-                thick_end: Coord::new(end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
-
-    fn naive_pairs(
-        a: &[Transcript],
-        b: &[Transcript],
-        opts: &IntersectOpts,
-    ) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for (ai, atx) in a.iter().enumerate() {
-            for (bi, btx) in b.iter().enumerate() {
-                if atx.chrom != btx.chrom {
-                    continue;
-                }
-                if opts.strand_mode == StrandMode::Match && atx.strand != btx.strand {
-                    continue;
-                }
-                let overlap = span_overlap_len(atx, btx);
-                if overlap == 0 {
-                    continue;
-                }
-                if let Some(min_overlap) = opts.min_overlap_bp {
-                    if overlap < min_overlap {
-                        continue;
-                    }
-                }
-                out.push((ai, bi));
-            }
-        }
-        out.sort_unstable();
-        out
-    }
-
     #[test]
-    fn sweep_matches_naive_simple() {
-        let mut a = vec![
-            make_tx("chr1", Strand::Plus, 10, 20, "a1"),
-            make_tx("chr1", Strand::Plus, 30, 40, "a2"),
+    fn sweep_filters_by_strand_and_inclusive_overlap_length() {
+        let a = [make_tx("chr1", Strand::Plus, 10, 20, "a")];
+        let b = [
+            make_tx("chr1", Strand::Minus, 12, 19, "opposite"),
+            make_tx("chr1", Strand::Plus, 18, 25, "two_bases"),
+            make_tx("chr1", Strand::Plus, 19, 25, "one_base"),
         ];
-        let mut b = vec![
-            make_tx("chr1", Strand::Plus, 15, 16, "b1"),
-            make_tx("chr1", Strand::Minus, 18, 19, "b2"),
-            make_tx("chr1", Strand::Plus, 35, 45, "b3"),
-        ];
-        sort_by_coord(&mut a);
-        sort_by_coord(&mut b);
-
-        let opts = IntersectOpts {
-            strand_mode: StrandMode::Ignore,
-            min_overlap_bp: None,
-        };
-        assert_eq!(
-            sweep_intersect_pairs(&a, &b, &opts),
-            naive_pairs(&a, &b, &opts)
-        );
-
-        let opts = IntersectOpts {
-            strand_mode: StrandMode::Match,
-            min_overlap_bp: None,
-        };
-        assert_eq!(
-            sweep_intersect_pairs(&a, &b, &opts),
-            naive_pairs(&a, &b, &opts)
-        );
+        for (strand_mode, min_overlap_bp, expected) in [
+            (StrandMode::Ignore, None, &[(0, 0), (0, 1), (0, 2)][..]),
+            (StrandMode::Match, None, &[(0, 1), (0, 2)]),
+            (StrandMode::Ignore, Some(2), &[(0, 0), (0, 1)]),
+            (StrandMode::Match, Some(2), &[(0, 1)]),
+        ] {
+            let opts = IntersectOpts {
+                strand_mode,
+                min_overlap_bp,
+            };
+            assert_eq!(sweep_intersect_pairs(&a, &b, &opts), expected, "{opts:?}");
+        }
     }
 
     #[test]
@@ -274,49 +215,6 @@ mod tests {
         assert_eq!(sweep_intersect_pairs(&a, &b, &opts), vec![(0, 0), (1, 1)]);
     }
 
-    #[test]
-    fn sweep_respects_min_overlap() {
-        let mut a = vec![make_tx("chr1", Strand::Plus, 10, 20, "a")];
-        let mut b = vec![make_tx("chr1", Strand::Plus, 19, 25, "b")];
-        sort_by_coord(&mut a);
-        sort_by_coord(&mut b);
-
-        let opts = IntersectOpts {
-            strand_mode: StrandMode::Ignore,
-            min_overlap_bp: Some(2),
-        };
-        assert_eq!(
-            sweep_intersect_pairs(&a, &b, &opts),
-            Vec::<(usize, usize)>::new()
-        );
-    }
-
-    fn make_tx_generated(
-        chrom: String,
-        strand: Strand,
-        start: u32,
-        len: u32,
-        name: String,
-    ) -> Transcript {
-        let end = start.saturating_add(len);
-        Transcript::new(
-            chrom,
-            strand,
-            Coord::new(start),
-            Coord::new(end),
-            name,
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(start),
-                thick_end: Coord::new(end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
-
     proptest! {
         #[test]
         fn sweep_matches_naive_random(
@@ -332,10 +230,10 @@ mod tests {
             min_overlap_bp in prop_oneof![Just(None), (1u32..25).prop_map(Some)],
         ) {
             let mut a: Vec<Transcript> = a_specs.into_iter().enumerate().map(|(i, (chrom, strand, start, len))| {
-                make_tx_generated(chrom, strand, start, len, format!("a{i}"))
+                generated_tx(chrom, strand, start, len, format!("a{i}"))
             }).collect();
             let mut b: Vec<Transcript> = b_specs.into_iter().enumerate().map(|(i, (chrom, strand, start, len))| {
-                make_tx_generated(chrom, strand, start, len, format!("b{i}"))
+                generated_tx(chrom, strand, start, len, format!("b{i}"))
             }).collect();
 
             sort_by_coord(&mut a);

@@ -743,22 +743,9 @@ fn count_records(path: &Path, kind: RecordCountKind) -> anyhow::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::TestDir;
 
     use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "trackcluster-artifact-manifest-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
 
     #[test]
     fn subchain_feature_is_recorded_and_legacy_manifests_mean_disabled() {
@@ -844,7 +831,7 @@ mod tests {
 
     #[test]
     fn exact_request_and_verified_output_are_reused() {
-        let root = temp_dir("reuse");
+        let root = TestDir::new("reuse");
         let request = request(&root);
         let (manifest, specs) = published(&root, request.clone());
         assert_eq!(
@@ -855,7 +842,7 @@ mod tests {
 
     #[test]
     fn version_two_manifest_without_a_source_fingerprint_is_explicitly_stale() {
-        let root = temp_dir("v2-tool-identity");
+        let root = TestDir::new("v2-tool-identity");
         let request = request(&root);
         let (manifest, specs) = published(&root, request.clone());
         let mut legacy: serde_json::Value =
@@ -878,7 +865,7 @@ mod tests {
     fn normal_cache_rejects_symlink_manifests_and_outputs() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("symlinks");
+        let root = TestDir::new("symlinks");
         let request = request(&root);
         let (manifest, specs) = published(&root, request.clone());
 
@@ -903,7 +890,7 @@ mod tests {
 
     #[test]
     fn recorded_completion_revalidates_inputs_and_outputs_for_count_only_use() {
-        let root = temp_dir("recorded-completion");
+        let root = TestDir::new("recorded-completion");
         let request = request(&root);
         let expected_inputs = request.inputs.clone();
         let (manifest, specs) = published(&root, request);
@@ -940,7 +927,7 @@ mod tests {
 
     #[test]
     fn every_required_invalidation_class_is_reported() {
-        let root = temp_dir("invalidation");
+        let root = TestDir::new("invalidation");
         let request = request(&root);
         let (manifest, specs) = published(&root, request.clone());
 
@@ -1020,7 +1007,7 @@ mod tests {
 
     #[test]
     fn missing_legacy_or_corrupt_outputs_are_never_reused() {
-        let root = temp_dir("legacy-corrupt");
+        let root = TestDir::new("legacy-corrupt");
         let request = request(&root);
         let output = root.join("isoforms.bed");
         fs::write(&output, "legacy\n").unwrap();
@@ -1045,7 +1032,7 @@ mod tests {
 
     #[test]
     fn failed_or_interrupted_publish_cannot_replace_a_valid_result() {
-        let root = temp_dir("interrupted");
+        let root = TestDir::new("interrupted");
         let output = root.join("result.txt");
         fs::write(&output, "old complete output\n").unwrap();
 
@@ -1080,7 +1067,7 @@ mod tests {
     fn replacing_the_reserved_temp_path_cannot_clobber_a_valid_output() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("temp-path-swap");
+        let root = TestDir::new("temp-path-swap");
         let output = root.join("result.txt");
         let canary = root.join("canary.txt");
         fs::write(&output, "old complete output\n").unwrap();

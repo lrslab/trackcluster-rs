@@ -1,28 +1,23 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use common::{assert_success, TestDir};
+use common::{
+    assert_success, example, mapped_gene_key, normalized_lines, repo_path, run_trackcluster,
+    trackcluster, TestDir,
+};
 
-fn repo_path(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
-}
-
-fn fresh_temp_dir(prefix: &str) -> TestDir {
-    TestDir::new(prefix)
-}
-
-fn normalized_lines(path: &Path) -> Vec<String> {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<String> = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    lines
+fn flow(reference: &Path, root: &Path, prefix: &str) -> Command {
+    let mut command = trackcluster();
+    command
+        .args(["flow", "-r"])
+        .arg(reference)
+        .arg("-o")
+        .arg(root)
+        .args(["--prefix", prefix]);
+    command
 }
 
 fn count_sum(path: &Path) -> f64 {
@@ -45,48 +40,33 @@ fn count_sum(path: &Path) -> f64 {
         .sum()
 }
 
-fn mapped_gene_key(path: &Path, biological_gene: &str) -> String {
-    fs::read_to_string(path)
-        .expect("read gene path mapping")
-        .lines()
-        .filter(|line| !line.starts_with('#') && *line != "gene_id\tpath_key")
-        .find_map(|line| {
-            let (gene, key) = line.split_once('\t')?;
-            (gene == biological_gene).then(|| key.to_owned())
-        })
-        .expect("biological gene is present in path mapping")
-}
-
 #[test]
 fn flow_rejects_gene_keys_reserved_for_later_merged_outputs() {
-    let fixture_dir = fresh_temp_dir("flow_reserved_gene_fixture");
-    let reads = repo_path("tests/fixtures/reads.bed");
+    let fixture_dir = TestDir::new("flow_reserved_gene_fixture");
+    let reads = example("reads.bed");
     let reference = fixture_dir.join("reference.bed");
-    let reference_text = fs::read_to_string(repo_path("tests/fixtures/ref.bed")).unwrap();
+    let reference_text = fs::read_to_string(example("ref.bed")).unwrap();
     fs::write(
         &reference,
         reference_text.replace("GENEA", "sample_isoform.bed"),
     )
     .unwrap();
-    let out_dir = fresh_temp_dir("flow_reserved_gene_output");
+    let out_dir = TestDir::new("flow_reserved_gene_output");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args([
-            "flow",
-            "--reads",
-            reads.to_str().unwrap(),
-            "--reference",
-            reference.to_str().unwrap(),
-            "--output-root",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            "sample",
-            "--threads",
-            "1",
-            "--force",
-        ])
-        .output()
-        .expect("run flow with a reserved gene path key");
+    let output = run_trackcluster(&[
+        "flow",
+        "--reads",
+        reads.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--output-root",
+        out_dir.to_str().unwrap(),
+        "--prefix",
+        "sample",
+        "--threads",
+        "1",
+        "--force",
+    ]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -99,15 +79,13 @@ fn flow_rejects_gene_keys_reserved_for_later_merged_outputs() {
 
 #[test]
 fn flow_runs_end_to_end_and_matches_goldens() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
     let golden_isoforms = repo_path("tests/golden/clusterj/isoform.bed");
     let golden_unused = repo_path("tests/golden/clusterj/isoform.unused.bed");
     let golden_count = repo_path("tests/golden/count/isoform_count.csv");
 
-    let out_dir = fresh_temp_dir("flow");
+    let out_dir = TestDir::new("flow");
     let prefix = "sample";
     fs::write(
         out_dir.join(format!("{prefix}_sqanti_structural_category.tsv")),
@@ -126,17 +104,10 @@ fn flow_runs_end_to_end_and_matches_goldens() {
             .expect("write stale optional modification artifact");
     }
 
-    let output = Command::new(exe)
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("-s")
+        .arg(&reads)
         .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
             "--threads",
             "1",
             "--unique-assignment-junction-offset",
@@ -216,20 +187,13 @@ fn flow_runs_end_to_end_and_matches_goldens() {
     let desc = fs::read_to_string(out_dir.join(format!("{prefix}_desc.txt"))).unwrap();
     assert!(desc.starts_with("#schema\ttrackcluster-description-v2\tdesc\n"));
 
-    let fractional = Command::new(exe)
+    let fractional = flow(&reference, &out_dir, prefix)
         .args([
-            "flow",
             "--count-only",
             "--assignment-mode",
             "fractional",
             "--unique-assignment-junction-offset",
             "7",
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
         ])
         .output()
         .expect("rerun flow with fractional counting");
@@ -251,15 +215,15 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
         ObservationState,
     };
 
-    let fixture = fresh_temp_dir("flow_mod_fixture");
-    let out_dir = fresh_temp_dir("flow_mod_output");
+    let fixture = TestDir::new("flow_mod_fixture");
+    let out_dir = TestDir::new("flow_mod_output");
     fs::write(
         out_dir.join("pooled.isoform_mod_contrasts.tsv"),
         "stale contrast\n",
     )
     .unwrap();
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
     let manifest = fixture.join("samples.tsv");
     fs::write(
         &manifest,
@@ -327,27 +291,30 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(["flow", "--manifest"])
-        .arg(&manifest)
-        .arg("--reference")
-        .arg(&reference)
-        .arg("--output-root")
-        .arg(out_dir.path())
-        .args([
-            "--prefix",
-            "pooled",
-            "--threads",
-            "1",
-            "--max-reads-per-gene",
-            "0",
-            "--force",
-            "--mod-manifest",
-        ])
-        .arg(&mod_manifest)
-        .args(["--mod-analysis-threshold", "a1=0.5"])
-        .output()
-        .unwrap();
+    let aggregate = || {
+        trackcluster()
+            .args(["flow", "--manifest"])
+            .arg(&manifest)
+            .arg("--reference")
+            .arg(&reference)
+            .arg("--output-root")
+            .arg(out_dir.path())
+            .args([
+                "--prefix",
+                "pooled",
+                "--threads",
+                "1",
+                "--max-reads-per-gene",
+                "0",
+                "--force",
+                "--mod-manifest",
+            ])
+            .arg(&mod_manifest)
+            .args(["--mod-analysis-threshold", "a1=0.5"])
+            .output()
+            .unwrap()
+    };
+    let output = aggregate();
     assert_success(&output, "flow with modification aggregation");
 
     let join = fs::read_to_string(out_dir.join("pooled.mod_join_qc.tsv")).unwrap();
@@ -396,13 +363,16 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
     assert!(generation.join("manifest.json").exists());
     assert!(generation.join("isoform_mod_sites.tsv").exists());
     assert!(generation.join("isoform_mod_design.tsv").exists());
-    let current_summary = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(["mod-site-summary", "--sites"])
-        .arg(out_dir.join("pooled.isoform_mod_sites.tsv"))
-        .arg("--out")
-        .arg(out_dir.join("current-summary"))
-        .output()
-        .unwrap();
+    let summary = |name: &str| {
+        trackcluster()
+            .args(["mod-site-summary", "--sites"])
+            .arg(out_dir.join("pooled.isoform_mod_sites.tsv"))
+            .arg("--out")
+            .arg(out_dir.join(name))
+            .output()
+            .unwrap()
+    };
+    let current_summary = summary("current-summary");
     assert_success(
         &current_summary,
         "summary from current modification generation",
@@ -417,27 +387,7 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
         format!("{}\n", serde_json::to_string_pretty(&incompatible).unwrap()),
     )
     .unwrap();
-    let failed = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(["flow", "--manifest"])
-        .arg(&manifest)
-        .arg("--reference")
-        .arg(&reference)
-        .arg("--output-root")
-        .arg(out_dir.path())
-        .args([
-            "--prefix",
-            "pooled",
-            "--threads",
-            "1",
-            "--max-reads-per-gene",
-            "0",
-            "--force",
-            "--mod-manifest",
-        ])
-        .arg(&mod_manifest)
-        .args(["--mod-analysis-threshold", "a1=0.5"])
-        .output()
-        .unwrap();
+    let failed = aggregate();
     assert!(!failed.status.success());
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
@@ -450,29 +400,22 @@ fn manifest_flow_runs_optional_modification_aggregation_after_unique_assignment(
         previous_flat_sites,
         "failed generation may leave compatibility files, but must not publish them as current"
     );
-    let stale_summary = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
-        .args(["mod-site-summary", "--sites"])
-        .arg(out_dir.join("pooled.isoform_mod_sites.tsv"))
-        .arg("--out")
-        .arg(out_dir.join("stale-summary"))
-        .output()
-        .unwrap();
+    let stale_summary = summary("stale-summary");
     assert!(!stale_summary.status.success());
     assert!(String::from_utf8_lossy(&stale_summary.stderr).contains("it is stale"));
 }
 
 #[test]
 fn flow_round_trips_unicode_and_long_gene_ids_through_encoded_paths() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let reads = repo_path("tests/fixtures/reads.bed");
+    let reads = example("reads.bed");
     let reference_template =
-        fs::read_to_string(repo_path("tests/fixtures/ref.bed")).expect("read reference fixture");
+        fs::read_to_string(example("ref.bed")).expect("read reference fixture");
 
     for (label, biological_gene) in [
         ("unicode", "基因-α.1".to_owned()),
         ("long", "very-long-biological-gene-".repeat(30)),
     ] {
-        let fixture_dir = fresh_temp_dir(&format!("flow_encoded_fixture_{label}"));
+        let fixture_dir = TestDir::new(&format!("flow_encoded_fixture_{label}"));
         let reference = fixture_dir.join("reference.bed");
         fs::write(
             &reference,
@@ -480,23 +423,12 @@ fn flow_round_trips_unicode_and_long_gene_ids_through_encoded_paths() {
         )
         .expect("write special-gene reference");
 
-        let out_dir = fresh_temp_dir(&format!("flow_encoded_{label}"));
+        let out_dir = TestDir::new(&format!("flow_encoded_{label}"));
         let prefix = "sample";
-        let output = Command::new(exe)
-            .args([
-                "flow",
-                "-s",
-                reads.to_str().unwrap(),
-                "-r",
-                reference.to_str().unwrap(),
-                "-o",
-                out_dir.to_str().unwrap(),
-                "--prefix",
-                prefix,
-                "--threads",
-                "1",
-                "--force",
-            ])
+        let output = flow(&reference, &out_dir, prefix)
+            .arg("-s")
+            .arg(&reads)
+            .args(["--threads", "1", "--force"])
             .output()
             .expect("run encoded-gene flow");
         assert!(
@@ -533,17 +465,8 @@ fn flow_round_trips_unicode_and_long_gene_ids_through_encoded_paths() {
 
         // Exercise prefix-scoped path-map recovery rather than relying on the biological gene list.
         fs::remove_file(out_dir.join("sample_gene.txt")).unwrap();
-        let count_only = Command::new(exe)
-            .args([
-                "flow",
-                "--count-only",
-                "-r",
-                reference.to_str().unwrap(),
-                "-o",
-                out_dir.to_str().unwrap(),
-                "--prefix",
-                prefix,
-            ])
+        let count_only = flow(&reference, &out_dir, prefix)
+            .arg("--count-only")
             .output()
             .expect("run count-only encoded-gene flow");
         assert!(
@@ -557,28 +480,17 @@ fn flow_round_trips_unicode_and_long_gene_ids_through_encoded_paths() {
 
 #[test]
 fn flow_rejects_traversing_prefix_before_creating_outputs() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_traversing_prefix");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_traversing_prefix");
     let outside_name = format!("{}_escape", out_dir.file_name().unwrap().to_string_lossy());
     let outside = out_dir.parent().unwrap().join(&outside_name);
     let unsafe_prefix = format!("../{outside_name}");
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            &unsafe_prefix,
-            "--threads",
-            "1",
-        ])
+    let output = flow(&reference, &out_dir, &unsafe_prefix)
+        .arg("-s")
+        .arg(&reads)
+        .args(["--threads", "1"])
         .output()
         .expect("run flow with unsafe prefix");
     assert!(output.status.code().is_some_and(|code| code != 0));
@@ -591,30 +503,17 @@ fn flow_rejects_traversing_prefix_before_creating_outputs() {
 
 #[test]
 fn flow_count_only_reuses_completed_gene_outputs() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
     let golden_count = repo_path("tests/golden/count/isoform_count.csv");
 
-    let out_dir = fresh_temp_dir("flow_count_only");
+    let out_dir = TestDir::new("flow_count_only");
     let prefix = "sample";
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--force",
-        ])
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("-s")
+        .arg(&reads)
+        .args(["--threads", "1", "--force"])
         .output()
         .expect("run initial flow");
     assert_success(&output, "initial flow before count-only");
@@ -624,17 +523,8 @@ fn flow_count_only_reuses_completed_gene_outputs() {
     fs::remove_file(&count_out).expect("remove count output");
     fs::remove_file(&unique_mapping_out).expect("remove unique mapping output");
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "--count-only",
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-        ])
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("--count-only")
         .output()
         .expect("run count-only flow");
     assert_success(&output, "count-only flow");
@@ -649,34 +539,22 @@ fn flow_count_only_reuses_completed_gene_outputs() {
 
 #[test]
 fn flow_count_only_recovers_only_the_prefix_scoped_gene_set() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let first_reads = repo_path("tests/fixtures/reads.bed");
-    let first_reference = repo_path("tests/fixtures/ref.bed");
+    let first_reads = example("reads.bed");
+    let first_reference = example("ref.bed");
     let second_reads = repo_path("tests/independent/legacy_trackcluster_0_1_8/inputs/reads.bed");
     let second_reference =
         repo_path("tests/independent/legacy_trackcluster_0_1_8/inputs/reference.bed");
-    let out_dir = fresh_temp_dir("flow_count_only_prefix_scope");
+    let out_dir = TestDir::new("flow_count_only_prefix_scope");
     let prefix = "scoped";
 
     for (reads, reference) in [
         (&first_reads, &first_reference),
         (&second_reads, &second_reference),
     ] {
-        let output = Command::new(exe)
-            .args([
-                "flow",
-                "-s",
-                reads.to_str().unwrap(),
-                "-r",
-                reference.to_str().unwrap(),
-                "-o",
-                out_dir.to_str().unwrap(),
-                "--prefix",
-                prefix,
-                "--threads",
-                "1",
-                "--force",
-            ])
+        let output = flow(reference, &out_dir, prefix)
+            .arg("-s")
+            .arg(reads)
+            .args(["--threads", "1", "--force"])
             .output()
             .expect("run prefix-scoped flow");
         assert_success(&output, "prefix-scoped flow");
@@ -693,17 +571,8 @@ fn flow_count_only_recovers_only_the_prefix_scoped_gene_set() {
     );
 
     fs::remove_file(out_dir.join(format!("{prefix}_gene.txt"))).expect("remove current gene list");
-    let count_only = Command::new(exe)
-        .args([
-            "flow",
-            "--count-only",
-            "-r",
-            second_reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-        ])
+    let count_only = flow(&second_reference, &out_dir, prefix)
+        .arg("--count-only")
         .output()
         .expect("run prefix-scoped count-only flow");
     assert_success(&count_only, "prefix-scoped count-only flow");
@@ -715,27 +584,15 @@ fn flow_count_only_recovers_only_the_prefix_scoped_gene_set() {
 
 #[test]
 fn flow_count_only_rejects_an_empty_prefix_scoped_gene_list() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_count_only_empty_gene_list");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_count_only_empty_gene_list");
     let prefix = "empty";
 
-    let initial = Command::new(exe)
-        .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--force",
-        ])
+    let initial = flow(&reference, &out_dir, prefix)
+        .arg("-s")
+        .arg(&reads)
+        .args(["--threads", "1", "--force"])
         .output()
         .expect("run initial flow before empty gene-list check");
     assert_success(&initial, "initial flow before empty gene-list check");
@@ -745,17 +602,8 @@ fn flow_count_only_rejects_an_empty_prefix_scoped_gene_list() {
     fs::write(out_dir.join(format!("{prefix}_gene.txt")), "")
         .expect("truncate prefix-scoped gene list");
 
-    let count_only = Command::new(exe)
-        .args([
-            "flow",
-            "--count-only",
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-        ])
+    let count_only = flow(&reference, &out_dir, prefix)
+        .arg("--count-only")
         .output()
         .expect("run count-only with empty gene list");
     assert!(!count_only.status.success());
@@ -768,27 +616,15 @@ fn flow_count_only_rejects_an_empty_prefix_scoped_gene_list() {
 
 #[test]
 fn flow_count_only_rejects_tampered_gene_output_before_publishing_merges() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let reads = repo_path("tests/fixtures/reads.bed");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_count_only_tampered");
+    let reads = example("reads.bed");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_count_only_tampered");
     let prefix = "sample";
 
-    let initial = Command::new(exe)
-        .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--force",
-        ])
+    let initial = flow(&reference, &out_dir, prefix)
+        .arg("-s")
+        .arg(&reads)
+        .args(["--threads", "1", "--force"])
         .output()
         .expect("run initial flow");
     assert_success(&initial, "initial flow before tamper test");
@@ -815,17 +651,8 @@ fn flow_count_only_rejects_tampered_gene_output_before_publishing_merges() {
         fs::write(path, "previous complete generation\n").expect("write sentinel output");
     }
 
-    let rerun = Command::new(exe)
-        .args([
-            "flow",
-            "--count-only",
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-        ])
+    let rerun = flow(&reference, &out_dir, prefix)
+        .arg("--count-only")
         .output()
         .expect("run tampered count-only flow");
     assert!(
@@ -845,30 +672,16 @@ fn flow_count_only_rejects_tampered_gene_output_before_publishing_merges() {
 
 #[test]
 fn flow_manifest_writes_multi_sample_usage_outputs() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
+    let manifest = example("samples.tsv");
+    let reference = example("ref.bed");
 
-    let manifest = repo_path("tests/fixtures/samples.tsv");
-    let reference = repo_path("tests/fixtures/ref.bed");
-
-    let out_dir = fresh_temp_dir("flow_manifest");
+    let out_dir = TestDir::new("flow_manifest");
     let prefix = "pooled";
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--emit-pooled-reads",
-            "--threads",
-            "1",
-            "--force",
-        ])
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("--manifest")
+        .arg(&manifest)
+        .args(["--emit-pooled-reads", "--threads", "1", "--force"])
         .output()
         .expect("run flow manifest mode");
     assert_success(&output, "manifest flow with pooled reads");
@@ -949,10 +762,9 @@ fn flow_manifest_writes_multi_sample_usage_outputs() {
 
 #[test]
 fn flow_manifest_skips_invalid_tracks_before_sample_tagging() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("flow_manifest_invalid_tracks_input");
+    let input_dir = TestDir::new("flow_manifest_invalid_tracks_input");
     let reads = input_dir.join("sample.bed");
-    let good = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).unwrap();
+    let good = fs::read_to_string(example("reads.bed")).unwrap();
     fs::write(&reads, format!("not-a-bed-record\n{good}")).unwrap();
     let manifest = input_dir.join("samples.tsv");
     fs::write(
@@ -960,20 +772,13 @@ fn flow_manifest_skips_invalid_tracks_before_sample_tagging() {
         format!("sample\treads\nS1\t{}\n", reads.display()),
     )
     .unwrap();
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_manifest_invalid_tracks_output");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_manifest_invalid_tracks_output");
 
-    let output = Command::new(exe)
+    let output = flow(&reference, &out_dir, "pooled")
+        .arg("--manifest")
+        .arg(&manifest)
         .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            "pooled",
             "--emit-pooled-reads",
             "--threads",
             "1",
@@ -1006,29 +811,16 @@ fn flow_manifest_skips_invalid_tracks_before_sample_tagging() {
 
 #[test]
 fn flow_manifest_skips_pooled_reads_by_default() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
+    let manifest = example("samples.tsv");
+    let reference = example("ref.bed");
 
-    let manifest = repo_path("tests/fixtures/samples.tsv");
-    let reference = repo_path("tests/fixtures/ref.bed");
-
-    let out_dir = fresh_temp_dir("flow_manifest_no_pool");
+    let out_dir = TestDir::new("flow_manifest_no_pool");
     let prefix = "pooled";
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--force",
-        ])
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("--manifest")
+        .arg(&manifest)
+        .args(["--threads", "1", "--force"])
         .output()
         .expect("run flow manifest mode");
     assert_success(&output, "manifest flow without pooled reads");
@@ -1039,25 +831,16 @@ fn flow_manifest_skips_pooled_reads_by_default() {
 
 #[test]
 fn flow_manifest_resume_preserves_downsampled_counts_and_usage_byte_for_byte() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
+    let manifest = example("samples.tsv");
+    let reference = example("ref.bed");
 
-    let manifest = repo_path("tests/fixtures/samples.tsv");
-    let reference = repo_path("tests/fixtures/ref.bed");
-
-    let out_dir = fresh_temp_dir("flow_manifest_downsample");
+    let out_dir = TestDir::new("flow_manifest_downsample");
     let prefix = "pooled";
 
-    let output = Command::new(exe)
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("--manifest")
+        .arg(&manifest)
         .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
             "--threads",
             "1",
             "--force",
@@ -1099,17 +882,10 @@ fn flow_manifest_resume_preserves_downsampled_counts_and_usage_byte_for_byte() {
         .map(|path| fs::read(path).expect("read output before resume"))
         .collect();
 
-    let resumed = Command::new(exe)
+    let resumed = flow(&reference, &out_dir, prefix)
+        .arg("--manifest")
+        .arg(&manifest)
         .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
             "--threads",
             "1",
             "--max-reads-per-gene",
@@ -1143,23 +919,15 @@ fn flow_manifest_resume_preserves_downsampled_counts_and_usage_byte_for_byte() {
 
 #[test]
 fn flow_count_only_rebuilds_missing_aggregate_downsample_state() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let manifest = repo_path("tests/fixtures/samples.tsv");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_count_only_downsample_recovery");
+    let manifest = example("samples.tsv");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_count_only_downsample_recovery");
     let prefix = "downsampled";
 
-    let initial = Command::new(exe)
+    let initial = flow(&reference, &out_dir, prefix)
+        .arg("--manifest")
+        .arg(&manifest)
         .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
             "--threads",
             "1",
             "--force",
@@ -1180,21 +948,10 @@ fn flow_count_only_rebuilds_missing_aggregate_downsample_state() {
 
     let aggregate = out_dir.join("clusterj_batch_downsample.tsv");
     fs::remove_file(&aggregate).expect("remove aggregate downsample state");
-    let count_only = Command::new(exe)
-        .args([
-            "flow",
-            "--count-only",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--assignment-mode",
-            "fractional",
-        ])
+    let count_only = flow(&reference, &out_dir, prefix)
+        .args(["--count-only", "--manifest"])
+        .arg(&manifest)
+        .args(["--assignment-mode", "fractional"])
         .output()
         .expect("run count-only after removing aggregate downsample state");
     assert_success(
@@ -1218,7 +975,7 @@ fn flow_count_only_rebuilds_missing_aggregate_downsample_state() {
 
 #[test]
 fn flow_gives_a_molecule_matching_two_identical_genes_to_one_gene() {
-    let input = fresh_temp_dir("flow_identical_genes_unique_input");
+    let input = TestDir::new("flow_identical_genes_unique_input");
     let reads = input.join("reads.bed");
     let reference = input.join("reference.bed");
     let ref_line = |id: &str, gene: &str| {
@@ -1236,8 +993,8 @@ fn flow_gives_a_molecule_matching_two_identical_genes_to_one_gene() {
         "chr1\t100\t250\tr1\t0\t+\t0\t0\t0\t2\t50,50,\t0,100,\n",
     )
     .unwrap();
-    let out = fresh_temp_dir("flow_identical_genes_unique_output");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let out = TestDir::new("flow_identical_genes_unique_output");
+    let output = trackcluster()
         .args([
             "flow",
             "--prefix",
@@ -1274,8 +1031,7 @@ fn flow_gives_a_molecule_matching_two_identical_genes_to_one_gene() {
 
 #[test]
 fn flow_downsamples_molecules_that_overlap_several_genes() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("flow_multi_gene_downsample_input");
+    let input_dir = TestDir::new("flow_multi_gene_downsample_input");
     let reads = input_dir.join("reads.bed");
     let reference = input_dir.join("reference.bed");
     fs::write(
@@ -1295,18 +1051,11 @@ fn flow_downsamples_molecules_that_overlap_several_genes() {
     )
     .expect("write multi-gene reads");
 
-    let safe_out = fresh_temp_dir("flow_multi_gene_no_downsample");
-    let safe = Command::new(exe)
+    let safe_out = TestDir::new("flow_multi_gene_no_downsample");
+    let safe = flow(&reference, &safe_out, "safe")
+        .arg("-s")
+        .arg(&reads)
         .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            safe_out.to_str().unwrap(),
-            "--prefix",
-            "safe",
             "--threads",
             "1",
             "--force",
@@ -1322,18 +1071,11 @@ fn flow_downsamples_molecules_that_overlap_several_genes() {
 
     // Each molecule is prepared into one gene, so sampling one gene cannot bias
     // another. This run used to abort after clustering.
-    let capped_out = fresh_temp_dir("flow_multi_gene_with_downsample");
-    let capped = Command::new(exe)
+    let capped_out = TestDir::new("flow_multi_gene_with_downsample");
+    let capped = flow(&reference, &capped_out, "capped")
+        .arg("-s")
+        .arg(&reads)
         .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            capped_out.to_str().unwrap(),
-            "--prefix",
-            "capped",
             "--threads",
             "1",
             "--force",
@@ -1353,34 +1095,24 @@ fn flow_downsamples_molecules_that_overlap_several_genes() {
 
 #[test]
 fn flow_single_sample_resume_keeps_scaled_total() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let reads_dir = fresh_temp_dir("flow_single_downsample_reads");
+    let reads_dir = TestDir::new("flow_single_downsample_reads");
     let reads = reads_dir.join("reads.bed");
     fs::write(
         &reads,
         format!(
             "{}{}",
-            fs::read_to_string(repo_path("tests/fixtures/S1.reads.bed")).expect("read S1"),
-            fs::read_to_string(repo_path("tests/fixtures/S2.reads.bed")).expect("read S2")
+            fs::read_to_string(example("S1.reads.bed")).expect("read S1"),
+            fs::read_to_string(example("S2.reads.bed")).expect("read S2")
         ),
     )
     .expect("write combined reads");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_single_downsample_resume");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_single_downsample_resume");
     let prefix = "sample";
 
     for force in [true, false] {
-        let mut command = Command::new(exe);
-        command.args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
+        let mut command = flow(&reference, &out_dir, prefix);
+        command.arg("-s").arg(&reads).args([
             "--threads",
             "1",
             "--max-reads-per-gene",
@@ -1403,29 +1135,17 @@ fn flow_single_sample_resume_keeps_scaled_total() {
 
 #[test]
 fn flow_malformed_input_exits_nonzero_before_merged_artifacts() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("flow_malformed_input");
+    let input_dir = TestDir::new("flow_malformed_input");
     let reads = input_dir.join("malformed.bed");
     fs::write(&reads, "not-a-bed-record\n").expect("write malformed reads");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_malformed_output");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_malformed_output");
     let prefix = "failed";
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--force",
-        ])
+    let output = flow(&reference, &out_dir, prefix)
+        .arg("-s")
+        .arg(&reads)
+        .args(["--threads", "1", "--force"])
         .output()
         .expect("run malformed flow");
     assert!(output.status.code().is_some_and(|code| code != 0));
@@ -1436,10 +1156,9 @@ fn flow_malformed_input_exits_nonzero_before_merged_artifacts() {
 
 #[test]
 fn flow_skips_bad_raw_read_tracks_and_finishes_with_good_tracks() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("flow_mixed_read_tracks_input");
+    let input_dir = TestDir::new("flow_mixed_read_tracks_input");
     let reads = input_dir.join("mixed.bed");
-    let good = fs::read_to_string(repo_path("tests/fixtures/reads.bed")).expect("read fixture");
+    let good = fs::read_to_string(example("reads.bed")).expect("read fixture");
     fs::write(
         &reads,
         format!(
@@ -1447,20 +1166,13 @@ fn flow_skips_bad_raw_read_tracks_and_finishes_with_good_tracks() {
         ),
     )
     .expect("write mixed reads");
-    let reference = repo_path("tests/fixtures/ref.bed");
-    let out_dir = fresh_temp_dir("flow_mixed_read_tracks_output");
+    let reference = example("ref.bed");
+    let out_dir = TestDir::new("flow_mixed_read_tracks_output");
 
-    let output = Command::new(exe)
+    let output = flow(&reference, &out_dir, "mixed")
+        .arg("-s")
+        .arg(&reads)
         .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            "mixed",
             "--threads",
             "1",
             "--heartbeat-seconds",
@@ -1493,18 +1205,11 @@ fn flow_skips_bad_raw_read_tracks_and_finishes_with_good_tracks() {
         .any(|line| line == "rejected_read_tracks\t2"));
     assert!(summary.lines().any(|line| line == "errors\t0"));
 
-    let strict_out = fresh_temp_dir("flow_mixed_read_tracks_strict_output");
-    let strict = Command::new(exe)
+    let strict_out = TestDir::new("flow_mixed_read_tracks_strict_output");
+    let strict = flow(&reference, &strict_out, "strict")
+        .arg("-s")
+        .arg(&reads)
         .args([
-            "flow",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            strict_out.to_str().unwrap(),
-            "--prefix",
-            "strict",
             "--invalid-read-policy",
             "fail",
             "--threads",
@@ -1520,8 +1225,7 @@ fn flow_skips_bad_raw_read_tracks_and_finishes_with_good_tracks() {
 
 #[test]
 fn flow_excludes_failed_genes_and_finishes_partial_outputs_by_default() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let input_dir = fresh_temp_dir("flow_partial_input");
+    let input_dir = TestDir::new("flow_partial_input");
     let reads = input_dir.join("reads.bed");
     let reference = input_dir.join("reference.bed");
     fs::write(
@@ -1542,7 +1246,7 @@ fn flow_excludes_failed_genes_and_finishes_partial_outputs_by_default() {
     )
     .expect("write partial-flow reference");
 
-    let out_dir = fresh_temp_dir("flow_partial_output");
+    let out_dir = TestDir::new("flow_partial_output");
     let stale_bad_dir = out_dir.join("BAD");
     fs::create_dir_all(&stale_bad_dir).expect("create stale BAD folder");
     fs::write(
@@ -1562,27 +1266,24 @@ fn flow_excludes_failed_genes_and_finishes_partial_outputs_by_default() {
     )
     .expect("write stale failed-gene downsample state");
 
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "--reads",
-            reads.to_str().unwrap(),
-            "--reference",
-            reference.to_str().unwrap(),
-            "--output-root",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            "partial",
-            "--threads",
-            "1",
-            "--heartbeat-seconds",
-            "0",
-            "--max-reads-per-gene",
-            "0",
-            "--force",
-        ])
-        .output()
-        .expect("run tolerant partial flow");
+    let output = run_trackcluster(&[
+        "flow",
+        "--reads",
+        reads.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--output-root",
+        out_dir.to_str().unwrap(),
+        "--prefix",
+        "partial",
+        "--threads",
+        "1",
+        "--heartbeat-seconds",
+        "0",
+        "--max-reads-per-gene",
+        "0",
+        "--force",
+    ]);
     assert_success(&output, "tolerant partial flow");
 
     let summary = fs::read_to_string(out_dir.join("clusterj_batch_summary.txt"))
@@ -1615,29 +1316,26 @@ fn flow_excludes_failed_genes_and_finishes_partial_outputs_by_default() {
     assert!(out_dir.join("partial_desc.txt").is_file());
     assert!(!out_dir.join("clusterj_batch_downsample.tsv").exists());
 
-    let strict_out = fresh_temp_dir("flow_partial_strict_output");
-    let strict = Command::new(exe)
-        .args([
-            "flow",
-            "--reads",
-            reads.to_str().unwrap(),
-            "--reference",
-            reference.to_str().unwrap(),
-            "--output-root",
-            strict_out.to_str().unwrap(),
-            "--prefix",
-            "strict",
-            "--threads",
-            "1",
-            "--heartbeat-seconds",
-            "0",
-            "--max-reads-per-gene",
-            "0",
-            "--force",
-            "--strict-gene-errors",
-        ])
-        .output()
-        .expect("run strict partial flow");
+    let strict_out = TestDir::new("flow_partial_strict_output");
+    let strict = run_trackcluster(&[
+        "flow",
+        "--reads",
+        reads.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--output-root",
+        strict_out.to_str().unwrap(),
+        "--prefix",
+        "strict",
+        "--threads",
+        "1",
+        "--heartbeat-seconds",
+        "0",
+        "--max-reads-per-gene",
+        "0",
+        "--force",
+        "--strict-gene-errors",
+    ]);
     assert!(!strict.status.success());
     assert!(!strict_out.join("strict_isoform.bed").exists());
     assert!(!strict_out.join("strict_isoform_count.csv").exists());
@@ -1646,7 +1344,7 @@ fn flow_excludes_failed_genes_and_finishes_partial_outputs_by_default() {
 
 #[test]
 fn flow_retains_terminal_evidence_and_conserves_final_counts() {
-    let input = fresh_temp_dir("flow_terminal_evidence_input");
+    let input = TestDir::new("flow_terminal_evidence_input");
     let reads = input.join("reads.bed");
     let reference = input.join("reference.bed");
     let bed = |chrom: &str, name: &str, start: u32, end: u32, score: u32| {
@@ -1699,8 +1397,8 @@ fn flow_retains_terminal_evidence_and_conserves_final_counts() {
         let mut expected_outputs = None;
         for (batch, threads) in [(0, 1), (2, 1), (500, 2)] {
             // Inputs are intentionally outside the output root, which flow owns.
-            let out = fresh_temp_dir("flow_terminal_evidence_output");
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let out = TestDir::new("flow_terminal_evidence_output");
+            let output = trackcluster()
                 .args(["flow", "--cluster-mode", mode, "--reads"])
                 .arg(&reads)
                 .arg("--reference")
@@ -1782,31 +1480,20 @@ fn flow_retains_terminal_evidence_and_conserves_final_counts() {
 
 #[test]
 fn flow_overlap_mode_runs_end_to_end() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-
-    let reads_dir = fresh_temp_dir("flow_overlap_reads");
-    let read1 = fs::read_to_string(repo_path("tests/fixtures/S1.reads.bed")).expect("read S1");
-    let read2 = fs::read_to_string(repo_path("tests/fixtures/S2.reads.bed")).expect("read S2");
+    let reads_dir = TestDir::new("flow_overlap_reads");
+    let read1 = fs::read_to_string(example("S1.reads.bed")).expect("read S1");
+    let read2 = fs::read_to_string(example("S2.reads.bed")).expect("read S2");
     let reads = reads_dir.join("reads.bed");
     fs::write(&reads, format!("{read1}{read2}")).expect("write overlap reads");
-    let reference = repo_path("tests/fixtures/ref.bed");
+    let reference = example("ref.bed");
 
-    let out_dir = fresh_temp_dir("flow_overlap");
+    let out_dir = TestDir::new("flow_overlap");
     let prefix = "sample";
 
-    let output = Command::new(exe)
+    let output = flow(&reference, &out_dir, prefix)
+        .args(["--cluster-mode", "cluster", "-s"])
+        .arg(&reads)
         .args([
-            "flow",
-            "--cluster-mode",
-            "cluster",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
             "--threads",
             "1",
             "--batch-size",
@@ -1845,26 +1532,10 @@ fn flow_overlap_mode_runs_end_to_end() {
     assert!(out_dir.join(format!("{prefix}_class12.txt")).exists());
 
     fs::remove_file(&per_gene_unused).expect("remove per-gene unused");
-    let output = Command::new(exe)
-        .args([
-            "flow",
-            "--cluster-mode",
-            "cluster",
-            "-s",
-            reads.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--batch-size",
-            "1",
-            "--batch-rounds",
-            "4",
-        ])
+    let output = flow(&reference, &out_dir, prefix)
+        .args(["--cluster-mode", "cluster", "-s"])
+        .arg(&reads)
+        .args(["--threads", "1", "--batch-size", "1", "--batch-rounds", "4"])
         .output()
         .expect("rerun flow overlap mode");
     assert_success(&output, "resumed overlap-mode flow");

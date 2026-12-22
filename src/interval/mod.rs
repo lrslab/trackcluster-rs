@@ -15,6 +15,8 @@ pub mod partition;
 pub mod refine;
 /// Stable genomic sorting.
 pub mod sort;
+#[cfg(test)]
+mod test_support;
 
 use crate::model::Strand;
 

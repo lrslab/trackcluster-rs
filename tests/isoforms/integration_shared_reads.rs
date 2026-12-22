@@ -6,18 +6,15 @@
 //! bases of difference decided. It now shares those reads among the isoforms in
 //! proportion to the reads that do tell them apart.
 
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use common::{assert_success, TestDir};
-
-fn bed(name: &str, exons: &[(u32, u32)], gene: Option<&str>, score: u32) -> String {
-    stranded_bed(name, exons, gene, score, '+')
-}
+use crate::common::{
+    assert_success, bed_row as bed, nonempty_lines as lines, scored_bed, trackcluster,
+    write_inputs, TestDir,
+};
 
 fn stranded_bed(
     name: &str,
@@ -26,27 +23,7 @@ fn stranded_bed(
     score: u32,
     strand: char,
 ) -> String {
-    let start = exons[0].0;
-    let end = exons.last().unwrap().1;
-    let sizes = exons
-        .iter()
-        .map(|(s, e)| format!("{},", e - s))
-        .collect::<String>();
-    let starts = exons
-        .iter()
-        .map(|(s, _)| format!("{},", s - start))
-        .collect::<String>();
-    let frames = "-1,".repeat(exons.len());
-    let kind = if gene.is_some() {
-        "isoform_anno"
-    } else {
-        "nanopore_read"
-    };
-    format!(
-        "chr1\t{start}\t{end}\t{name}\t{score}\t{strand}\t0\t0\t0\t{}\t{sizes}\t{starts}\tnone\tnone\tnone\t{frames}\t{kind}\t{}\tnone\tnone\n",
-        exons.len(),
-        gene.unwrap_or("none")
-    )
+    scored_bed("chr1", strand, name, exons, gene, score)
 }
 
 fn reads(prefix: &str, count: usize, exons: &[(u32, u32)]) -> String {
@@ -55,15 +32,8 @@ fn reads(prefix: &str, count: usize, exons: &[(u32, u32)]) -> String {
         .collect()
 }
 
-fn write_inputs(label: &str, reference: &str, reads: &str) -> TestDir {
-    let input = TestDir::new(label);
-    fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::write(input.join("reads.bed"), reads).unwrap();
-    input
-}
-
 fn flow(input: &Path, out: &Path, extra: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reads")
@@ -77,15 +47,6 @@ fn flow(input: &Path, out: &Path, extra: &[&str]) -> Output {
         .unwrap();
     assert_success(&output, &format!("flow {extra:?}"));
     output
-}
-
-fn lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {path:?}: {error}"))
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 const FULL: &[(u32, u32)] = &[(100, 200), (300, 400), (500, 600), (700, 800)];
@@ -163,7 +124,7 @@ fn two_expressed_isoforms_share_the_reads_that_fit_both() {
         fs::read(again.join("s_read_to_isoform.unique.tsv")).unwrap(),
         mapping
     );
-    let recount = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let recount = trackcluster()
         .args(["flow", "--count-only", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0"])
         .arg("--reference")
@@ -375,7 +336,7 @@ fn the_list_follows_the_assignment_mode_and_survives_a_recount() {
     let original = fs::read(&evidence).unwrap();
 
     let recount = |mode: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .args(["flow", "--count-only", "--prefix", "s", "--threads", "1"])
             .args(["--heartbeat-seconds", "0", "--assignment-mode", mode])
             .arg("--reference")
@@ -431,7 +392,7 @@ fn poly_a_tails_can_be_summarised_without_the_shared_reads() {
 
     let assigned_reads = |read_to_isoform: &Path, label: &str| -> Vec<(String, String)> {
         let prefix = input.join(label);
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .args(["polya-aggregate", "--sample", "S1", "--nanopolish"])
             .arg(&tails)
             .arg("--isoforms")
@@ -500,7 +461,7 @@ fn every_sample_gets_its_share_of_the_shared_reads() {
     )
     .unwrap();
     let out = TestDir::new("shared-samples-out");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--prefix", "s", "--threads", "1"])
         .args(["--heartbeat-seconds", "0", "--manifest"])
         .arg(input.join("samples.tsv"))
@@ -573,7 +534,7 @@ fn sl_evidence_keeps_reads_with_their_isoform_in_flow_and_recount() {
 
     // A recount that does not repeat --sw-score still uses the cutoff the gene was
     // clustered with.
-    let recount = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let recount = trackcluster()
         .args(["count", "--prefix", "s", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--output-root")
@@ -638,7 +599,7 @@ fn a_recount_keeps_the_offsets_of_its_run() {
 
     for command in [&["count"][..], &["flow", "--count-only"]] {
         let recount = |offsets: &[&str]| {
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let output = trackcluster()
                 .args(command)
                 .args(["--prefix", "s", "--reference"])
                 .arg(input.join("ref.bed"))

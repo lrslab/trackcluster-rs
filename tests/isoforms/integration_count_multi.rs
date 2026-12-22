@@ -1,66 +1,48 @@
-mod common;
-
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use common::{assert_success, clustering_options, TestDir};
-
-fn repo_path(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
-}
-
-fn fresh_temp_dir(prefix: &str) -> TestDir {
-    TestDir::new(prefix)
-}
+use crate::common::{
+    assert_success, clustering_options, example, repo_path, run_trackcluster, trackcluster, TestDir,
+};
 
 #[test]
 fn count_multi_outputs_expected_long_and_matrix_tables() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
+    let manifest = example("samples.tsv");
+    let reference = example("ref.bed");
 
-    let manifest = repo_path("tests/fixtures/samples.tsv");
-    let reference = repo_path("tests/fixtures/ref.bed");
-
-    let out_dir = fresh_temp_dir("count_multi");
+    let out_dir = TestDir::new("count_multi");
     let prefix = "pooled";
 
-    let flow_output = Command::new(exe)
-        .args([
-            "flow",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-o",
-            out_dir.to_str().unwrap(),
-            "--prefix",
-            prefix,
-            "--threads",
-            "1",
-            "--force",
-        ])
-        .output()
-        .expect("run flow to generate pooled isoforms");
+    let flow_output = run_trackcluster(&[
+        "flow",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+        "--prefix",
+        prefix,
+        "--threads",
+        "1",
+        "--force",
+    ]);
     assert_success(&flow_output, "flow before multi-sample count");
 
     let isoform = out_dir.join(format!("{prefix}_isoform.bed"));
     let out_prefix = out_dir.join("recount.v1");
-    let count_output = Command::new(exe)
-        .args([
-            "count-multi",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-i",
-            isoform.to_str().unwrap(),
-            "-o",
-            out_prefix.to_str().unwrap(),
-            "--unique-assignment-junction-offset",
-            "11",
-        ])
-        .output()
-        .expect("run count-multi");
+    let count_output = run_trackcluster(&[
+        "count-multi",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-i",
+        isoform.to_str().unwrap(),
+        "-o",
+        out_prefix.to_str().unwrap(),
+        "--unique-assignment-junction-offset",
+        "11",
+    ]);
     assert_success(&count_output, "unique multi-sample count");
 
     let long_tsv = out_dir.join("recount.v1.isoform_usage.long.tsv");
@@ -140,22 +122,19 @@ fn count_multi_outputs_expected_long_and_matrix_tables() {
     }
 
     let fractional_out_prefix = out_dir.join("recount_fractional");
-    let fractional_output = Command::new(exe)
-        .args([
-            "count-multi",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "-r",
-            reference.to_str().unwrap(),
-            "-i",
-            isoform.to_str().unwrap(),
-            "--assignment-mode",
-            "fractional",
-            "-o",
-            fractional_out_prefix.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run fractional count-multi");
+    let fractional_output = run_trackcluster(&[
+        "count-multi",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-i",
+        isoform.to_str().unwrap(),
+        "--assignment-mode",
+        "fractional",
+        "-o",
+        fractional_out_prefix.to_str().unwrap(),
+    ]);
     assert_success(&fractional_output, "fractional multi-sample count");
 
     let fractional_matrix =
@@ -175,8 +154,7 @@ fn count_multi_outputs_expected_long_and_matrix_tables() {
 
 #[test]
 fn count_multi_unique_round_trips_a_raw_read_id_with_the_sample_delimiter() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let dir = fresh_temp_dir("count_multi_delimiter_read_id");
+    let dir = TestDir::new("count_multi_delimiter_read_id");
     let reads = dir.join("reads.bed");
     let manifest = dir.join("samples.tsv");
     let isoforms = dir.join("isoforms.bed");
@@ -200,22 +178,19 @@ fn count_multi_unique_round_trips_a_raw_read_id_with_the_sample_delimiter() {
     .expect("write candidate isoforms");
     fs::write(&mapping, "S1::S1::r1\tiso1\nS1::S1::r1\tiso2\n").expect("write pooled mapping");
 
-    let output = Command::new(exe)
-        .args([
-            "count-multi",
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "--reference",
-            isoforms.to_str().unwrap(),
-            "--isoform",
-            isoforms.to_str().unwrap(),
-            "--read-to-isoform",
-            mapping.to_str().unwrap(),
-            "--out",
-            out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run unique count-multi delimiter regression");
+    let output = run_trackcluster(&[
+        "count-multi",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--reference",
+        isoforms.to_str().unwrap(),
+        "--isoform",
+        isoforms.to_str().unwrap(),
+        "--read-to-isoform",
+        mapping.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
     assert_success(&output, "unique count-multi delimiter regression");
 
     let matrix = fs::read_to_string(dir.join("result.isoform_counts.matrix.tsv"))
@@ -226,18 +201,17 @@ fn count_multi_unique_round_trips_a_raw_read_id_with_the_sample_delimiter() {
 
 #[test]
 fn count_multi_rejects_a_generated_output_that_aliases_an_input() {
-    let exe = env!("CARGO_BIN_EXE_trackcluster");
-    let dir = fresh_temp_dir("count_multi_output_alias");
+    let dir = TestDir::new("count_multi_output_alias");
     let out = dir.join("result");
     let isoforms = dir.join("result.isoform_count.csv");
     fs::copy(repo_path("tests/golden/clusterj/isoform.bed"), &isoforms).unwrap();
     let original = fs::read(&isoforms).unwrap();
 
-    let output = Command::new(exe)
+    let output = trackcluster()
         .args(["count-multi", "--manifest"])
-        .arg(repo_path("tests/fixtures/samples.tsv"))
+        .arg(example("samples.tsv"))
         .arg("--reference")
-        .arg(repo_path("tests/fixtures/ref.bed"))
+        .arg(example("ref.bed"))
         .arg("--isoform")
         .arg(&isoforms)
         .arg("--out")
@@ -252,12 +226,12 @@ fn count_multi_rejects_a_generated_output_that_aliases_an_input() {
 #[test]
 fn count_multi_takes_the_options_the_isoforms_were_clustered_with() {
     for option in clustering_options() {
-        let dir = fresh_temp_dir("count_multi_clustering_option");
+        let dir = TestDir::new("count_multi_clustering_option");
         fs::write(dir.join("ref.bed"), &option.reference).unwrap();
         fs::write(dir.join("reads.bed"), &option.reads).unwrap();
         fs::write(dir.join("samples.tsv"), "sample\treads\nS1\treads.bed\n").unwrap();
         let run = |args: &[&str]| {
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let output = trackcluster()
                 .current_dir(&*dir)
                 .args(args)
                 .args(["--manifest", "samples.tsv", "--reference", "ref.bed"])
@@ -304,7 +278,7 @@ fn count_multi_refuses_clustering_options_it_would_ignore() {
     ];
     for option in clustering_options() {
         for (mode, reason) in modes {
-            let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+            let output = trackcluster()
                 .args(["count-multi", "--manifest", "m", "--reference", "r"])
                 .args(["--isoform", "i", "--out", "o"])
                 .args(mode.split(' '))

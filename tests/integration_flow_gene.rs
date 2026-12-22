@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::{assert_success, TestDir};
+use common::{assert_success, trackcluster, TestDir};
 use serde_json::Value;
 
 fn bed(chrom: &str, start: u32, end: u32, name: &str, strand: &str) -> String {
@@ -24,7 +24,7 @@ fn fixture() -> TestDir {
 }
 
 fn command(input: &Path, out: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+    let mut cmd = trackcluster();
     cmd.args(["flow-gene", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--output-root")
@@ -85,22 +85,22 @@ fn assert_failure(output: &Output, message: &str) {
 #[test]
 fn normalized_multitranscript_reference_matches_full_flow_in_both_modes() {
     let input = TestDir::new("flow_gene_normalized");
-    let reference = fs::read_to_string("tests/fixtures/ref.bed").unwrap();
+    let reference = fs::read_to_string("examples/ref.bed").unwrap();
     fs::write(
         input.join("ref.bed"),
         reference.replace("\tGENEA\t", "\tnone\t"),
     )
     .unwrap();
-    fs::copy("tests/fixtures/reads.bed", input.join("reads.bed")).unwrap();
+    fs::copy("examples/reads.bed", input.join("reads.bed")).unwrap();
     for mode in ["clusterj", "cluster"] {
         let full = TestDir::new("flow_gene_full_comparison");
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .args([
                 "flow",
                 "--reference",
-                "tests/fixtures/ref.bed",
+                "examples/ref.bed",
                 "--reads",
-                "tests/fixtures/reads.bed",
+                "examples/reads.bed",
                 "--prefix",
                 "gene",
                 "--max-reads-per-gene",
@@ -276,11 +276,11 @@ fn reference_validation_and_label_override_do_not_hide_structural_errors() {
         );
         assert!(!out.join("gene_selection.json").exists());
     }
-    let reference = fs::read_to_string("tests/fixtures/ref.bed")
+    let reference = fs::read_to_string("examples/ref.bed")
         .unwrap()
         .replace("GENEA", "A||B");
     fs::write(input.join("ref.bed"), reference).unwrap();
-    fs::copy("tests/fixtures/reads.bed", input.join("reads.bed")).unwrap();
+    fs::copy("examples/reads.bed", input.join("reads.bed")).unwrap();
     let out = TestDir::new("flow_gene_conflict");
     assert_failure(
         &run_reads(&input, &out, &[]),
@@ -562,7 +562,7 @@ fn large_input_bucketed_full_flow_matches_single_gene_without_sampling() {
     )
     .unwrap();
     assert_success(&run_reads(&input, &single, &[]), "large single-gene input");
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--reads"])
         .arg(input.join("reads.bed"))
         .arg("--reference")
@@ -734,7 +734,7 @@ fn modifications_keep_site_denominators_and_zero_samples_and_publish_one_generat
         fs::read(out.join("gene.mod_region_filter.tsv")).unwrap()
     );
     let summary = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+        let mut cmd = trackcluster();
         cmd.args(["mod-site-summary", "--sites"])
             .arg(out.join("gene.isoform_mod_sites.tsv"))
             .arg("--out")
@@ -1058,7 +1058,7 @@ fn full_flow_and_standalone_reject_masked_coverage_mismatches_in_both_profiles()
         for profile in ["exploratory", "strict"] {
             let out = TestDir::new("coverage_masked_general");
             let run = || {
-                let mut cmd = Command::new(env!("CARGO_BIN_EXE_trackcluster"));
+                let mut cmd = trackcluster();
                 cmd.arg(mode)
                     .arg("--manifest")
                     .arg(input.join("samples.tsv"))
@@ -1304,7 +1304,7 @@ fn strict_modification_and_contrasts_match_full_flow_on_an_isolated_gene() {
     let single = TestDir::new("flow_gene_strict_single");
     let full = TestDir::new("flow_gene_strict_full");
     for (mode, out) in [("flow-gene", single.path()), ("flow", full.path())] {
-        let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        let output = trackcluster()
             .arg(mode)
             .arg("--reference")
             .arg(input.join("ref.bed"))
@@ -1359,7 +1359,7 @@ fn strict_modification_and_contrasts_match_full_flow_on_an_isolated_gene() {
         "old single-gene audit",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--count-only"])
         .arg("--reference")
         .arg(input.join("ref.bed"))
@@ -1401,7 +1401,7 @@ fn count_only_rejects_discovery_replaced_by_another_mode() {
             .unwrap(),
         "equivalent explicit numeric value",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+    let output = trackcluster()
         .args(["flow", "--reference"])
         .arg(input.join("ref.bed"))
         .arg("--reads")
@@ -1517,7 +1517,7 @@ fn a_read_matching_two_identical_genes_has_full_weight_in_one_gene() {
     let full = TestDir::new("flow_gene_shared_full");
     assert_success(&run_reads(&input, &single, &[]), "single-gene shared read");
     assert_success(
-        &Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        &trackcluster()
             .args(["flow", "--reference"])
             .arg(input.join("full-ref.bed"))
             .arg("--reads")
@@ -1644,7 +1644,7 @@ fn large_modification_sources_retain_only_scoped_records_and_work_across_directo
     assert_eq!(s1["coverage_total_records"], (count + 1).to_string());
     assert_eq!(s1["coverage_retained_reads"], "1");
     assert_success(
-        &Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        &trackcluster()
             .args(["mod-site-summary", "--sites"])
             .arg(work.join("out/gene.isoform_mod_sites.tsv"))
             .arg("--out")
@@ -1717,7 +1717,7 @@ fn leading_whitespace_prefix_preserves_reusable_snapshot_paths() {
     fs::write(input.join("samples.tsv"), "sample\treads\nS1\treads.bed\n").unwrap();
     let first = TestDir::new("flow_gene_whitespace_prefix");
     assert_success(
-        &Command::new(env!("CARGO_BIN_EXE_trackcluster"))
+        &trackcluster()
             .args(["flow-gene", "--reference"])
             .arg(input.join("ref.bed"))
             .arg("--manifest")

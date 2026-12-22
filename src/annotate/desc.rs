@@ -1023,9 +1023,17 @@ pub fn describe(isoforms: &[Transcript], references: &[Transcript], opts: DescOp
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::model::{Strand, Transcript};
 
     use super::*;
+
+    fn reference_tx(name: &str, exons: &[(u32, u32)], gene: &str) -> Transcript {
+        make_tx(name, exons, "isoform_anno", gene)
+    }
+
+    fn read_tx(name: &str, exons: &[(u32, u32)], gene: &str) -> Transcript {
+        make_tx(name, exons, "nanopore_read", gene)
+    }
 
     fn make_tx(name: &str, exons: &[(u32, u32)], ttype: &str, gene: &str) -> Transcript {
         make_tx_strand(name, Strand::Plus, exons, ttype, gene)
@@ -1038,38 +1046,13 @@ mod tests {
         ttype: &str,
         gene: &str,
     ) -> Transcript {
-        let tx_start = exons.iter().map(|(s, _)| *s).min().unwrap_or(0);
-        let tx_end = exons.iter().map(|(_, e)| *e).max().unwrap_or(0);
-        let exons = exons
-            .iter()
-            .map(|(s, e)| Interval::new(Coord::new(*s), Coord::new(*e)).unwrap())
-            .collect::<Vec<_>>();
-
-        Transcript::new(
-            "chr1".to_owned(),
+        crate::test_support::transcript(
+            "chr1",
             strand,
-            Coord::new(tx_start),
-            Coord::new(tx_end),
-            name.to_owned(),
+            name,
             exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(tx_start),
-                thick_end: Coord::new(tx_end),
-                item_rgb: "0".to_owned(),
-                extra_fields: vec![
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                    "-1,".to_owned(),
-                    ttype.to_owned(),
-                    gene.to_owned(),
-                    "none".to_owned(),
-                    "none".to_owned(),
-                ],
-            },
+            &["none", "none", "none", "-1,", ttype, gene, "none", "none"],
         )
-        .unwrap()
     }
 
     fn figure2_class(
@@ -1101,25 +1084,14 @@ mod tests {
 
     #[test]
     fn description_never_matches_a_reused_gene_id_across_chromosomes() {
-        let local_reference = make_tx(
-            "local_ref",
-            &[(100, 110), (130, 140)],
-            "isoform_anno",
-            "SHARED_GENE",
-        );
-        let mut cross_chrom_reference = make_tx(
+        let local_reference = reference_tx("local_ref", &[(100, 110), (130, 140)], "SHARED_GENE");
+        let mut cross_chrom_reference = reference_tx(
             "cross_chrom_exact",
             &[(100, 110), (120, 140)],
-            "isoform_anno",
             "SHARED_GENE",
         );
         cross_chrom_reference.chrom = "chr2".to_owned();
-        let query = make_tx(
-            "query",
-            &[(100, 110), (120, 140)],
-            "nanopore_read",
-            "SHARED_GENE",
-        );
+        let query = read_tx("query", &[(100, 110), (120, 140)], "SHARED_GENE");
 
         let result = describe(
             &[query],
@@ -1171,18 +1143,12 @@ mod tests {
 
     #[test]
     fn class4_detects_new_junction() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
             "GENE1",
         )];
-        let novel = make_tx(
-            "novel",
-            &[(100, 110), (115, 130), (140, 150)],
-            "nanopore_read",
-            "GENE1",
-        );
+        let novel = read_tx("novel", &[(100, 110), (115, 130), (140, 150)], "GENE1");
 
         let class = class4(&novel, &refs, 0);
         assert_eq!(class, "new_junction");
@@ -1191,9 +1157,9 @@ mod tests {
     #[test]
     fn class4_names_the_nearest_matching_reference_in_any_reference_order() {
         // Two annotated isoforms with one splice chain and two 3' ends.
-        let short = make_tx("G.a", &[(1000, 1100), (1300, 1500)], "isoform_anno", "G");
-        let long = make_tx("G.c", &[(1000, 1100), (1300, 1700)], "isoform_anno", "G");
-        let read = make_tx("read", &[(1010, 1100), (1300, 1690)], "nanopore_read", "G");
+        let short = reference_tx("G.a", &[(1000, 1100), (1300, 1500)], "G");
+        let long = reference_tx("G.c", &[(1000, 1100), (1300, 1700)], "G");
+        let read = read_tx("read", &[(1010, 1100), (1300, 1690)], "G");
         for refs in [[short.clone(), long.clone()], [long.clone(), short.clone()]] {
             // Each annotated isoform is its own nearest reference.
             assert_eq!(class4(&short, &refs, 0), "all_matched>=_G.a");
@@ -1245,13 +1211,12 @@ mod tests {
 
     #[test]
     fn flow_desc_mentions_5prime_miss_for_truncation() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
             "GENE1",
         )];
-        let trunc = make_tx("trunc", &[(120, 130), (140, 150)], "nanopore_read", "GENE1");
+        let trunc = read_tx("trunc", &[(120, 130), (140, 150)], "GENE1");
 
         let row = flow_desc(
             &trunc,
@@ -1267,18 +1232,12 @@ mod tests {
 
     #[test]
     fn flow_desc_adds_end_shift_tags_on_plus_strand_when_enabled() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
             "GENE1",
         )];
-        let longer = make_tx(
-            "longer",
-            &[(90, 110), (120, 130), (140, 160)],
-            "nanopore_read",
-            "GENE1",
-        );
+        let longer = read_tx("longer", &[(90, 110), (120, 130), (140, 160)], "GENE1");
 
         let row = flow_desc(
             &longer,
@@ -1325,18 +1284,12 @@ mod tests {
 
     #[test]
     fn end_shift_is_disabled_when_threshold_is_zero() {
-        let refs = vec![make_tx(
+        let refs = vec![reference_tx(
             "ref",
             &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
             "GENE1",
         )];
-        let longer = make_tx(
-            "longer",
-            &[(90, 110), (120, 130), (140, 160)],
-            "nanopore_read",
-            "GENE1",
-        );
+        let longer = read_tx("longer", &[(90, 110), (120, 130), (140, 160)], "GENE1");
 
         let row = flow_desc(
             &longer,
@@ -1356,6 +1309,8 @@ mod tests {
         let reference = [(100, 140), (200, 240), (300, 340), (400, 440)];
 
         let cases = [
+            // Missing both ends: the later 3' rule takes precedence.
+            (Strand::Plus, vec![(200, 240), (300, 340)], "3'missing"),
             (
                 Strand::Plus,
                 vec![(200, 240), (300, 340), (400, 440)],
@@ -1502,16 +1457,14 @@ mod tests {
 
     #[test]
     fn optional_end_shift_tags_do_not_change_figure2_class12() {
-        let reference = make_tx(
+        let reference = reference_tx(
             "reference",
             &[(100, 140), (200, 240), (300, 340), (400, 440)],
-            "isoform_anno",
             "GENE1",
         );
-        let query = make_tx(
+        let query = read_tx(
             "query",
             &[(92, 140), (200, 240), (300, 340), (400, 440)],
-            "nanopore_read",
             "GENE1",
         );
 
@@ -1530,36 +1483,10 @@ mod tests {
     }
 
     #[test]
-    fn class12_later_matching_terminal_rule_overwrites_earlier_rule() {
-        let reference = [(100, 140), (200, 240), (300, 340), (400, 440)];
-        let missing_both_ends = [(200, 240), (300, 340)];
-
-        assert_eq!(
-            figure2_class(Strand::Plus, &missing_both_ends, &reference).as_deref(),
-            Some("3'missing")
-        );
-    }
-
-    #[test]
     fn find_nearest_ref_breaks_metric_ties_by_end_delta_then_name() {
-        let tx = make_tx(
-            "tx",
-            &[(90, 110), (120, 130), (140, 150)],
-            "nanopore_read",
-            "GENE1",
-        );
-        let ref_far = make_tx(
-            "ref_far",
-            &[(50, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            "GENE1",
-        );
-        let ref_near = make_tx(
-            "ref_near",
-            &[(100, 110), (120, 130), (140, 150)],
-            "isoform_anno",
-            "GENE1",
-        );
+        let tx = read_tx("tx", &[(90, 110), (120, 130), (140, 150)], "GENE1");
+        let ref_far = reference_tx("ref_far", &[(50, 110), (120, 130), (140, 150)], "GENE1");
+        let ref_near = reference_tx("ref_near", &[(100, 110), (120, 130), (140, 150)], "GENE1");
 
         let refs = vec![ref_far.clone(), ref_near.clone()];
         let chosen = find_nearest_ref(&tx, &refs, 0);
@@ -1572,19 +1499,9 @@ mod tests {
 
     #[test]
     fn find_nearest_ref_end_distance_covers_the_full_u32_coordinate_domain() {
-        let tx = make_tx(
-            "tx",
-            &[(4_294_967_000, 4_294_967_100)],
-            "nanopore_read",
-            "GENE1",
-        );
-        let ref_far = make_tx("ref_far", &[(100, 200)], "isoform_anno", "GENE1");
-        let ref_near = make_tx(
-            "ref_near",
-            &[(4_294_966_900, 4_294_967_000)],
-            "isoform_anno",
-            "GENE1",
-        );
+        let tx = read_tx("tx", &[(4_294_967_000, 4_294_967_100)], "GENE1");
+        let ref_far = reference_tx("ref_far", &[(100, 200)], "GENE1");
+        let ref_near = reference_tx("ref_near", &[(4_294_966_900, 4_294_967_000)], "GENE1");
 
         let refs = [ref_far, ref_near];
         let chosen = find_nearest_ref(&tx, &refs, 0);
@@ -1594,10 +1511,10 @@ mod tests {
     #[test]
     fn describe_marks_fusion_when_isoform_overlaps_multiple_genes() {
         let refs = vec![
-            make_tx("ref1", &[(100, 200)], "isoform_anno", "GENE1"),
-            make_tx("ref2", &[(210, 310)], "isoform_anno", "GENE2"),
+            reference_tx("ref1", &[(100, 200)], "GENE1"),
+            reference_tx("ref2", &[(210, 310)], "GENE2"),
         ];
-        let iso = make_tx("read1", &[(150, 260)], "nanopore_read", "none");
+        let iso = read_tx("read1", &[(150, 260)], "none");
 
         let res = describe(&[iso], &refs, DescOpts::default());
         assert_eq!(res.fusion_rows.len(), 1);
@@ -1612,10 +1529,10 @@ mod tests {
     #[test]
     fn figure2_fusion_is_not_reclassified_as_a_utr_event() {
         let refs = vec![
-            make_tx("ref1", &[(100, 200)], "isoform_anno", "GENE1"),
-            make_tx("ref2", &[(210, 310)], "isoform_anno", "GENE2"),
+            reference_tx("ref1", &[(100, 200)], "GENE1"),
+            reference_tx("ref2", &[(210, 310)], "GENE2"),
         ];
-        let iso = make_tx("read1", &[(100, 310)], "nanopore_read", "GENE1||GENE2");
+        let iso = read_tx("read1", &[(100, 310)], "GENE1||GENE2");
 
         let result = describe(&[iso], &refs, DescOpts::default());
         assert_eq!(result.fusion_rows[0].isoform_id, "read1");
@@ -1624,18 +1541,9 @@ mod tests {
 
     #[test]
     fn annotated_reference_overwrites_other_class12_evidence() {
-        let reference = make_tx(
-            "reference",
-            &[(100, 140), (200, 240), (300, 340)],
-            "isoform_anno",
-            "GENE1",
-        );
-        let annotated_with_new_site = make_tx(
-            "annotated",
-            &[(100, 140), (210, 240), (300, 340)],
-            "isoform_anno",
-            "GENE1",
-        );
+        let reference = reference_tx("reference", &[(100, 140), (200, 240), (300, 340)], "GENE1");
+        let annotated_with_new_site =
+            reference_tx("annotated", &[(100, 140), (210, 240), (300, 340)], "GENE1");
 
         let result = describe(
             &[annotated_with_new_site],
@@ -1651,10 +1559,10 @@ mod tests {
     #[test]
     fn describe_does_not_mark_fusion_without_overlap_even_if_gene_field_is_multi() {
         let refs = vec![
-            make_tx("ref1", &[(100, 200)], "isoform_anno", "GENE1"),
-            make_tx("ref2", &[(210, 310)], "isoform_anno", "GENE2"),
+            reference_tx("ref1", &[(100, 200)], "GENE1"),
+            reference_tx("ref2", &[(210, 310)], "GENE2"),
         ];
-        let iso = make_tx("read1", &[(120, 180)], "nanopore_read", "GENE1||GENE2");
+        let iso = read_tx("read1", &[(120, 180)], "GENE1||GENE2");
 
         let res = describe(&[iso], &refs, DescOpts::default());
         assert!(res.fusion_rows.is_empty());
@@ -1691,30 +1599,15 @@ mod tests {
 
     #[test]
     fn an_isoform_of_a_gene_without_a_reference_is_a_novel_gene_isoform() {
-        let refs = [make_tx(
-            "ref",
-            &[(100, 200), (300, 400)],
-            "isoform_anno",
-            "KNOWN",
-        )];
+        let refs = [reference_tx("ref", &[(100, 200), (300, 400)], "KNOWN")];
         let isoforms = [
             refs[0].clone(),
-            make_tx(
-                "spliced",
-                &[(1000, 1100), (1200, 1300)],
-                "nanopore_read",
-                "NOVEL_1",
-            ),
-            make_tx("unspliced", &[(2000, 2300)], "nanopore_read", "NOVEL_2"),
-            make_tx("known", &[(100, 200), (300, 380)], "nanopore_read", "KNOWN"),
+            read_tx("spliced", &[(1000, 1100), (1200, 1300)], "NOVEL_1"),
+            read_tx("unspliced", &[(2000, 2300)], "NOVEL_2"),
+            read_tx("known", &[(100, 200), (300, 380)], "KNOWN"),
             // One of its genes has a reference, so it is compared with that one.
-            make_tx(
-                "two_genes",
-                &[(100, 200), (300, 390)],
-                "nanopore_read",
-                "KNOWN||NOVEL_1",
-            ),
-            make_tx("no_gene", &[(5000, 5100)], "nanopore_read", "none"),
+            read_tx("two_genes", &[(100, 200), (300, 390)], "KNOWN||NOVEL_1"),
+            read_tx("no_gene", &[(5000, 5100)], "none"),
         ];
         let result = describe(&isoforms, &refs, DescOpts::default());
 
@@ -1749,11 +1642,10 @@ mod tests {
 
     #[test]
     fn an_annotated_record_of_an_unreferenced_gene_stays_a_reference() {
-        let refs = [make_tx("ref", &[(100, 200)], "isoform_anno", "KNOWN")];
-        let isoforms = [make_tx(
+        let refs = [reference_tx("ref", &[(100, 200)], "KNOWN")];
+        let isoforms = [reference_tx(
             "other_annotation",
             &[(1000, 1100), (1200, 1300)],
-            "isoform_anno",
             "ELSEWHERE",
         )];
         let result = describe(&isoforms, &refs, DescOpts::default());
@@ -1765,16 +1657,11 @@ mod tests {
     #[test]
     fn a_fusion_outranks_novel_gene() {
         let refs = [
-            make_tx("ref1", &[(100, 400)], "isoform_anno", "GENE1"),
-            make_tx("ref2", &[(500, 800)], "isoform_anno", "GENE2"),
+            reference_tx("ref1", &[(100, 400)], "GENE1"),
+            reference_tx("ref2", &[(500, 800)], "GENE2"),
         ];
         // Its own gene has no reference, but it covers both annotated genes.
-        let isoforms = [make_tx(
-            "spanning",
-            &[(100, 400), (500, 800)],
-            "nanopore_read",
-            "NOVEL_1",
-        )];
+        let isoforms = [read_tx("spanning", &[(100, 400), (500, 800)], "NOVEL_1")];
         let result = describe(&isoforms, &refs, DescOpts::default());
         assert_eq!(result.fusion_rows.len(), 1);
         assert_eq!(class_of(&result, "spanning"), Some("fusion_gene"));
@@ -1848,40 +1735,31 @@ mod tests {
 
     #[test]
     fn settled_junctions_leave_other_isoforms_as_they_were() {
-        let reference = make_tx(
+        let reference = reference_tx(
             "ref",
             &[(100, 200), (300, 400), (500, 600), (700, 800)],
-            "isoform_anno",
             "GENE1",
         );
         let isoforms = [
             // The reference's splice chain exactly, with a shorter end.
-            make_tx(
+            read_tx(
                 "same_chain",
                 &[(100, 200), (300, 400), (500, 600), (700, 790)],
-                "nanopore_read",
                 "GENE1",
             ),
             // A nearby site in an isoform that also lacks the first exon.
-            make_tx(
+            read_tx(
                 "truncated_near_site",
                 &[(306, 400), (500, 600), (700, 800)],
-                "nanopore_read",
                 "GENE1",
             ),
             // A site farther away than the offset.
-            make_tx(
+            read_tx(
                 "far_site",
                 &[(100, 200), (320, 400), (500, 600), (700, 800)],
-                "nanopore_read",
                 "GENE1",
             ),
-            make_tx(
-                "skips_exon",
-                &[(100, 200), (500, 600), (700, 800)],
-                "nanopore_read",
-                "GENE1",
-            ),
+            read_tx("skips_exon", &[(100, 200), (500, 600), (700, 800)], "GENE1"),
         ];
         let references = [reference];
         let fuzzy = describe(&isoforms, &references, DescOpts::default());
@@ -1895,24 +1773,9 @@ mod tests {
     fn with_settled_junctions_the_reference_with_the_exact_splice_chain_is_the_match() {
         // Two annotated transcripts differ by six bases at one acceptor. The query has
         // the splice chain of `second` and ends nearer to those of `first`.
-        let first = make_tx(
-            "first",
-            &[(100, 200), (300, 400), (500, 600)],
-            "isoform_anno",
-            "GENE1",
-        );
-        let second = make_tx(
-            "second",
-            &[(80, 200), (306, 400), (500, 640)],
-            "isoform_anno",
-            "GENE1",
-        );
-        let query = make_tx(
-            "query",
-            &[(100, 200), (306, 400), (500, 600)],
-            "nanopore_read",
-            "GENE1",
-        );
+        let first = reference_tx("first", &[(100, 200), (300, 400), (500, 600)], "GENE1");
+        let second = reference_tx("second", &[(80, 200), (306, 400), (500, 640)], "GENE1");
+        let query = read_tx("query", &[(100, 200), (306, 400), (500, 600)], "GENE1");
         let references = [first, second];
 
         let fuzzy = describe(
@@ -1966,28 +1829,17 @@ mod tests {
 
     #[test]
     fn unclassified_isoforms_are_listed_with_the_reason() {
-        let refs = [make_tx(
+        let refs = [reference_tx(
             "ref",
             &[(100, 200), (300, 400), (500, 600)],
-            "isoform_anno",
             "GENE1",
         )];
         let isoforms = [
             refs[0].clone(),
             // Three bases shorter: the reference's splice chain, under 5% of 300 bases.
-            make_tx(
-                "nearly_ref",
-                &[(100, 200), (300, 400), (500, 597)],
-                "nanopore_read",
-                "GENE1",
-            ),
-            make_tx(
-                "skips_exon",
-                &[(100, 200), (500, 600)],
-                "nanopore_read",
-                "GENE1",
-            ),
-            make_tx("no_gene", &[(100, 200)], "nanopore_read", "none"),
+            read_tx("nearly_ref", &[(100, 200), (300, 400), (500, 597)], "GENE1"),
+            read_tx("skips_exon", &[(100, 200), (500, 600)], "GENE1"),
+            read_tx("no_gene", &[(100, 200)], "none"),
         ];
         let result = describe(&isoforms, &refs, DescOpts::default());
         let ids = isoforms.iter().map(|tx| tx.name.as_str());
@@ -2067,9 +1919,9 @@ mod tests {
 
     #[test]
     fn bed12_reference_supplies_the_gene_for_its_splice_variant() {
-        let mut known = make_tx("KNOWN", &[(100, 200), (300, 400)], "isoform_anno", "KNOWN");
+        let mut known = reference_tx("KNOWN", &[(100, 200), (300, 400)], "KNOWN");
         known.extra_fields.clear();
-        let alt = make_tx("alt", &[(100, 180), (300, 400)], "nanopore_read", "KNOWN");
+        let alt = read_tx("alt", &[(100, 180), (300, 400)], "KNOWN");
         let result = describe(
             &[known.clone(), alt],
             &[known],

@@ -306,35 +306,17 @@ impl GeneModels {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Bed12Attrs, Coord};
 
     use super::*;
 
     fn tx(name: &str, strand: Strand, exons: &[(u32, u32)], gene: &str) -> Transcript {
-        let exons = exons
-            .iter()
-            .map(|&(start, end)| Interval::new(Coord::new(start), Coord::new(end)).unwrap())
-            .collect::<Vec<_>>();
-        let start = exons.first().unwrap().start;
-        let end = exons.last().unwrap().end;
-        let mut extra_fields = vec!["none".to_owned(); 8];
-        extra_fields[5] = gene.to_owned();
-        Transcript::new(
-            "chr1".to_owned(),
+        crate::test_support::transcript(
+            "chr1",
             strand,
-            start,
-            end,
-            name.to_owned(),
+            name,
             exons,
-            Bed12Attrs {
-                score: 0,
-                thick_start: start,
-                thick_end: end,
-                item_rgb: "0".to_owned(),
-                extra_fields,
-            },
+            &["none", "none", "none", "none", "none", gene, "none", "none"],
         )
-        .unwrap()
     }
 
     fn choose(references: &[Transcript], read: &Transcript, candidates: &[&str]) -> (String, bool) {

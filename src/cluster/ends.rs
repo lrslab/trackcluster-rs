@@ -1055,25 +1055,15 @@ mod tests {
     }
 
     fn transcript(exons: &[(u32, u32)], thick: (u32, u32)) -> Transcript {
-        Transcript::new(
-            "chr1".to_owned(),
+        crate::test_support::scored_transcript(
+            "chr1",
             Strand::Plus,
-            Coord::new(exons[0].0),
-            Coord::new(exons.last().unwrap().1),
-            "t".to_owned(),
-            exons
-                .iter()
-                .map(|&(s, e)| Interval::new(Coord::new(s), Coord::new(e)).unwrap())
-                .collect(),
-            crate::model::Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(thick.0),
-                thick_end: Coord::new(thick.1),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
+            "t",
+            exons,
+            0,
+            Some(thick),
+            &[],
         )
-        .unwrap()
     }
 
     #[test]

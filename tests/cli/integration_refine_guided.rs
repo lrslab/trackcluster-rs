@@ -1,6 +1,4 @@
-mod common;
-
-use common::{assert_success, TestDir};
+use crate::common::{assert_success, TestDir};
 use std::{
     fs,
     path::Path,

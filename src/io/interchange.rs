@@ -173,8 +173,8 @@ pub fn write_sqanti3_input_table_to_writer<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::model::{Bed12Attrs, Coord, Interval, Strand};
 
@@ -209,22 +209,12 @@ mod tests {
         .unwrap()
     }
 
-    fn temp_path(extension: &str) -> std::path::PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "trackcluster-interchange-{}-{nonce}.{extension}",
-            std::process::id()
-        ))
-    }
-
     #[test]
     fn gtf_and_gff3_convert_coordinates_and_escape_ids() {
+        let dir = TestDir::new("interchange");
         let transcript = fixture();
-        let gtf = temp_path("gtf");
-        let gff3 = temp_path("gff3");
+        let gtf = dir.join("out.gtf");
+        let gff3 = dir.join("out.gff3");
         write_gtf(&gtf, std::slice::from_ref(&transcript)).unwrap();
         write_gff3(&gff3, std::slice::from_ref(&transcript)).unwrap();
 
@@ -234,8 +224,5 @@ mod tests {
         let gff3_text = fs::read_to_string(&gff3).unwrap();
         assert!(gff3_text.contains("ID=novel%20transcript%2F1"));
         assert!(gff3_text.contains("exon\t100\t120"));
-
-        fs::remove_file(gtf).unwrap();
-        fs::remove_file(gff3).unwrap();
     }
 }

@@ -67,6 +67,8 @@ mod polya;
 mod rng;
 #[allow(missing_docs)]
 mod sample;
+#[cfg(test)]
+mod test_support;
 
 /// Parse command-line arguments from the process environment and run the CLI.
 ///

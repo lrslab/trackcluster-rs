@@ -245,61 +245,12 @@ pub fn binned_intersect_pairs(
 #[cfg(test)]
 mod tests {
     use crate::interval::sort::sort_by_coord;
+    use crate::interval::test_support::{generated_tx, naive_pairs};
     use crate::interval::{sweep_intersect_pairs, StrandMode};
-    use crate::model::{Bed12Attrs, Coord, Interval, Strand, Transcript};
+    use crate::model::{Strand, Transcript};
     use proptest::prelude::*;
 
     use super::*;
-
-    fn make_tx(chrom: String, strand: Strand, start: u32, len: u32, name: String) -> Transcript {
-        let end = start.saturating_add(len);
-        Transcript::new(
-            chrom,
-            strand,
-            Coord::new(start),
-            Coord::new(end),
-            name,
-            vec![Interval::new(Coord::new(start), Coord::new(end)).unwrap()],
-            Bed12Attrs {
-                score: 0,
-                thick_start: Coord::new(start),
-                thick_end: Coord::new(end),
-                item_rgb: "0".to_owned(),
-                extra_fields: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
-
-    fn naive_pairs(
-        a: &[Transcript],
-        b: &[Transcript],
-        opts: &IntersectOpts,
-    ) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for (ai, atx) in a.iter().enumerate() {
-            for (bi, btx) in b.iter().enumerate() {
-                if atx.chrom != btx.chrom {
-                    continue;
-                }
-                if opts.strand_mode == StrandMode::Match && atx.strand != btx.strand {
-                    continue;
-                }
-                let overlap = span_overlap_len(atx, btx);
-                if overlap == 0 {
-                    continue;
-                }
-                if let Some(min_overlap) = opts.min_overlap_bp {
-                    if overlap < min_overlap {
-                        continue;
-                    }
-                }
-                out.push((ai, bi));
-            }
-        }
-        out.sort_unstable();
-        out
-    }
 
     proptest! {
         #[test]
@@ -316,10 +267,10 @@ mod tests {
             min_overlap_bp in prop_oneof![Just(None), (1u32..25).prop_map(Some)],
         ) {
             let mut a: Vec<Transcript> = a_specs.into_iter().enumerate().map(|(i, (chrom, strand, start, len))| {
-                make_tx(chrom, strand, start, len, format!("a{i}"))
+                generated_tx(chrom, strand, start, len, format!("a{i}"))
             }).collect();
             let mut b: Vec<Transcript> = b_specs.into_iter().enumerate().map(|(i, (chrom, strand, start, len))| {
-                make_tx(chrom, strand, start, len, format!("b{i}"))
+                generated_tx(chrom, strand, start, len, format!("b{i}"))
             }).collect();
 
             sort_by_coord(&mut a);

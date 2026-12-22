@@ -2065,8 +2065,8 @@ pub fn read_modbam(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TestDir;
     use std::num::NonZero;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use sam::alignment::io::Write as _;
     use sam::alignment::record::Flags;
@@ -2587,17 +2587,6 @@ mod tests {
         assert_eq!(genomic_strand(true, MmStrand::Reverse), Strand::Plus);
     }
 
-    fn temp_bam(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "trackcluster-modbam-{label}-{}-{nonce}.bam",
-            std::process::id()
-        ))
-    }
-
     fn sam_record_with_sequence(
         name: &str,
         flags: Flags,
@@ -2660,7 +2649,8 @@ mod tests {
 
     #[test]
     fn bam_scan_filters_nonprimary_and_discards_all_duplicate_primaries() {
-        let path = temp_bam("duplicates");
+        let dir = TestDir::new("modbam");
+        let path = dir.join("duplicates.bam");
         let records = vec![
             sam_record("dup", Flags::empty(), 4),
             sam_record("dup", Flags::empty(), 4),
@@ -2687,13 +2677,12 @@ mod tests {
         assert_eq!(result.observations.len(), 1);
         assert_eq!(result.observations[0].key.read_id, "S1::keep");
         assert!(!result.semantics.candidate_observations_complete);
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn bam_scan_fail_policy_reports_duplicate_primary() {
-        let path = temp_bam("duplicate-fail");
+        let dir = TestDir::new("modbam");
+        let path = dir.join("duplicate-fail.bam");
         write_test_bam(
             &path,
             &[
@@ -2710,12 +2699,12 @@ mod tests {
                 ..
             }
         ));
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn bam_scan_skip_policy_counts_mn_error_and_marks_result_incomplete() {
-        let path = temp_bam("invalid-mn");
+        let dir = TestDir::new("modbam");
+        let path = dir.join("invalid-mn.bam");
         write_test_bam(
             &path,
             &[
@@ -2741,13 +2730,12 @@ mod tests {
             ImplicitSkipPolicy::NotApplicable
         );
         assert!(result.semantics.explicit_observations_only);
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn clean_threshold_zero_input_is_marked_complete() {
-        let path = temp_bam("complete");
+        let dir = TestDir::new("modbam");
+        let path = dir.join("complete.bam");
         write_test_bam(&path, &[sam_record("read1", Flags::empty(), 4)]);
 
         let mut options = options();
@@ -2759,13 +2747,12 @@ mod tests {
             ImplicitSkipPolicy::NotApplicable
         );
         assert!(result.qc.invalid_records.is_empty());
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn implicit_candidates_are_emitted_and_complete_when_projectable() {
-        let path = temp_bam("implicit");
+        let dir = TestDir::new("modbam");
+        let path = dir.join("implicit.bam");
         write_test_bam(
             &path,
             &[sam_record_with_sequence(
@@ -2789,17 +2776,16 @@ mod tests {
         assert_eq!(result.observations.len(), 4);
         assert_eq!(result.qc.emitted_explicit_observations, 1);
         assert_eq!(result.qc.emitted_implicit_observations, 3);
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn bam_scan_strictly_rejects_non_byte_ml_arrays() {
+        let dir = TestDir::new("modbam");
         use sam::alignment::record_buf::data::field::{
             value::Array as BufArray, Value as BufValue,
         };
 
-        let path = temp_bam("wrong-ml-type");
+        let path = dir.join("wrong-ml-type.bam");
         let mut record = sam_record("read1", Flags::empty(), 4);
         *record
             .data_mut()
@@ -2818,7 +2804,5 @@ mod tests {
             Some(&1)
         );
         assert!(result.observations.is_empty());
-
-        let _ = std::fs::remove_file(path);
     }
 }
