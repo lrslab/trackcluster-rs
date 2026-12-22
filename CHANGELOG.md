@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.5.1
+
+- This stable release includes the changes from 0.5.0-rc.5. Compared with
+  0.4.1, it adds guided and BAM-based isoform refinement, filtering and
+  ranking, and a standalone long-intron realignment tool.
+- Shared-read counts are fitted per sample. RNA modification reports use
+  local assignment evidence and record which reads were excluded. See the
+  [0.5.0-rc.5 notes](https://github.com/lrslab/trackcluster-rs/releases/tag/v0.5.0-rc.5)
+  for the output format changes.
+- Since 0.5.0-rc.5, the analysis logic is unchanged. Contributors can run
+  the grouped integration tests with `cargo test --test cli` or
+  `cargo test --test isoforms`. All documented test commands still work.
+
 ## 0.5.0-rc.5
 
 - Add [single-library refinement](docs/REFINEMENT.md) with `refine-guided`

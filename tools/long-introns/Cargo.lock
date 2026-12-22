@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "trackcluster-long-introns"
-version = "0.5.0-rc.5"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "trackcluster-rs"
-version = "0.5.0-rc.5"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
